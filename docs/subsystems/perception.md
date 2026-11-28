@@ -32,9 +32,9 @@ $$
 $$
 
 1. Add a 2D position embedding and a modality embedding to every observation token, then project each modality to a shared key and value width.
-2. Build one query per knowledge token from [K_d,ₜ₊₁ ‖ π̂ₜ₊₁ flattened]. The query uses P's probabilities, not a sample, so it covers every place P thinks the content could be.
+2. Build one query per predicted knowledge token k̂ⁱₜ₊₁. K̂ is P's prediction before any sample is folded in, so each token looks where P expects its content to be.
 3. Cross-attention (multi-head) from the N_k queries to all observation tokens. No self-attention among queries at this stage, so each perception token stays tied to its knowledge token.
-4. Output one Z token per knowledge token, paired one-to-one with K.
+4. Output one Z token per knowledge token, paired one-to-one with K̂. C's head then lets each sample slot attend over these pairs (see [correction_model.md](correction_model.md)).
 
 R uses the raw (not PCA'd) encoder features as keys and values. The PCA belongs to the target side only.
 
@@ -58,11 +58,12 @@ class Encoder(Protocol):   # frozen, runs offline
     def __call__(self, frames) -> Tensor  # (B, N_m, d_m)
 
 class Readout(nn.Module):
-    def forward(self, kd, pi_hat, obs: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+    def forward(self, k_hat, obs: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
         """Returns (Z of shape (B, N_k, w), attention weights for diagnostics)."""
 ```
 
 ## Open questions
 
 - Single-frame input to V-JEPA 2: repeat the frame, or use a short clip window.
+- Should the sample slots query O directly as well? See [samples.md](samples.md).
 - Which text or audio encoders to add, and which VLM layers and tokens if a VLM is used.
