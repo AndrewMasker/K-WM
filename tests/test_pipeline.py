@@ -193,7 +193,8 @@ def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
 def test_configs_compose_with_dino_wm_defaults():
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan"])
     assert OmegaConf.to_container(cfg.planner) == {"name": "dino_wm_cem", "horizon": 5, "num_samples": 300, "topk": 30,
-                                                     "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0}
+                                                     "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0,
+                                                     "chunk_size": 100}
     assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.action_chunk == 5
     assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
     with pytest.raises(Exception):

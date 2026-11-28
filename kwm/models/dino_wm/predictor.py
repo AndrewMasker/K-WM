@@ -31,6 +31,7 @@ Changes from the original, none of which change the maths:
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -72,8 +73,10 @@ class Attention(nn.Module):
     rather than splitting ``dim`` across heads.
     """
 
-    def __init__(self, dim: int, mask: torch.Tensor, heads: int = 8, dim_head: int = 64, dropout: float = 0.0):
+    def __init__(self, dim: int, mask: torch.Tensor, heads: int = 8, dim_head: int = 64, dropout: float = 0.0,
+                 fused: bool = False):
         super().__init__()
+        self.fused = fused
         inner_dim = dim_head * heads
         project_out = not (heads == 1 and dim_head == dim)
 
@@ -95,6 +98,14 @@ class Attention(nn.Module):
         # (b, n, h * d) -> (b, h, n, d)
         q, k, v = (t.reshape(b, n, self.heads, -1).transpose(1, 2) for t in (q, k, v))
 
+        if self.fused:
+            # Same computation through PyTorch's fused kernel, which on GPU can
+            # avoid materializing the (b, heads, n, n) attention matrix. Equal
+            # to the path below up to float rounding (tests/test_dino_wm.py).
+            p = self.dropout.p if self.training else 0.0
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=self.mask[:n, :n] != 0, dropout_p=p, scale=self.scale)
+            return self.to_out(out.transpose(1, 2).reshape(b, n, -1))
+
         dots = torch.matmul(q, k.transpose(-1, -2)) * self.scale
         # Slicing the mask to n tokens lets the same predictor run on fewer
         # than `history` frames, e.g. a rollout that starts from one frame.
@@ -108,14 +119,15 @@ class Attention(nn.Module):
 class Transformer(nn.Module):
     """``depth`` residual (attention, MLP) pairs, then a final LayerNorm."""
 
-    def __init__(self, dim: int, depth: int, heads: int, dim_head: int, mlp_dim: int, mask: torch.Tensor, dropout: float = 0.0):
+    def __init__(self, dim: int, depth: int, heads: int, dim_head: int, mlp_dim: int, mask: torch.Tensor, dropout: float = 0.0,
+                 fused_attention: bool = False):
         super().__init__()
         self.norm = nn.LayerNorm(dim)
         self.layers = nn.ModuleList(
             [
                 nn.ModuleList(
                     [
-                        Attention(dim, mask, heads=heads, dim_head=dim_head, dropout=dropout),
+                        Attention(dim, mask, heads=heads, dim_head=dim_head, dropout=dropout, fused=fused_attention),
                         FeedForward(dim, mlp_dim, dropout=dropout),
                     ]
                 )
@@ -155,6 +167,7 @@ class ViTPredictor(nn.Module):
         dim_head: int = 64,
         dropout: float = 0.0,
         emb_dropout: float = 0.0,
+        fused_attention: bool = False,
     ):
         super().__init__()
         self.num_patches = num_patches
@@ -163,7 +176,7 @@ class ViTPredictor(nn.Module):
         # torch.randn init, as in the original (no truncated-normal scaling).
         self.pos_embedding = nn.Parameter(torch.randn(1, num_frames * num_patches, dim))
         self.dropout = nn.Dropout(emb_dropout)
-        self.transformer = Transformer(dim, depth, heads, dim_head, mlp_dim, mask, dropout)
+        self.transformer = Transformer(dim, depth, heads, dim_head, mlp_dim, mask, dropout, fused_attention)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (b, t * num_patches, dim) with t <= num_frames. Returns the same shape."""

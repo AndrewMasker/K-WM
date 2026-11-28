@@ -145,6 +145,8 @@ uv run python -m kwm.eval experiment=dino_wm_pusht suite=plan \
 
 This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`. The paper reports 0.86 open-loop and 0.90 MPC (Table 8). To match DINO-WM's own setup exactly, add `suite.max_replans=null suite.sim_early_stop=true`. That removes the replan cap and turns on DINO-WM's simulator early stop, which is off by default because it uses ground truth. Use `suite.modes=[open_loop]` to run open-loop only.
 
+**GPU memory.** DINO-WM scores all 300 candidates at once, and the predictor's attention over 3 × 196 tokens then needs about 22 MB per candidate per layer for the attention matrix alone, more than a 16 GB GPU holds. The planner therefore scores candidates `planner.chunk_size=100` at a time (the plans are the same, only speed and peak memory change; `null` is DINO-WM's all-at-once). If it still runs out of memory, lower it, e.g. `planner.chunk_size=50`. `model.fused_attention=true` switches the predictor to PyTorch's fused attention kernel, which uses less memory and loads the same checkpoint; its outputs match the default path up to float rounding.
+
 **4. Retrain DINO-WM** (optional), from video as DINO-WM does:
 
 ```bash

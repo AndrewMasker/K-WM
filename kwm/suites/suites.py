@@ -133,7 +133,7 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     obs_g = model_obs({k: v[:, -1] for k, v in obs.items()}, device)
 
     cem = CEMConfig(horizon=p.horizon, topk=p.topk, num_samples=p.num_samples, var_scale=p.var_scale,
-                    opt_steps=p.opt_steps, alpha=p.alpha)
+                    opt_steps=p.opt_steps, alpha=p.alpha, chunk_size=p.get("chunk_size", 100))
     model.eval()
     results: dict[str, Any] = {"n_goals": n, "seed": s.seed, "planner": dict(p)}
 

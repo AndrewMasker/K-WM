@@ -54,6 +54,10 @@ class CEMConfig:
     var_scale: float = 1.0
     opt_steps: int = 30
     alpha: float = 1.0      # proprio weight in the cost
+    # Not in DINO-WM: score the num_samples candidates in batches of this
+    # size to bound GPU memory (None = all at once, as DINO-WM does). The
+    # plans are the same either way; only peak memory and speed change.
+    chunk_size: int | None = 100
 
 
 def objective_last(z_obs_pred: Mapping[str, torch.Tensor], z_obs_goal: Mapping[str, torch.Tensor], alpha: float = 1.0) -> torch.Tensor:
@@ -73,6 +77,15 @@ def objective_last(z_obs_pred: Mapping[str, torch.Tensor], z_obs_goal: Mapping[s
 def _repeat(obs: Mapping[str, torch.Tensor], i: int, n: int) -> dict[str, torch.Tensor]:
     """Take batch element i of every tensor and repeat it n times."""
     return {k: v[i : i + 1].expand(n, *v.shape[1:]) for k, v in obs.items()}
+
+
+def _score(model: DinoWM, obs_0, z_goal, i: int, action: torch.Tensor, cfg: CEMConfig) -> torch.Tensor:
+    """Cost of each candidate in ``action`` (N, horizon, A) for start/goal pair i, in chunks."""
+    costs = []
+    for a in action.split(cfg.chunk_size or len(action)):
+        z_obs, _ = model.rollout(_repeat(obs_0, i, len(a)), a)
+        costs.append(objective_last(z_obs, _repeat(z_goal, i, len(a)), cfg.alpha))
+    return torch.cat(costs)
 
 
 @torch.no_grad()
@@ -116,8 +129,7 @@ def plan_cem(
             noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
             action = noise * sigma[i] + mu[i]
             action[0] = mu[i]  # keep the current mean among the candidates
-            z_obs, _ = model.rollout(_repeat(obs_0, i, cfg.num_samples), action)
-            cost = objective_last(z_obs, _repeat(z_goal, i, cfg.num_samples), cfg.alpha)
+            cost = _score(model, obs_0, z_goal, i, action, cfg)
             top = torch.argsort(cost)[: cfg.topk]
             best.append(cost[top[0]].item())
             mu[i] = action[top].mean(dim=0)

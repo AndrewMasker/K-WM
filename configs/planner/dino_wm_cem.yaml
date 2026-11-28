@@ -6,3 +6,4 @@ topk: 30
 opt_steps: 30
 var_scale: 1.0
 alpha: 1.0        # weight of the proprio-embedding term in the cost
+chunk_size: 100   # not DINO-WM: score candidates 100 at a time to fit a 16 GB GPU; null = all at once
