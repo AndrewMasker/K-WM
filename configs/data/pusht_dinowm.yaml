@@ -1,0 +1,13 @@
+# DINO-WM's pusht_noise dataset (https://osf.io/bmw48, pusht_noise.zip), read the way DINO-WM reads it.
+# Unzip so that <root>/train and <root>/val exist. See kwm/data/datasets.py for the layout.
+name: pusht
+root: data/pusht_noise
+use_cache: false                   # false: decode videos and run DINOv2 on the fly, as DINO-WM does
+cache: data/cache/pusht_dinowm_196 # written by `python -m kwm.data.cache`
+n_episodes: null                   # only the first N episodes of each split (smoke tests)
+modalities:
+  image: {n_tokens: 196, dim: 384} # 14 x 14 patches: DINO-WM resizes frames to 196 px
+action_dim: 2
+action_chunk: 5                    # frameskip
+proprio_dim: 4                     # agent x, y, vx, vy
+state_dim: 7                       # agent x, y, T x, y, angle, agent vx, vy

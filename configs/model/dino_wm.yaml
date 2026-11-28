@@ -2,7 +2,8 @@
 # checked against gaoyuezhou/dino_wm@0a9492f conf/train.yaml, conf/predictor/vit.yaml
 # and train.py. Set `checkpoint` to the released model_latest.pth to evaluate it.
 name: dino_wm
-checkpoint: null
+checkpoint: null                # DINO-WM's released model_latest.pth, or null for random init
+load_encoder: true              # false: no DINOv2, only cached tokens are accepted
 history: 3                      # num_hist
 frameskip: 5
 modalities: ${data.modalities}

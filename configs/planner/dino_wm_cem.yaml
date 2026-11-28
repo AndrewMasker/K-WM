@@ -1,0 +1,8 @@
+# DINO-WM's own CEM (kwm/models/dino_wm/planning.py), settings from its conf/plan_pusht.yaml.
+name: dino_wm_cem
+horizon: 5        # model steps = 25 env steps
+num_samples: 300
+topk: 30
+opt_steps: 30
+var_scale: 1.0
+alpha: 1.0        # weight of the proprio-embedding term in the cost

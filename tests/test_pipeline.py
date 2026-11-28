@@ -1,0 +1,200 @@
+"""End-to-end tests of the Push-T pipeline: env, dataset, cache, train, eval.
+
+All on CPU with a fake pusht_noise dataset rendered by the real simulator
+(conftest.fake_pusht) and a tiny stand-in for DINOv2 (conftest.fake_dino).
+"""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from kwm.config.schema import register_schemas
+from kwm.data.cache import build_cache
+from kwm.data.datasets import PushTTrajectories, PushTWindows
+from kwm.envs.base import make_env
+from kwm.envs.pusht import PushTEnv
+from kwm.models.dino_wm import PUSHT_STATS
+from kwm.models.dino_wm.encoder import DinoV2Encoder
+from kwm.suites.suites import denormalize_actions, sample_goal_segments
+
+from .conftest import ROOT, FakeDino
+
+TINY_MODEL = ["model.visual_dim=8", "model.depth=1", "model.heads=2", "model.dim_head=4", "model.mlp_dim=16",
+              "model.dropout=0.0"]
+TINY_CEM = ["planner.num_samples=6", "planner.topk=2", "planner.opt_steps=2"]
+
+
+def compose_cfg(config_name: str, overrides: list[str]):
+    register_schemas()
+    with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None):
+        return compose(config_name=config_name, overrides=overrides)
+
+
+# --------------------------------------------------------------------- env
+
+
+def test_env_is_deterministic_and_renders_224():
+    env = PushTEnv()
+    init = np.array([256.0, 230.0, 256.0, 300.0, 0.3, 0.0, 0.0])
+    acts = np.tile([[0.05, 0.3]], (20, 1))
+    obs1, states1 = env.rollout(1, init, acts)
+    obs2, states2 = PushTEnv().rollout(5, init, acts)
+    assert obs1["visual"].shape == (21, 224, 224, 3) and obs1["visual"].dtype == np.uint8
+    assert obs1["proprio"].shape == (21, 4) and states1.shape == (21, 7)
+    assert np.array_equal(states1, states2) and np.array_equal(obs1["visual"], obs2["visual"])
+    assert np.abs(states1[-1, 2:5] - init[2:5]).max() > 1.0, "the pusher should have moved the T"
+
+
+def test_success_test_matches_dino_wm():
+    g = np.array([100.0, 100.0, 200.0, 200.0, 0.1, 0.0, 0.0])
+    ok = g + np.array([5, 5, 5, 5, 0.3, 50, 50])  # pos norm 10, angle 0.3 < pi/9, velocity ignored
+    far = g + np.array([15, 15, 0, 0, 0, 0, 0])   # pos norm 21.2
+    turned = g.copy(); turned[4] = 0.1 + 0.4      # angle > pi/9
+    wrapped = g.copy(); wrapped[4] = 0.1 + 2 * np.pi - 0.05  # angle wraps around
+    assert PushTEnv.eval_state(g, ok)["success"]
+    assert not PushTEnv.eval_state(g, far)["success"]
+    assert not PushTEnv.eval_state(g, turned)["success"]
+    assert PushTEnv.eval_state(g, wrapped)["success"]
+
+
+def test_batch_env_rollout_matches_single():
+    env = make_env({"name": "pusht"}, 2)
+    init = np.array([[200.0, 200, 256, 300, 0, 0, 0], [300.0, 300, 256, 300, 1, 0, 0]])
+    acts = np.random.default_rng(0).normal(0, 0.2, (2, 5, 2))
+    obs, states = env.rollout([1, 2], init, acts)
+    _, single = PushTEnv().rollout(2, init[1], acts[1])
+    assert obs["visual"].shape == (2, 6, 224, 224, 3)
+    assert np.array_equal(states[1], single)
+
+
+# ----------------------------------------------------------------- dataset
+
+
+def test_dataset_normalizes_like_dino_wm(fake_pusht):
+    trajs = PushTTrajectories(fake_pusht / "train")
+    raw_states = torch.load(fake_pusht / "train" / "states.pth")
+    raw_acts = torch.load(fake_pusht / "train" / "rel_actions.pth")
+    assert trajs.states.shape[-1] == 7 and trajs.proprio.shape[-1] == 4
+    expected = (raw_acts / 100 - PUSHT_STATS["action_mean"]) / PUSHT_STATS["action_std"]
+    assert torch.allclose(trajs.actions, expected)
+    assert torch.allclose(trajs.proprio[..., :2] * PUSHT_STATS["proprio_std"][:2] + PUSHT_STATS["proprio_mean"][:2],
+                          raw_states[..., :2], atol=1e-3)
+
+
+def test_windows_from_video(fake_pusht):
+    trajs = PushTTrajectories(fake_pusht / "train")
+    windows = PushTWindows(trajs, num_frames=4, frameskip=5)
+    assert len(windows) == 3 * (40 - 20 + 1)
+    item = windows[0]
+    assert item["obs"]["visual"].shape == (4, 3, 224, 224)
+    assert item["action"].shape == (4, 10)
+    # The 10-dim action of frame 0 is env actions 0..4 concatenated.
+    assert torch.allclose(item["action"][0], trajs.actions[0, 0:5].reshape(-1))
+    assert torch.equal(item["state"], trajs.states[0, [0, 5, 10, 15]])
+
+
+def test_cache_round_trip(fake_pusht, tmp_path):
+    enc = DinoV2Encoder(backbone=FakeDino())
+    assert build_cache(fake_pusht, tmp_path, enc, batch_size=16) == 5
+    assert build_cache(fake_pusht, tmp_path, enc) == 0  # already cached
+    tokens = torch.load(tmp_path / "val" / "episode_00001.pt")
+    assert tokens.shape == (40, 196, 8) and tokens.dtype == torch.float16
+
+    from_cache = PushTWindows(PushTTrajectories(fake_pusht / "val", cache_dir=tmp_path))[3]
+    from_video = PushTWindows(PushTTrajectories(fake_pusht / "val"))[3]
+    assert from_cache["obs"]["visual"].shape == (4, 196, 8)
+    assert torch.allclose(from_cache["obs"]["visual"], enc(from_video["obs"]["visual"]), atol=1e-2)
+
+
+# -------------------------------------------------------------- goals
+
+
+def test_goal_sampling_follows_dino_wm_random_order(fake_pusht):
+    trajs = PushTTrajectories(fake_pusht / "val")
+    random.seed(99)
+    states, actions = sample_goal_segments(trajs, n_goals=3, traj_len=26, frameskip=5, goal_h=5)
+    random.seed(99)
+    expected = []
+    for _ in range(3):
+        tid = random.randint(0, 1)
+        off = random.randint(0, 40 - 26)
+        expected.append(trajs.states[tid, off].numpy())
+    assert np.allclose(states, np.stack(expected)) and actions.shape == (3, 25, 2)
+
+
+def test_denormalize_inverts_dataset_normalization(fake_pusht):
+    trajs = PushTTrajectories(fake_pusht / "train")
+    a = trajs.actions[0, :10]
+    env_units = denormalize_actions(a.reshape(1, 2, 10), frameskip=5)[0]
+    raw = torch.load(fake_pusht / "train" / "rel_actions.pth")[0, :10].numpy() / 100
+    assert np.allclose(env_units, raw, atol=1e-6)
+
+
+# ------------------------------------------------------- train and eval
+
+
+def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    from kwm.eval import evaluate
+    from kwm.train import train
+
+    monkeypatch.chdir(tmp_path)
+    cfg = compose_cfg("train", ["experiment=dino_wm_pusht", f"data.root={fake_pusht}", "train.steps=3",
+                                "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+                                "train.log_every=1", "train.device=cpu", *TINY_MODEL])
+    out = train(cfg)
+    assert np.isfinite(out["val_z_loss"])
+    assert (tmp_path / "config.yaml").exists() and (tmp_path / "checkpoints" / "last.pt").exists()
+    lines = (tmp_path / "metrics.jsonl").read_text().splitlines()
+    assert json.loads(lines[0])["step"] == 1
+    saved = torch.load(tmp_path / "checkpoints" / "last.pt")
+    assert not any(k.startswith("encoder.") for k in saved["model"])
+
+    ecfg = compose_cfg("eval", [f"run={tmp_path}", "suite=plan", "planner=dino_wm_cem", "suite.n_goals=2",
+                                "suite.max_replans=2", f"results_dir={tmp_path / 'results'}", "device=cpu", *TINY_CEM])
+    res = evaluate(ecfg)
+    for mode in ("open_loop", "mpc"):
+        assert 0.0 <= res[mode]["success_rate"] <= 1.0
+        assert len(res[mode]["success"]) == 2
+    assert 1 <= res["mpc"]["replans"] <= 2
+    assert list((tmp_path / "results").glob("*.json"))
+
+
+def test_train_from_cache(fake_pusht, tmp_path, monkeypatch):
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    monkeypatch.chdir(tmp_path)
+    cfg = compose_cfg("train", ["experiment=dino_wm_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
+                                f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.steps=2",
+                                "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+                                "train.device=cpu", *TINY_MODEL])
+    assert np.isfinite(train(cfg)["val_z_loss"])
+
+
+def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
+    """experiment=dino_wm_pusht with no run folder: the model comes from the config (and model.checkpoint)."""
+    from kwm.eval import evaluate
+
+    cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", f"data.root={fake_pusht}", "suite.n_goals=2",
+                               "suite.modes=[open_loop]", "suite.sim_early_stop=true", f"results_dir={tmp_path}",
+                               "device=cpu", *TINY_MODEL, *TINY_CEM])
+    res = evaluate(cfg)
+    assert "open_loop" in res and "mpc" not in res
+
+
+def test_configs_compose_with_dino_wm_defaults():
+    cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan"])
+    assert OmegaConf.to_container(cfg.planner) == {"name": "dino_wm_cem", "horizon": 5, "num_samples": 300, "topk": 30,
+                                                     "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0}
+    assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.action_chunk == 5
+    assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
+    with pytest.raises(Exception):
+        compose_cfg("train", ["experiment=dino_wm_pusht", "train.batch_size=lots"])  # typed by the schema
