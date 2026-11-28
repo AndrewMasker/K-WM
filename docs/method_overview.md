@@ -66,7 +66,7 @@ Bold capitals are sets of tokens. A hat marks what P produces before the observa
 | R | Perception readout | **Z**ₜ₊₁ = R(**K̂**ₜ₊₁, **O**ₜ₊₁) | Lets each predicted knowledge token query the observation tokens |
 | D | Observation decoder | D(**K**), compared against **O** | Predicts observation tokens from a knowledge state. The main guard against collapse, and the planning cost |
 
-**Sizes.** N_k knowledge tokens in ℝ^d, and N_s sample slots, each with n_g groups of n_c options. N_k and N_s are independent. The starting sizes are N_k = 16, N_s = 8, n_g = 8 and n_c = 16, all tunable.
+**Sizes.** N_k knowledge tokens in ℝ^d, and N_s sample slots, each with n_g groups of n_c options. N_k and N_s are independent. The starting sizes are N_k = 64, N_s = 16, n_g = 8 and n_c = 16, all tunable.
 
 **Time convention.** **K**ₜ is the knowledge after seeing **O**ₜ, aₜ is the action at step t, and **O**ₜ₊₁ is the observation that follows it. εₜ₊₁ is the noise that seeds the slots for that step. Without the hat, π is C's version, made once the observation arrives.
 
@@ -95,7 +95,7 @@ The probabilities live beside the state instead. π̂ can be recomputed from the
 
 ### Categorical groups
 
-The groups are categorical rather than Gaussian because a group can split its probability between distinct options, so a sample can pick between futures with several outcomes. DreamerV3 also found categoricals more stable to train. Sampling uses a straight-through gradient and a 1% uniform mix, so no option ever has zero probability. A starting size is n_g = 8 groups of n_c = 16 options per slot, 32 bits per slot per step. With N_s = 8 slots that is at most 256 bits per step. All three are to be tuned.
+The groups are categorical rather than Gaussian because a group can split its probability between distinct options, so a sample can pick between futures with several outcomes. DreamerV3 also found categoricals more stable to train. Sampling uses a straight-through gradient and a 1% uniform mix, so no option ever has zero probability. A starting size is n_g = 8 groups of n_c = 16 options per slot, 32 bits per slot per step. With N_s = 16 slots that is at most 512 bits per step. All three are to be tuned.
 
 In a deterministic world the method needs no change: P's probabilities sharpen to one option per group, C agrees, and the model behaves like a deterministic one with a little sampling noise. A camera view still leaves things the agent cannot know, such as sub-pixel contact details that decide which way the T rotates, and the samples capture those.
 
@@ -117,7 +117,7 @@ Folding a sample commits K to one world. The full belief after seeing **O**ₜ�
 
 A token's index carries no meaning; its content says what it holds. Attention without positional embeddings is permutation-equivariant, so P, C, F and D treat K as a set naturally. Each token keeps its identity over time because P and F update it in place: token i at t is the same token at t+1.
 
-This version uses a fixed set of N_k = 16 tokens, all always active. Push-T has only three things to track (the agent, the T block and the goal), but one token per object is likely too coarse for its success test, which needs the T's position within 20 pixels and its angle within π/9. DINO-WM's own encoder ablation points the same way: a single global DINOv2 token reached 0.44 success where the full patch grid reached 0.90 (paper Table 2). Sixteen tokens let each object spread its pose and parts over several tokens, leave spares, and give Slot Attention enough tokens to divide between slots. They stay cheap. P and F run hundreds of thousands of times per plan, and attention over 16 tokens costs far less per step than DINO-WM's ViT over 3 × 256 patch tokens. N_k is tunable, and the DINO-WM comparison sweeps 8, 16 and 32. Two practical costs remain:
+This version uses a fixed set of N_k = 64 tokens, all always active. Push-T has only three things to track (the agent, the T block and the goal), but one token per object is likely too coarse for its success test, which needs the T's position within 20 pixels and its angle within π/9. DINO-WM's own encoder ablation points the same way: a single global DINOv2 token reached 0.44 success where the full patch grid reached 0.90 (paper Table 2). DINO-WM's state is 256 DINOv2 patch tokens of 384 dimensions per frame, with a 3-frame history, so 768 tokens in all. Sixty-four is that frame's grid pooled 2×2, the same reduction kept in reserve for the decoder's targets, so K has as many tokens as a coarse patch grid while staying a set. P and F run hundreds of thousands of times per plan, and attention over 64 tokens costs far less per step than DINO-WM's ViT over 768. N_k is tunable, and the DINO-WM comparison sweeps 16, 64 and 256, the last matching one frame's patch count. Two practical costs remain:
 
 - **Reading values out needs a content query.** A readout head, for example for the pusher's position, holds a learned query that attends over K to find the right token, as in Perceiver IO's output queries.
 - **Symmetry must be broken.** Identical tokens under an equivariant update stay identical forever. K's tokens start an episode as draws from a learned Gaussian, so they differ, and N_k can change without retraining; the first correction on **O**₀ tells them apart. Giving each token its own learned initial value breaks the symmetry more reliably, at the cost of tying N_k to an index, and is the fallback.
@@ -139,7 +139,7 @@ $$
 - **A true set.** The noise breaks the symmetry between slots, and no slot has an index. N_s is only the number of initial slots drawn, so it can change between runs, grow during training, or differ at test time.
 - **P and C agree on the slots by construction.** Both read the same **Q**ₜ₊₁, so π̂ʲ and πʲ are about the same slot and the KL is well defined. The noise is drawn once per step and shared by P, C and F.
 - **The slots carry nothing from the observation.** **Q** depends only on K̂ and the noise, so F can use it freely as each sample's identity.
-- **Starting size.** N_s = 8 slots over N_k = 16 knowledge tokens, about two tokens per slot. Slot Attention divides a set poorly when there are only a few tokens to compete over, which is one more reason for the larger K. Eight slots give 256 bits per step, enough for a few things to change at once, and idle slots are expected and cost nothing. N_s is tunable, and the DINO-WM comparison sweeps 4, 8 and 16.
+- **Starting size.** N_s = 16 slots over N_k = 64 knowledge tokens, about four tokens per slot. Slot Attention divides a set poorly when there are only a few tokens to compete over, which is one more reason for the larger K. Sixteen slots give 512 bits per step, enough for several things to change at once, and idle slots are expected and cost nothing. N_s is tunable, and the DINO-WM comparison sweeps 8, 16 and 32.
 
 ### Embedding a pick
 
@@ -286,7 +286,7 @@ Starting weights: λ_dyn = 0.5, λ_rep = 0.1, with L_rec, L_prop and L_var at 1.
 
 The KL compares P's and C's probabilities slot by slot and group by group: zero when they match, growing when C lands on options P thought unlikely. It is computed once and used twice, with the stop-gradient on a different side each time. DreamerV3's weights are a good start. This balancing replaces an EMA copy of C as the way to give P a stable target; the EMA copy stays a fallback.
 
-**Free bits.** The KL is clipped below a floor so its gradient switches off once P and C roughly agree. The floor is set per slot, so changing N_s does not change what a bit costs; start at 0.125 nat per slot, which is 1 nat per step in total at the starting N_s = 8 (DreamerV3's total) and scales with N_s from there. Without the clip the KL wins early in training, squashes the samples to "always say what P says", and C stops using the observation.
+**Free bits.** The KL is clipped below a floor so its gradient switches off once P and C roughly agree. The floor is set per slot, so changing N_s does not change what a bit costs; start at 0.0625 nat per slot, which is 1 nat per step in total at the starting N_s = 16 (DreamerV3's total) and scales with N_s from there. Without the clip the KL wins early in training, squashes the samples to "always say what P says", and C stops using the observation.
 
 ### Training P's imagined rollouts
 
@@ -321,7 +321,7 @@ Noise on P's inputs, a residual update and per-step normalization of the knowled
 
 **Starting an episode.** The knowledge tokens start as draws from a learned Gaussian. P makes slots from them, and its probabilities say what scenes usually hold. One correction on the first frame O₀ draws a sample from C's probabilities, and F folds it in. The KL terms apply to this first step too, so the start is trained like any other step.
 
-The first step has to bring in the whole scene, and one step can add at most N_s · n_g · log₂ n_c bits, 256 at the starting sizes. Because the slots are a set, the first step can draw more slots than later steps. K can also start from a short burn-in of a few frames and actions, as DINO-WM conditions on frame history.
+The first step has to bring in the whole scene, and one step can add at most N_s · n_g · log₂ n_c bits, 512 at the starting sizes. Because the slots are a set, the first step can draw more slots than later steps. K can also start from a short burn-in of a few frames and actions, as DINO-WM conditions on frame history.
 
 ## Planning
 
@@ -370,7 +370,7 @@ The search will find P's mistakes where it can. For the first tests: clamp and s
 | Horizon | 5 action chunks |
 | Patches in the cost | 64 |
 
-Thirty iterations matches DINO-WM's Push-T planner (300 × 30 × 5 = 45,000 model steps per plan). With 4 worlds per candidate, K-WM takes 300 × 4 × 30 × 5 = 180,000 P and F steps per plan, each over 16 knowledge tokens, plus 36,000 decoder calls. The DINO-WM comparison also runs both methods at 4 iterations as an ablation.
+Thirty iterations matches DINO-WM's Push-T planner (300 × 30 × 5 = 45,000 model steps per plan). With 4 worlds per candidate, K-WM takes 300 × 4 × 30 × 5 = 180,000 P and F steps per plan, each over 64 knowledge tokens, plus 36,000 decoder calls. The DINO-WM comparison also runs both methods at 4 iterations as an ablation.
 
 ## Rollout stability
 
@@ -435,7 +435,7 @@ Roll P and F open-loop from the belief, decode each imagined state with D, and c
 
 - Should the KL use the same 1% uniform mix as the sampling? DreamerV3 applies it in both places; without it the KL can spike when C picks an option P gave near-zero probability.
 - Action chunk size, and how a chunk enters P.
-- Values still to set: d, the number of Slot Attention iterations, λ_roll and its horizon schedule, the input-noise scale, the PCA size, and the scale of L_prop. N_k = 16, N_s = 8 and 0.125 free nats per slot are starting values, to be tuned.
+- Values still to set: d, the number of Slot Attention iterations, λ_roll and its horizon schedule, the input-noise scale, the PCA size, and the scale of L_prop. N_k = 64, N_s = 16 and 0.0625 free nats per slot are starting values, to be tuned.
 
 ### Perception
 

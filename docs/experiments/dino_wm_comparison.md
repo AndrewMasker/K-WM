@@ -6,7 +6,7 @@ Status: **draft for Andrew's review.** Decisions marked **Decide** need a call b
 
 ## The claim being tested
 
-On fully observed Push-T, with the same frozen encoder, the same data and the same search, K-WM plans at least as well as DINO-WM. A small gain is not the interesting result here, because DINO-WM is already at 0.90. The interesting result is matching it with a much smaller state (N_k = 16 tokens instead of 3 frames × 256 patch tokens), then pulling ahead once part of the scene is hidden. Push-T is the parity check, and the occlusion variant below is where the method should show its benefit.
+On fully observed Push-T, with the same frozen encoder, the same data and the same search, K-WM plans at least as well as DINO-WM. A small gain is not the interesting result here, because DINO-WM is already at 0.90. The interesting result is matching it with a much smaller state (N_k = 64 tokens instead of 3 frames × 256 patch tokens of 384 dimensions), then pulling ahead once part of the scene is hidden. Push-T is the parity check, and the occlusion variant below is where the method should show its benefit.
 
 ## What DINO-WM does on Push-T
 
@@ -111,8 +111,8 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256
 | K-WM, no L_roll | Best-of-N rollout loss off | Is the rollout loss needed for planning? |
 | K-WM, N = 1 vs 4, β = 0 vs > 0 | Planner settings | What do sampled worlds and risk aversion buy? |
 | K-WM, 64-patch image-only cost | The overview's planning cost | How much does the cheaper cost lose? |
-| K-WM, N_k = 8, 16 (default), 32 | State size | How small can K be before pose accuracy drops, and does more help? |
-| K-WM, N_s = 4, 8 (default), 16 | Number of sample slots, at fixed n_g × n_c and fixed free bits per slot (128, 256, 512 bits per step) | How many bits per step does Push-T need? |
+| K-WM, N_k = 16, 64 (default), 256 | State size; 256 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops, and does a full patch-grid's worth of tokens help? |
+| K-WM, N_s = 8, 16 (default), 32 | Number of sample slots, at fixed n_g × n_c and fixed free bits per slot (256, 512, 1,024 bits per step) | How many bits per step does Push-T need? |
 
 The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.
 
