@@ -1,0 +1,16 @@
+# @package _global_
+# K-WM on Push-T with frozen DINOv2 tokens.
+defaults:
+  - override /data: pusht_dinov2
+  - override /model: kwm
+  - override /norm: simnorm
+  - override /loss: kwm_default
+  - override /planner: cem
+
+name: kwm_pusht
+model: {n_k: 64, n_s: 16, n_groups: 8, n_options: 16}
+loss:
+  terms:
+    dyn: {weight: 0.5, free_bits_per_slot: 0.0625}
+    rep: {weight: 0.1, free_bits_per_slot: 0.0625}
+train: {steps: 200000, window: 32, batch_size: 16}

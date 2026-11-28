@@ -1,0 +1,28 @@
+# Entry config for `python -m kwm.eval`.
+#   python -m kwm.eval run=runs/kwm_pusht/<date> suite=diagnostics
+#   python -m kwm.eval run=runs/kwm_pusht/<date> suite=plan planner.iters=4
+#   python -m kwm.eval experiment=dino_wm_pusht suite=plan
+# With run=..., model and data come from that run's saved config; the groups
+# below are used only when no run is given.
+defaults:
+  - eval_schema
+  - data: synthetic
+  - model: kwm
+  - norm: simnorm
+  - loss: kwm_default
+  - planner: cem
+  - suite: diagnostics
+  - _self_
+  - experiment: null
+
+name: eval
+seed: 0
+run: null
+checkpoint: last.pt
+results_dir: results
+
+hydra:
+  run:
+    dir: ${results_dir}/.hydra/${now:%Y%m%d_%H%M%S}
+  job:
+    chdir: false

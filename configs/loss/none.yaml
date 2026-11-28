@@ -1,0 +1,3 @@
+# For models that are not trained here, such as the DINO-WM checkpoint.
+name: weighted
+terms: {}
