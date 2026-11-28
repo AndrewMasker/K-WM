@@ -11,11 +11,12 @@ The agent's belief is a set of continuous knowledge tokens K. A prediction model
 
 ```bash
 uv sync && uv run pytest
-# DINO-WM's released Push-T checkpoint, DINO-WM's planning protocol (needs a GPU and the OSF downloads):
+uv run python -m kwm.download   # DINO-WM's Push-T checkpoint and dataset from OSF
+# DINO-WM's released Push-T checkpoint, DINO-WM's planning protocol (needs a GPU):
 uv run python -m kwm.eval experiment=dino_wm_pusht suite=plan model.checkpoint=checkpoints/pusht/model_latest.pth
 ```
 
-See [docs/subsystems/dino_wm_baseline.md](docs/subsystems/dino_wm_baseline.md#running-it) for the downloads, training and the token cache.
+See [docs/subsystems/dino_wm_baseline.md](docs/subsystems/dino_wm_baseline.md#running-it) for what the download fetches, training and the token cache.
 
 ## Code layout
 

@@ -111,14 +111,30 @@ Observations are dicts with `"visual"` and `"proprio"`. `"visual"` can be raw im
 
 Everything below runs from the repository root. The [Push-T pipeline](#the-push-t-pipeline) section explains each piece.
 
-**1. Set up the environment** (once). `uv sync` installs the package, its dependencies and pytest from `uv.lock` into `.venv`:
+**1. Set up the environment** (once). `uv sync` installs the package, its dependencies and pytest into `.venv`:
 
 ```bash
 uv sync
 uv run pytest            # about a minute on CPU; no downloads
 ```
 
-**2. Download DINO-WM's data and checkpoint** from [OSF](https://osf.io/bmw48/?view_only=a56a296ce3b24cceaf408383a175ce28). Unzip `pusht_noise.zip` so that `data/pusht_noise/train` and `data/pusht_noise/val` exist, and put the Push-T checkpoint at `checkpoints/pusht/model_latest.pth` (DINO-WM's plan script expects it at `outputs/pusht/checkpoints/model_latest.pth` inside OSF's `checkpoints` folder). Both folders are git-ignored. DINOv2 itself downloads from torch.hub the first time it is used.
+**2. Download DINO-WM's data and checkpoint** from its [OSF project](https://osf.io/bmw48/?view_only=a56a296ce3b24cceaf408383a175ce28):
+
+```bash
+uv run python -m kwm.download                    # checkpoint, then dataset
+uv run python -m kwm.download --only checkpoint  # or --only dataset
+uv run python -m kwm.download --list             # print OSF's file tree and exit
+```
+
+This puts the checkpoint at `checkpoints/pusht/model_latest.pth`, next to DINO-WM's `hydra.yaml` when OSF has one, and the dataset at `data/pusht_noise/{train,val}`. Both folders are git-ignored. The script finds files by name through OSF's public API, using the view-only key from DINO-WM's README, rather than by hard-coded ids:
+- the dataset is a zip with `pusht_noise` in its name;
+- the checkpoint is a `model_latest.pth` under a `pusht` path, either on its own or inside a checkpoints zip.
+
+Files already in place are skipped, and an interrupted download resumes when you run it again. If OSF's layout turns out different, the script stops and lists every file it found. The zips are deleted after unzipping unless you pass `--keep-zip`. The dataset is large, so check your free disk space first.
+
+The plan suite needs both downloads: the checkpoint for the model, and `data/pusht_noise/val` for the 50 goals. DINOv2 itself downloads from torch.hub the first time it is used.
+
+To download by hand instead, unzip `pusht_noise.zip` so that `data/pusht_noise/train` and `data/pusht_noise/val` exist. Then put the Push-T checkpoint at `checkpoints/pusht/model_latest.pth`. DINO-WM's plan script expects it at `outputs/pusht/checkpoints/model_latest.pth` inside OSF's `checkpoints` folder.
 
 **3. Reproduce DINO-WM's Push-T result** with its checkpoint. This needs a GPU: CEM rolls out 300 candidates × 30 iterations for each of 50 goals.
 
