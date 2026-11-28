@@ -31,7 +31,7 @@ Folding a sample commits K to one world. The full belief after seeing Oₜ₊₁
 
 | Setting | Start at | Where it comes from |
 | --- | --- | --- |
-| N_k | 64, all active; tunable (sweep 16, 64, 256) | Push-T's pose threshold needs more than one token per object: DINO-WM's single global token scored 0.44 against 0.90 for the patch grid. DINO-WM uses 256 patch tokens of 384 dimensions per frame over 3 frames; 64 is one frame's grid pooled 2×2, gives Slot Attention enough tokens to split, and stays far cheaper per step than 768 patch tokens |
+| N_k | 64, all active; tunable (sweep 16, 64, 256) | Push-T's pose threshold needs more than one token per object: DINO-WM's single global token scored 0.44 against 0.90 for the patch grid. DINO-WM uses 196 patch tokens of 384 dimensions per frame (a 14×14 grid at 196×196) over 3 frames; 64 is K-WM's own 16×16 grid at 224×224 pooled 2×2, gives Slot Attention enough tokens to split, and stays far cheaper per step than DINO-WM's 588 patch tokens |
 | d | to set | Open in the overview |
 | Token normalization | to choose: SimNorm, LayerNorm or sphere | Open in the overview. Applied after P's update and after F |
 | Initialization | Draws from a learned Gaussian | Per-token learned values are the fallback |

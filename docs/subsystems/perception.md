@@ -6,7 +6,7 @@ Two kinds of tokens are kept strictly apart. Observation tokens O are frozen enc
 
 | Encoder | Tokens per frame | Use |
 | --- | --- | --- |
-| DINOv2 ViT-S/14 | 256 × 384 at 224×224 | First test. Same encoder DINO-WM plans Push-T with |
+| DINOv2 ViT-S/14 | 256 × 384 at 224×224 | First test. Same encoder DINO-WM plans Push-T with, though DINO-WM resizes to 196×196 first and so gets 196 × 384 (see [dino_wm_baseline.md](dino_wm_baseline.md)) |
 | V-JEPA 2 ViT-g | 256 × 1408 at 256×256 | Once motion matters. Check how V-JEPA 2-AC feeds it single frames |
 | I-JEPA ViT-H/14 | 256 × 1280 at 224×224 | Image-only alternative |
 

@@ -19,10 +19,10 @@ On fully observed Push-T, with the same frozen encoder, the same data and the sa
 | Train/val split | 90/10 (`split_ratio: 0.9`), dataset `pusht_noise` | `conf/env/pusht.yaml` |
 | Frameskip | 5: one model step covers 5 env actions, fed as one 10-dim action | Paper Table 11; `conf/train.yaml:45` |
 | History | 3 frames (`num_hist: 3`), predicting 1 | Paper Table 11; `conf/train.yaml:58–59` |
-| Image size | 224 (`img_size: 224`). Paper A.9 instead says 196×196 giving 14×14 patches. Use the config value | `conf/train.yaml:44`; paper §4.1, A.9 |
+| Image size | Frames are cropped to 224 (`img_size: 224`), then resized to 196 inside the world model before DINOv2, so each frame is 14×14 = 196 patches. This is why paper A.9 says 196×196. The released checkpoint only accepts 196 patches (see [../subsystems/dino_wm_baseline.md](../subsystems/dino_wm_baseline.md)) | `conf/train.yaml:44`; `models/visual_world_model.py:57–63`; paper A.9 |
 | Encoder | DINOv2 ViT-S/14 patch tokens, frozen | Paper §3.1.1 |
 | Predictor | ViT, depth 6, 16 heads, MLP 2048, about 19M parameters, with a frame-causal mask | Paper A.9, A.4.2 |
-| Proprioception | Agent position, encoded to 10 dims and concatenated to each patch token. It is also part of the planning cost | `conf/train.yaml:5–6, 55`; `planning/objectives.py` |
+| Proprioception | Agent position and velocity (4 dims), encoded to 10 dims and concatenated to each patch token. It is also part of the planning cost | `conf/train.yaml:5–6, 55`; `datasets/pusht_dset.py`; `planning/objectives.py` |
 
 ### Evaluation
 

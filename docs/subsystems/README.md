@@ -14,6 +14,7 @@ One doc per subsystem of the K world model. The [method overview](../method_over
 | [training.md](training.md) | Losses and loop | The objective, the KL balancing and per-slot free bits, the per-episode training loop |
 | [planning.md](planning.md) | Planner | CEM over action chunks, scored on shared sampled worlds, run as receding-horizon MPC |
 | [diagnostics.md](diagnostics.md) | Diagnostics | Rollout error against horizon, collapse signals, sample and slot health, fold sensitivity, capacity checks |
+| [dino_wm_baseline.md](dino_wm_baseline.md) | DINO-WM baseline | The port of DINO-WM behind the same interface: its state, predictor, loss, planner and released checkpoint |
 
 The DINO-WM comparison is proposed in [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md).
 
