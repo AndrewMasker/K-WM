@@ -28,7 +28,7 @@ Known limits: a goal image also fixes the pusher's final position, and a termina
 | Patches in the cost | 64 |
 | β | 0, then a small positive value |
 
-**Compute per planning step** is candidates × worlds × iterations × horizon P steps plus candidates × worlds × iterations D calls. At the defaults that is 300 × 4 × 4 × 5 = 24,000 P steps. The DINO-WM comparison has to state what is matched (see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md)).
+**Compute per planning step** is candidates × worlds × iterations × horizon P steps plus candidates × worlds × iterations D calls. At the defaults that is 300 × 4 × 4 × 5 = 24,000 P steps. DINO-WM's Push-T config uses 300 candidates, 30 elites, 30 iterations and horizon 5 (45,000 model steps per plan), and its cost adds a proprio term to the patch MSE. The DINO-WM comparison matches that search (see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md)).
 
 ## Guarding against exploitation
 

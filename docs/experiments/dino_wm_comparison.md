@@ -1,77 +1,135 @@
 # Proposal: DINO-WM comparison on Push-T
 
-Status: **draft for Andrew's review.** Decisions marked **Decide** need a call before the first run. Numbers marked *(verify)* are recalled from the DINO-WM paper (Zhou et al., 2024, arXiv:2411.04983) and its released code and were not re-checked against them while writing this; confirm them before quoting results.
+Status: **draft for Andrew's review.** Decisions marked **Decide** need a call before the first run.
+
+**Sources.** DINO-WM paper: Zhou, Pan, LeCun and Pinto, *DINO-WM: World Models on Pre-trained Visual Features enable Zero-shot Planning*, [arXiv:2411.04983](https://arxiv.org/abs/2411.04983) v2, cited by section and table. Released code: [gaoyuezhou/dino_wm](https://github.com/gaoyuezhou/dino_wm) at commit `0a9492f`, cited by file and line. Where the paper and the code disagree, both are given.
 
 ## The claim being tested
 
-On fully observed Push-T, with the same frozen encoder, the same data and the same planner budget, K-WM plans at least as well as DINO-WM. The interesting result is not a small gain here, where DINO-WM is already strong, but matching it with a far smaller state (N_k tokens instead of 256 patch tokens) and then pulling ahead once the scene is partly hidden. Push-T is the parity check; the occlusion variant below is where the method should show its benefit.
+On fully observed Push-T, with the same frozen encoder, the same data and the same search, K-WM plans at least as well as DINO-WM. A small gain is not the interesting result here, because DINO-WM is already at 0.90. The interesting result is matching it with a much smaller state (N_k tokens instead of 3 frames × 256 patch tokens), then pulling ahead once part of the scene is hidden. Push-T is the parity check, and the occlusion variant below is where the method should show its benefit.
+
+## What DINO-WM does on Push-T
+
+### Data and model
+
+| Item | Value | Source |
+| --- | --- | --- |
+| Dataset | 18,500 trajectories, made by replaying the released expert trajectories of Chi et al. (2024) with varying noise | Paper A.1.d, Table 11 |
+| Trajectory length | 100–300 steps | Paper Table 11 |
+| Train/val split | 90/10 (`split_ratio: 0.9`), dataset `pusht_noise` | `conf/env/pusht.yaml` |
+| Frameskip | 5: one model step covers 5 env actions, fed as one 10-dim action | Paper Table 11; `conf/train.yaml:45` |
+| History | 3 frames (`num_hist: 3`), predicting 1 | Paper Table 11; `conf/train.yaml:58–59` |
+| Image size | 224 (`img_size: 224`). Paper A.9 instead says 196×196 giving 14×14 patches. Use the config value | `conf/train.yaml:44`; paper §4.1, A.9 |
+| Encoder | DINOv2 ViT-S/14 patch tokens, frozen | Paper §3.1.1 |
+| Predictor | ViT, depth 6, 16 heads, MLP 2048, about 19M parameters, with a frame-causal mask | Paper A.9, A.4.2 |
+| Proprioception | Agent position, encoded to 10 dims and concatenated to each patch token. It is also part of the planning cost | `conf/train.yaml:5–6, 55`; `planning/objectives.py` |
+
+### Evaluation
+
+| Item | Value | Source |
+| --- | --- | --- |
+| Goals | Taken from the validation split. A random segment of 5 × 5 + 1 = 26 frames is replayed in the simulator, the first state is the start and the last state is the goal, so the goal is reachable in 25 env steps | `plan.py:233–262`; `conf/plan_pusht.yaml:31–32` (`goal_source: 'dset'`, `goal_H: 5`); paper §4.1 |
+| Number of goals | 50 (`n_evals: 50`) | `conf/plan_pusht.yaml:30`; paper §4.3 |
+| Seeds | Global seed 99, and per-episode env seeds 99·n + 1 for n = 0..49. One planning run per model in the paper; no repeat over seeds is reported | `conf/plan_pusht.yaml:29`; `plan.py:132, 446` |
+| **Success** | Euclidean norm over (agent x, agent y, T x, T y) between goal and final state below 20, **and** T angle error below π/9 (20°). Coordinates are simulator units on a 512×512 board | `env/pusht/pusht_wrapper.py:57–71` |
+| Also logged | Full state distance, and visual and proprio distances between final and goal observations | `env/pusht/pusht_wrapper.py:67`; `planning/evaluator.py:169–173` |
+
+The success check includes the **agent's** position, so a goal image also fixes where the pusher must end up. The overview already lists this as a weakness of image goals. DINO-WM is scored the same way, so it is not a disadvantage for K-WM in this comparison.
+
+### Planner
+
+| Item | Value | Source |
+| --- | --- | --- |
+| Planner | CEM inside MPC (`mpc_cem`) | `conf/plan_pusht.yaml:43–55` |
+| Candidates per iteration | 300 | `conf/plan_pusht.yaml:51` |
+| Elites | 30 | `conf/plan_pusht.yaml:50` |
+| CEM iterations | 30 (`opt_steps`) | `conf/plan_pusht.yaml:53` |
+| Horizon | 5 model steps = 25 env steps | `conf/plan_pusht.yaml:49` |
+| Executed per replan | 5 model steps, which is the whole plan. The unexecuted remainder (empty here) warm-starts the next plan | `conf/plan_pusht.yaml:46`; `planning/mpc.py:92–94` |
+| Replans | `max_iter: null`, so no cap: MPC keeps replanning until every episode has succeeded | `conf/plan_pusht.yaml:45`; `planning/mpc.py:41, 85` |
+| MPC success | Sticky. An episode counts as a success if it met the criterion after **any** replan | `planning/mpc.py:109–115` |
+| Cost | MSE averaged over all patch features of the **last** predicted frame against the goal frame's features, plus α = 1 times the MSE on the proprio embedding | `planning/objectives.py` (`objective_fn_last`); `conf/plan_pusht.yaml:37–41`; paper Eq. 4 |
+
+### Reported results
+
+| Push-T result | Value | Source |
+| --- | --- | --- |
+| DINO-WM, MPC | 0.90 | Paper Table 1, Table 8 |
+| DINO-WM, CEM open-loop | 0.86 | Paper Table 8 |
+| DINO-WM, gradient descent planner | 0.28 | Paper Table 8 |
+| DINO-WM, full 18,500 trajectories (data-scaling table) | 0.92. This differs from the 0.90 in Tables 1 and 8, which suggests about ±0.02 run-to-run spread on 50 goals | Paper Table 5 |
+| Baselines | IRIS 0.32, DreamerV3 0.30, TD-MPC2 0.00 | Paper Table 1 |
+| Other encoders | R3M 0.42, ResNet 0.20, DINO CLS 0.44 | Paper Table 2 |
+| Planning time | About 53 s per plan for CEM 100 × 10 on an A6000. Not given for Push-T or for 300 × 30 | Paper Table 10 |
+
+**Uncapped replanning matters.** With no replan limit and success counted at any replan, the MPC 0.90 is "reached the goal at some point within an unlimited number of 25-step replans". From the code it is unclear what actually ended the published runs. Our comparison has to fix a replan budget and apply it to both models.
 
 ## Proposal
 
 ### 1. Dataset
 
-- **Use DINO-WM's released Push-T dataset and its train/validation split**, unchanged. About 18.5k trajectories *(verify)*, with frames, actions and agent state.
-- **Same frameskip.** DINO-WM uses a frameskip of 5 on Push-T *(verify)*; K-WM uses an action chunk of 5, so one K step matches one DINO-WM prediction step.
-- **Same encoder and resolution.** DINOv2 ViT-S/14 patch tokens at 224×224, cached once and shared by both models where possible.
-- **History.** DINO-WM conditions on a short frame history *(verify the Push-T value)*. K-WM gets a burn-in of the same number of frames, so neither sees more context.
+- Use DINO-WM's `pusht_noise` dataset and its 90/10 split unchanged.
+- One K step per 5 env actions, matching their frameskip, so the action chunk is 5 × 2 = 10 dims.
+- DINOv2 ViT-S/14 patch tokens at 224×224, cached once (see [../subsystems/perception.md](../subsystems/perception.md)).
+- K-WM gets a 3-frame burn-in, so it sees the same context as DINO-WM's `num_hist: 3`.
+- K-WM's L_prop uses the same agent-position signal that DINO-WM feeds as proprio, so neither model gets extra supervision.
 
 ### 2. Success metric
 
-- **Primary: DINO-WM's own Push-T success criterion.** The episode succeeds if the T block's final position and orientation are within DINO-WM's thresholds of the goal state *(verify the exact thresholds in their eval code)*. This is computed from simulator state, not features, so neither model's cost function can game it.
-- **Goals: DINO-WM's evaluation protocol.** Goal states taken from held-out trajectories a fixed number of steps ahead of the start, 25 environment steps in their setup *(verify)*, 50 goals *(verify)*. Use their seeds and goal list if released, so DINO-WM numbers are directly comparable to the paper.
-- **Secondary metrics**, reported alongside but not used to rank:
-  - Final state error (position in pixels, angle in degrees), as a continuous version of success.
-  - Open-loop rollout error against horizon on validation episodes (see [../subsystems/diagnostics.md](../subsystems/diagnostics.md)), decoded features against real features for K-WM, predicted features against real features for DINO-WM.
-  - Wall-clock time per planning step on one stated GPU.
-- **Statistics.** 3 training seeds per model, each evaluated on all goals. Report mean and a 95% bootstrap interval over goals and seeds.
+- **Primary: DINO-WM's `eval_state`, reused verbatim.** That is position norm < 20 over agent and T, and angle < π/9. It is computed from simulator state, so neither model's cost can game it.
+- **Goals: DINO-WM's protocol.** 50 goals from the validation split at `goal_H = 5` (25 env steps), with their seeds (99, and env seeds 99·n + 1), so the DINO-WM row can be checked against the paper's 0.90.
+- **Two budgets, both reported:**
+  - **Open-loop:** one 5-step plan, executed fully. Paper value for DINO-WM: 0.86.
+  - **MPC with a fixed cap**, proposed at 4 replans (100 env steps), with success counted at any replan as in their code. **Decide** the cap. The uncapped setting is not comparable across models.
+- **Secondary:** final state distance (`state_dist`), position and angle error separately, the open-loop rollout error against horizon ([../subsystems/diagnostics.md](../subsystems/diagnostics.md)), and wall-clock per plan on one named GPU.
+- **Statistics.** 50 goals gives a standard error of about 0.04 near 0.9. Use 3 training seeds per model and 3 goal sets (seed 99 plus two others) per model, and report the mean with a 95% bootstrap interval over goals and seeds. Matching to within about ±0.05 should be called parity.
 
 ### 3. Planning budget
 
-DINO-WM and K-WM differ in what one model call costs (a ViT over 256 patch tokens × history vs a transformer over N_k tokens) and K-WM scores each candidate over N worlds. Matching only one thing would let either side claim the comparison was unfair, so the proposal is to match the search and report the compute.
+DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256 patch tokens and the other is a transformer over N_k tokens. K-WM also scores each candidate over N worlds. The proposal is to match the search and report the compute.
 
-- **Matched: the search.** Same planner (CEM), same candidates per iteration, elites, iterations and horizon in chunks, and MPC replanning every chunk. Take the values from DINO-WM's Push-T MPC config *(verify; recalled as 300 candidates, top 30, horizon 5)*.
-- **Reported: compute.** Model forward passes and wall-clock per planning step for both.
-- **K-WM at N = 1 and N = 4 worlds.** N = 1 has the same number of model rollouts as DINO-WM. N = 4 shows what sampled worlds buy at 4× rollouts.
-- **Both open-loop and MPC**, since DINO-WM reports both *(verify)* and open-loop success isolates model accuracy from replanning.
-
-**Conflict to resolve:** the overview's starting CEM setting is 4 iterations, while DINO-WM's Push-T CEM uses many more optimization steps *(verify the count)*. For the comparison, use DINO-WM's count for both models and keep 4 as K-WM's cheaper setting in a separate row.
+- **Matched search:** CEM with 300 candidates, 30 elites, **30 iterations**, horizon 5, var_scale 1, and the same open-loop and capped-MPC protocols for both. This replaces the overview's starting setting of 4 iterations for the comparison. The 4-iteration setting stays as a separate, cheaper K-WM row.
+- **Worlds:** K-WM at N = 1, which has the same number of rollouts as DINO-WM (300 × 30 × 5 = 45,000 model steps per plan), and at N = 4 (180,000).
+- **Cost:** DINO-WM's cost uses all patches of the final frame plus α = 1 times proprio. For parity, the main K-WM row decodes all 256 patches with D and adds the proprio head's prediction against the goal's agent position at α = 1. The overview's 64-patch, image-only cost becomes an ablation.
+- **Reported:** model forward passes and wall-clock per plan for both.
 
 ### 4. Baselines and ablations
 
 | Row | What it is | Question it answers |
 | --- | --- | --- |
-| DINO-WM, released checkpoint | Their model, their planner config | Does our eval reproduce their reported number? |
-| DINO-WM, retrained by us | Same data, our seeds | Variance of the baseline |
-| K-WM, full | As in the overview | Main result |
-| K-WM, deterministic | K_s removed (G = 0), no KL | Does the stochastic part matter on Push-T? |
-| K-WM, C writes K_d | Unpriced correction | Does the "C writes only K_s" rule matter? |
+| DINO-WM, released Push-T checkpoint | Their model, their planner config, our capped protocol | Does our harness reproduce 0.86 open-loop and about 0.90 MPC? |
+| DINO-WM, retrained by us | Same data, 3 seeds | Spread of the baseline (the paper itself shows 0.90 and 0.92) |
+| K-WM, full | As in the overview, matched search and cost | Main result |
+| K-WM, deterministic | K_s removed, no KL | Does the stochastic part matter on Push-T? |
+| K-WM, C writes K_d | Correction without the price | Does the "C writes only K_s" rule matter? |
 | K-WM, no L_roll | Best-of-N rollout loss off | Is the rollout loss needed for planning? |
 | K-WM, N = 1 vs 4, β = 0 vs > 0 | Planner settings | What do sampled worlds and risk aversion buy? |
+| K-WM, 64-patch image-only cost, 4 iterations | The overview's planning defaults | How much is lost at about 1/8 of the search compute? |
 | K-WM, N_k = 4 vs 8 | State size | How small can K be? |
 
-The first row comes first: if our harness cannot reproduce DINO-WM's published Push-T success with their checkpoint, nothing else is comparable.
+The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.
 
 ### 5. Beyond fully observed Push-T
 
-Fully observed Push-T does not exercise object permanence, which is K's main claimed advantage over a per-frame patch state.
+Fully observed Push-T does not test object permanence, which is K's main claimed advantage over a per-frame patch state.
 
-- **Occluded Push-T.** Same dataset and goals, with an occluder drawn over part of the board for a stretch of each episode, at evaluation and optionally in training. DINO-WM can be run on the same frames with its released checkpoint, so no new baseline training is needed for a first look.
-- **DINO-WM's other environments** with released checkpoints (PointMaze, Wall and the deformable tasks *(verify which have checkpoints)*). Wall is the most likely to need memory of something not currently visible.
+- **Occluded Push-T.** Same dataset and goals, with an occluder over part of the board for a stretch of each episode at evaluation, and optionally in training. DINO-WM's released checkpoint can be run on the same frames, so a first look needs no new baseline training.
+- **DINO-WM's other environments.** Paper Table 1 and Table 11 list PointMaze (2,000 trajectories, 0.98), Wall (1,920 trajectories, 0.96), Reacher (3,000 trajectories, 0.92), and Rope and Granular (1,000 trajectories each, scored by Chamfer distance). Wall is the most likely to need memory of something not currently in view. Which of these have released checkpoints is still to be checked in the repo README.
 
 ## Order of work
 
-1. Reproduce DINO-WM's Push-T number with their checkpoint and our eval harness.
-2. Build the feature cache from their dataset.
+1. Reproduce DINO-WM's Push-T numbers with their checkpoint, using our capped-MPC harness.
+2. Build the feature cache from `pusht_noise`.
 3. Train K-WM full and deterministic, 1 seed each, and run the rollout-error diagnostic before any planning.
-4. Plan with both at the matched budget; then fill in seeds and ablations.
+4. Plan with both at the matched budget, then fill in seeds and ablations.
 5. Occluded Push-T.
 
 ## Open questions for Andrew
 
-1. **Success metric.** Is DINO-WM's state-threshold success the headline number, with final state error as secondary? Or should the headline be a continuous error so small differences show?
-2. **Budget matching.** Is "match the search, report compute" acceptable, or do you want a matched wall-clock row too (each model gets the same seconds per planning step)?
-3. **CEM iterations.** Adopt DINO-WM's iteration count for K-WM in the comparison, keeping 4 as a separate cheap row?
-4. **Goal cost.** K-WM's cost decodes 64 patches; DINO-WM compares all patch features directly *(verify)*. Keep 64 for K-WM, or use all 256 for parity in the main row?
-5. **Retraining DINO-WM.** Worth the compute to retrain it with our seeds, or is the released checkpoint enough?
-6. **Occlusion scenario.** Is occluded Push-T the right second test, or do you prefer one of DINO-WM's other environments because checkpoints already exist?
+1. **MPC cap.** DINO-WM's default replans with no limit until success. Is a cap of 4 replans (100 env steps) right, or do you want a different budget? Report open-loop alongside it either way?
+2. **Headline metric.** Use DINO-WM's state-threshold success as the headline, with state distance as secondary?
+3. **Budget matching.** Match the search (300 × 30 × 5) and report compute, or also add a matched wall-clock row?
+4. **Cost parity.** Is it acceptable for K-WM's main row to use the proprio head in the cost, like DINO-WM's α = 1 proprio term, with the overview's image-only cost as an ablation?
+5. **Retraining DINO-WM.** Worth the compute for 3 seeds, or is the released checkpoint enough?
+6. **Second test.** Is occluded Push-T the right next scenario, or should it be Wall, where DINO-WM already has numbers?
 7. **Compute.** Which GPU should wall-clock be reported on?
