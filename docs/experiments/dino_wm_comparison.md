@@ -76,12 +76,14 @@ The success check includes the **agent's** position, so a goal image also fixes 
 
 ### 2. Success metric
 
-- **Primary: DINO-WM's `eval_state`, reused verbatim.** That is position norm < 20 over agent and T, and angle < π/9. It is computed from simulator state, so neither model's cost can game it.
+- **Two primary metrics (decided), both from DINO-WM's `eval_state`, reused verbatim.** Both are computed from simulator state, so neither model's cost can game them.
+  - **Success rate:** position norm < 20 over agent and T, and angle < π/9. This is directly comparable to DINO-WM's published numbers.
+  - **Final state distance** (`state_dist`): the norm between final and goal state, averaged over episodes. It is continuous, so it shows a model getting closer even when neither clears the threshold.
 - **Goals: DINO-WM's protocol.** 50 goals from the validation split at `goal_H = 5` (25 env steps), with their seeds (99, and env seeds 99·n + 1), so the DINO-WM row can be checked against the paper's 0.90.
 - **Two budgets, both reported:**
   - **Open-loop:** one 5-step plan, executed fully. Paper value for DINO-WM: 0.86.
   - **MPC with a fixed cap**, proposed at 4 replans (100 env steps), with success counted at any replan as in their code. **Decide** the cap. The uncapped setting is not comparable across models.
-- **Secondary:** final state distance (`state_dist`), position and angle error separately, the open-loop rollout error against horizon ([../subsystems/diagnostics.md](../subsystems/diagnostics.md)), and wall-clock per plan on one named GPU.
+- **Secondary:** position and angle error separately, the open-loop rollout error against horizon ([../subsystems/diagnostics.md](../subsystems/diagnostics.md)), and wall-clock per plan on one named GPU.
 - **Statistics.** 50 goals gives a standard error of about 0.04 near 0.9. Use 3 training seeds per model and 3 goal sets (seed 99 plus two others) per model, and report the mean with a 95% bootstrap interval over goals and seeds. Matching to within about ±0.05 should be called parity.
 
 ### 3. Planning budget
@@ -131,12 +133,12 @@ Fully observed Push-T does not test object permanence, which is K's main claimed
 
 - **Budget matching:** match the search settings; speed is only a side note if K-WM is faster (Andrew, 2026-11-28).
 - **CEM iterations:** run both methods at 30 and both at 4 (Andrew, 2026-11-28).
+- **Metrics:** success rate and final state distance are both primary (Andrew, 2026-11-28).
 
 ## Open questions for Andrew
 
 1. **MPC cap.** DINO-WM's default replans with no limit until success. Is a cap of 4 replans (100 env steps) right, or do you want a different budget? Report open-loop alongside it either way?
-2. **Headline metric.** Use DINO-WM's state-threshold success as the headline, with state distance as secondary?
-3. **Cost parity.** Is it acceptable for K-WM's main row to use the proprio head in the cost, like DINO-WM's α = 1 proprio term, with the overview's image-only cost as an ablation?
-4. **Retraining DINO-WM.** Worth the compute for 3 seeds, or is the released checkpoint enough?
-5. **Second test.** Is occluded Push-T the right next scenario, or should it be Wall, where DINO-WM already has numbers?
-6. **Compute.** Which GPU should the speed side note be measured on?
+2. **Cost parity.** Is it acceptable for K-WM's main row to use the proprio head in the cost, like DINO-WM's α = 1 proprio term, with the overview's image-only cost as an ablation?
+3. **Retraining DINO-WM.** Worth the compute for 3 seeds, or is the released checkpoint enough?
+4. **Second test.** Is occluded Push-T the right next scenario, or should it be Wall, where DINO-WM already has numbers?
+5. **Compute.** Which GPU should the speed side note be measured on?
