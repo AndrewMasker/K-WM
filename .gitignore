@@ -221,9 +221,3 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-
-# K-WM run and result directories
-runs/
-results/
-outputs/
-multirun/

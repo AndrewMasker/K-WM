@@ -1,6 +1,0 @@
-name: diagnostics
-split: val
-n_batches: 8
-batch_size: 16
-horizon: 10
-n_samples: 4

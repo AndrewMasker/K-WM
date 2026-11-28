@@ -1,9 +1,0 @@
-# DINO-WM baseline wrapper; evaluated from its released checkpoint.
-name: dino_wm
-checkpoint: null
-history: 3
-frameskip: 5
-modalities: ${data.modalities}
-action_dim: ${data.action_dim}
-action_chunk: ${data.action_chunk}
-proprio_dim: ${data.proprio_dim}
