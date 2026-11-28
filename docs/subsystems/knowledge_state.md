@@ -31,7 +31,7 @@ Folding a sample commits K to one world. The full belief after seeing Oₜ₊₁
 
 | Setting | Start at | Where it comes from |
 | --- | --- | --- |
-| N_k | 4–8, all active | Push-T needs the agent, the T block and the goal, with spares |
+| N_k | 64, all active; tunable (sweep 16, 64, 256) | Push-T's pose threshold needs more than one token per object: DINO-WM's single global token scored 0.44 against 0.90 for the patch grid. DINO-WM uses 256 patch tokens of 384 dimensions per frame over 3 frames; 64 is one frame's grid pooled 2×2, gives Slot Attention enough tokens to split, and stays far cheaper per step than 768 patch tokens |
 | d | to set | Open in the overview |
 | Token normalization | to choose: SimNorm, LayerNorm or sphere | Open in the overview. Applied after P's update and after F |
 | Initialization | Draws from a learned Gaussian | Per-token learned values are the fallback |
@@ -50,7 +50,7 @@ These should hold in code and are worth asserting in tests.
 
 At the start of an episode the N_k tokens are drawn from a learned Gaussian. The draws differ, which breaks the symmetry an equivariant update would otherwise preserve, and N_k can change without retraining. P makes slots from these tokens, its probabilities say what scenes usually hold, and the first correction on O₀ draws a sample that F folds in. The KL terms apply to this step like any other.
 
-The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits. Because the slots are a set, the first step can draw more slots than later ones. A burn-in over a few frames and actions can replace the single first step.
+The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits, 512 at the starting sizes. Because the slots are a set, the first step can draw more slots than later ones. A burn-in over a few frames and actions can replace the single first step.
 
 Fallback: give each token its own learned initial value. It breaks the symmetry more reliably, but ties N_k to an index.
 

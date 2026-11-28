@@ -56,10 +56,11 @@ A one-hot pick through its group's table is a lookup. The sum over groups, added
 | Setting | Start at |
 | --- | --- |
 | n_g × n_c | 8 × 16 per slot, 32 bits per slot per step at most |
-| N_s | to set |
+| N_s | 16, tunable (sweep 8, 16, 32). About four knowledge tokens per slot at N_k = 64; Slot Attention splits poorly over very few tokens |
 | Slot Attention iterations | to set, a few |
 | Uniform mix | 1% |
-| Bits per step | at most N_s · n_g · log₂ n_c |
+| Free bits | 0.0625 nat per slot, 1 nat per step at N_s = 16 (see [training.md](training.md)) |
+| Bits per step | at most N_s · n_g · log₂ n_c, 16 × 32 = 512 at the starting sizes |
 
 ## Failure modes
 

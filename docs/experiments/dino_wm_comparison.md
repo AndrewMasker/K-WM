@@ -6,7 +6,7 @@ Status: **draft for Andrew's review.** Decisions marked **Decide** need a call b
 
 ## The claim being tested
 
-On fully observed Push-T, with the same frozen encoder, the same data and the same search, K-WM plans at least as well as DINO-WM. A small gain is not the interesting result here, because DINO-WM is already at 0.90. The interesting result is matching it with a much smaller state (N_k tokens instead of 3 frames × 256 patch tokens), then pulling ahead once part of the scene is hidden. Push-T is the parity check, and the occlusion variant below is where the method should show its benefit.
+On fully observed Push-T, with the same frozen encoder, the same data and the same search, K-WM plans at least as well as DINO-WM. A small gain is not the interesting result here, because DINO-WM is already at 0.90. The interesting result is matching it with a much smaller state (N_k = 64 tokens instead of 3 frames × 256 patch tokens of 384 dimensions), then pulling ahead once part of the scene is hidden. Push-T is the parity check, and the occlusion variant below is where the method should show its benefit.
 
 ## What DINO-WM does on Push-T
 
@@ -92,8 +92,8 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256
 
 - **Matched search (decided).** Fairness comes from identical search settings, not from equal compute. Both models use the same CEM: 300 candidates, 30 elites, horizon 5, var_scale 1, under the same open-loop and capped-MPC protocols.
 - **Two iteration counts, both run for both models (decided):**
-  - **30 iterations**, DINO-WM's Push-T setting (`conf/plan_pusht.yaml:53`).
-  - **4 iterations**, the overview's starting setting.
+  - **30 iterations**, DINO-WM's Push-T setting (`conf/plan_pusht.yaml:53`) and K-WM's default. This is the main result.
+  - **4 iterations**, K-WM's earlier default, kept as an ablation of a small search budget.
 - **Worlds:** K-WM at N = 1, which has the same number of rollouts as DINO-WM (300 × 30 × 5 = 45,000 model steps per plan at 30 iterations, 6,000 at 4), and at N = 4 (4× those).
 - **Cost:** DINO-WM's cost uses all patches of the final frame plus α = 1 times proprio. For parity, the main K-WM row decodes all 256 patches with D and adds the proprio head's prediction against the goal's agent position at α = 1. The overview's 64-patch, image-only cost becomes an ablation.
 - **Speed is a side note.** Model forward passes and wall-clock per plan are logged for both. Mention them only if K-WM turns out to be faster; they are not part of the comparison.
@@ -111,8 +111,8 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256
 | K-WM, no L_roll | Best-of-N rollout loss off | Is the rollout loss needed for planning? |
 | K-WM, N = 1 vs 4, β = 0 vs > 0 | Planner settings | What do sampled worlds and risk aversion buy? |
 | K-WM, 64-patch image-only cost | The overview's planning cost | How much does the cheaper cost lose? |
-| K-WM, N_k = 4 vs 8 | State size | How small can K be? |
-| K-WM, N_s varied | Number of sample slots, at fixed n_g × n_c | How many bits per step does Push-T need? |
+| K-WM, N_k = 16, 64 (default), 256 | State size; 256 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops, and does a full patch-grid's worth of tokens help? |
+| K-WM, N_s = 8, 16 (default), 32 | Number of sample slots, at fixed n_g × n_c and fixed free bits per slot (256, 512, 1,024 bits per step) | How many bits per step does Push-T need? |
 
 The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.
 
@@ -134,7 +134,7 @@ Fully observed Push-T does not test object permanence, which is K's main claimed
 ## Decided
 
 - **Budget matching:** match the search settings; speed is only a side note if K-WM is faster (Andrew, 2026-11-28).
-- **CEM iterations:** run both methods at 30 and both at 4 (Andrew, 2026-11-28).
+- **CEM iterations:** run both methods at 30 and both at 4 (Andrew, 2026-11-28). K-WM's default raised to 30 to match DINO-WM (Andrew, 2026-11-28), so the 4-iteration runs become the ablation.
 - **Metrics:** success rate and final state distance are both primary (Andrew, 2026-11-28).
 
 ## Open questions for Andrew
