@@ -1,0 +1,4 @@
+# @package model.norm
+name: layernorm
+eps: 1.0e-5
+affine: false

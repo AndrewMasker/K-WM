@@ -1,0 +1,16 @@
+# docs/subsystems/planning.md defaults. 300 x 30 x 5 matches DINO-WM's Push-T planner.
+name: cem
+candidates: 300
+elites: 30
+iters: 30
+worlds: 4
+horizon: 5
+init_std: 1.0
+min_std: 0.05
+action_low: -1.0
+action_high: 1.0
+beta: 0.0
+cost:
+  name: feature_goal
+  n_patches: 64        # DINO-WM parity: null (all patches) and proprio_weight 1.0
+  proprio_weight: 0.0
