@@ -208,3 +208,29 @@ def test_ambiguous_pusht_members_are_listed():
     assert dl.pick_pusht_member(["outputs/pusht/checkpoints/model_latest.pth",
                                  "outputs/pusht_old/checkpoints/model_latest.pth"]) == \
         "outputs/pusht/checkpoints/model_latest.pth"
+
+
+def test_skips_macos_junk_in_both_zips(tmp_path):
+    """The real outputs.zip has __MACOSX/... /._model_latest.pth beside the real checkpoint."""
+    osf = FakeOSF({
+        "/checkpoints/outputs.zip": make_zip({
+            "outputs/pusht/checkpoints/model_latest.pth": CKPT,
+            "__MACOSX/outputs/pusht/checkpoints/._model_latest.pth": b"appledouble",
+            "outputs/pusht/hydra.yaml": b"cfg",
+            "__MACOSX/outputs/pusht/._hydra.yaml": b"appledouble",
+        }),
+        "/datasets/pusht_noise.zip": make_zip({
+            "pusht_noise/train/states.pth": b"s-train",
+            "pusht_noise/train/._states.pth": b"appledouble",
+            "pusht_noise/val/states.pth": b"s-val",
+            "pusht_noise/.DS_Store": b"ds",
+            "__MACOSX/pusht_noise/train/._states.pth": b"appledouble",
+        }),
+    })
+    run(osf, tmp_path)
+    assert (tmp_path / "checkpoints/pusht/model_latest.pth").read_bytes() == CKPT
+    assert (tmp_path / "checkpoints/pusht/hydra.yaml").read_bytes() == b"cfg"
+    root = tmp_path / "data/pusht_noise"
+    assert (root / "train/states.pth").read_bytes() == b"s-train"
+    junk = [p for p in tmp_path.rglob("*") if p.name.startswith("._") or p.name == ".DS_Store" or "__MACOSX" in p.parts]
+    assert junk == []
