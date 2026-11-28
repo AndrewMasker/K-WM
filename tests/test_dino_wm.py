@@ -339,3 +339,55 @@ def test_config_builds_the_push_t_model():
     c = model.cfg
     assert (c.n_patches, c.history, c.frameskip, c.model_action_dim, c.proprio_dim, c.token_dim) == (196, 3, 5, 10, 4, 404)
     assert (c.depth, c.heads, c.mlp_dim, c.dropout) == (6, 16, 2048, 0.1)
+
+
+def test_checkpoint_with_objects_built_from_arguments(tmp_path):
+    """The real checkpoint also pickles non-module objects (accelerate enums and the like)
+    that unpickle by calling their class with arguments. Those must not break loading."""
+    import enum
+
+    src = tiny_model(seed=1)
+    fake = {name: types.ModuleType(name) for name in ("accelerate", "accelerate.utils", "models", "models.misc")}
+
+    class DistributedType(str, enum.Enum):
+        NO = "NO"
+
+    class WithArgs:
+        def __init__(self, a, b):
+            self.a, self.b = a, b
+
+        def __reduce__(self):
+            return (type(self), (self.a, self.b), {"extra": 3})
+
+    class WithNewArgsEx:
+        def __new__(cls, *, size):
+            obj = super().__new__(cls)
+            obj.size = size
+            return obj
+
+        def __getnewargs_ex__(self):
+            return (), {"size": self.size}
+
+    for cls, mod in ((DistributedType, "accelerate.utils"), (WithArgs, "models.misc"), (WithNewArgsEx, "models.misc")):
+        cls.__module__, cls.__qualname__ = mod, cls.__name__
+        if "__new__" in vars(cls):
+            fn = getattr(vars(cls)["__new__"], "__func__", vars(cls)["__new__"])
+            fn.__module__, fn.__qualname__ = mod, f"{cls.__name__}.__new__"
+        setattr(fake[mod], cls.__name__, cls)
+    sys.modules.update(fake)
+    try:
+        src.predictor.dist = DistributedType.NO  # a plain attribute on a saved module
+        payload = {"epoch": 3, "predictor": src.predictor, "action_encoder": src.action_encoder,
+                   "proprio_encoder": src.proprio_encoder, "accelerator": DistributedType.NO,
+                   "misc": [WithArgs(1, torch.zeros(2)), WithNewArgsEx(size=4)]}
+        path = tmp_path / "model_latest.pth"
+        torch.save(payload, path)
+    finally:
+        for name in fake:
+            sys.modules.pop(name, None)
+        del src.predictor.dist
+
+    dst = tiny_model(seed=2)
+    assert load_released_checkpoint(dst, path) == 3
+    for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
+        assert torch.equal(a, b)

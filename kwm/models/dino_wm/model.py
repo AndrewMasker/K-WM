@@ -384,20 +384,60 @@ class DinoWM(nn.Module):
 
 
 class _StandIn(nn.Module):
-    """Takes the place of any DINO-WM class while unpickling; holds its state only."""
+    """Takes the place of any DINO-WM class while unpickling; holds its state only.
+
+    The real checkpoints also hold objects that are not modules, such as
+    enums and other small objects, which unpickle by calling their class with
+    arguments. So a stand-in accepts any arguments (kept in ``_standin_args``)
+    and any pickled state, and only the modules' parameters are ever used.
+    """
+
+    _origin = "?"
+
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.__dict__["_standin_args"] = (args, kwargs)
+
+    def __setstate__(self, state):
+        if isinstance(state, tuple) and len(state) == 2 and (state[0] is None or isinstance(state[0], dict)):
+            state = {**(state[0] or {}), **(state[1] or {})}  # (dict, slots) from __reduce_ex__
+        if not isinstance(state, dict):
+            self.__dict__["_standin_state"] = state
+            state = {}
+        if "_parameters" not in state:
+            nn.Module.__init__(self)
+        self.__dict__.update(state)
+        nn.Module.__setstate__(self, self.__dict__.copy())
 
     def forward(self, *args, **kwargs):  # pragma: no cover - never called
-        raise RuntimeError("stand-in module from a DINO-WM checkpoint; copy its state_dict instead")
+        raise RuntimeError(f"stand-in for {self._origin} from a DINO-WM checkpoint; copy its state_dict instead")
+
+    def __repr__(self):
+        return f"<stand-in for {self._origin}>"
+
+
+_STAND_INS: dict[tuple[str, str], type] = {}
+
+
+def _stand_in_for(module: str, name: str) -> type:
+    """One stand-in class per original class, so errors name the class they replace."""
+    key = (module, name)
+    if key not in _STAND_INS:
+        _STAND_INS[key] = type(name, (_StandIn,), {"__module__": "kwm.standin." + module, "_origin": f"{module}.{name}"})
+    return _STAND_INS[key]
 
 
 class _RemapUnpickler(pickle.Unpickler):
     def find_class(self, module: str, name: str):
         if module.split(".")[0] in {"models", "datasets", "planning", "env", "accelerate"}:
-            return _StandIn
+            return _stand_in_for(module, name)
         try:
             return super().find_class(module, name)
         except (ImportError, AttributeError):
-            return _StandIn
+            return _stand_in_for(module, name)
 
 
 _remap_pickle = _pytypes.SimpleNamespace(Unpickler=_RemapUnpickler, load=pickle.load, __name__="kwm_remap_pickle")
