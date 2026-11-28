@@ -10,6 +10,7 @@ import sys
 import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -391,3 +392,51 @@ def test_checkpoint_with_objects_built_from_arguments(tmp_path):
     assert load_released_checkpoint(dst, path) == 3
     for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
         assert torch.equal(a, b)
+
+
+# ------------------------------------------------------------ GPU memory
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 64])
+def test_chunked_cem_gives_the_same_plan(chunk):
+    """Scoring candidates in chunks only bounds memory: same costs, same plan."""
+    import dataclasses
+
+    model = tiny_model()
+    obs_0, obs_goal = random_obs(model, 2, 1), random_obs(model, 2, 1)
+    cfg = CEMConfig(num_samples=64, topk=8, opt_steps=3, chunk_size=None)
+    mu, hist = plan_cem(model, obs_0, obs_goal, cfg, generator=torch.Generator().manual_seed(0))
+    mu_c, hist_c = plan_cem(model, obs_0, obs_goal, dataclasses.replace(cfg, chunk_size=chunk),
+                            generator=torch.Generator().manual_seed(0))
+    assert torch.allclose(mu, mu_c, atol=1e-6) and np.allclose(hist, hist_c, atol=1e-6)
+
+
+def test_fused_attention_matches_and_loads_the_same_weights():
+    plain = tiny_model(seed=3)
+    fused = tiny_model(seed=4, fused_attention=True)
+    fused.load_state_dict(plain.state_dict(), strict=True)  # no new parameters or buffers
+    obs, act = random_obs(plain, 3, 1), random_act(plain, 3, 5)
+    a, _ = plain.rollout(obs, act)
+    b, _ = fused.rollout(obs, act)
+    for k in a:
+        assert torch.allclose(a[k], b[k], atol=1e-5, rtol=1e-4), k
+    # Also on a partial history (fewer than `history` frames), where the mask is sliced.
+    z = torch.randn(2, 2 * plain.cfg.n_patches, plain.cfg.token_dim)
+    assert torch.allclose(plain.predictor(z), fused.predictor(z), atol=1e-5, rtol=1e-4)
+
+
+def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
+    import warnings
+
+    from .conftest import FakeDino
+
+    def fake_load(repo, name):
+        warnings.warn("xFormers is not available (SwiGLU)", UserWarning)
+        warnings.warn("something else", UserWarning)
+        return FakeDino()
+
+    monkeypatch.setattr(torch.hub, "load", fake_load)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        DinoV2Encoder()
+    assert [str(w.message) for w in caught] == ["something else"]

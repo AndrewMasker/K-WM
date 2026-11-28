@@ -28,6 +28,8 @@ torchvision's ``Resize`` does on tensors, so we do not depend on torchvision.
 
 from __future__ import annotations
 
+import warnings
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -85,7 +87,11 @@ class DinoV2Encoder(nn.Module):
         super().__init__()
         self.name = name
         if backbone is None:
-            backbone = torch.hub.load("facebookresearch/dinov2", name)
+            with warnings.catch_warnings():
+                # DINOv2 warns three times that the optional xFormers package is
+                # missing; it then uses plain PyTorch layers, which is fine here.
+                warnings.filterwarnings("ignore", message=r"xFormers is not available", category=UserWarning)
+                backbone = torch.hub.load("facebookresearch/dinov2", name)
         self.backbone = backbone
         self.patch_size = getattr(backbone, "patch_size", DINOV2_PATCH_SIZE)
         self.emb_dim = backbone.num_features

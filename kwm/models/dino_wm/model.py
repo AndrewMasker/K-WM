@@ -104,6 +104,10 @@ class DinoWMConfig:
     mlp_dim: int = 2048
     dropout: float = 0.1
     emb_dropout: float = 0.0
+    # Use F.scaled_dot_product_attention in the predictor. Same weights and,
+    # up to float rounding, the same outputs; less GPU memory. Off by default
+    # so the default path is the one checked against the original code.
+    fused_attention: bool = False
     img_size: int = 224
     encoder: str = "dinov2_vits14"
     # Optimizers (conf/train.yaml training.*). DINO-WM uses AdamW for the
@@ -178,6 +182,7 @@ class DinoWM(nn.Module):
             dim_head=cfg.dim_head,
             dropout=cfg.dropout,
             emb_dropout=cfg.emb_dropout,
+            fused_attention=cfg.fused_attention,
         )
 
     @classmethod
