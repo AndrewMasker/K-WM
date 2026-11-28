@@ -105,7 +105,68 @@ Observations are dicts with `"visual"` and `"proprio"`. `"visual"` can be raw im
 
 **DINO-WM stops early by checking the simulator.** After every CEM iteration, DINO-WM's evaluator runs the current mean in the real environment and stops optimizing once every episode succeeds (`planning/cem.py:113–121`). That uses ground truth during planning. The port offers it as the optional `early_stop` callback, off by default. Turn it on only to reproduce DINO-WM's own numbers exactly.
 
-`plan_mpc` needs an environment with two methods, `execute(actions)` and `success()`. Push-T itself is not in this package; it belongs in `kwm/envs/`.
+`plan_mpc` needs an environment with two methods, `execute(actions)` and `success()`. The plan suite (`kwm/suites/suites.py`) provides one over the Push-T simulator in `kwm/envs/pusht.py`.
+
+## Running it
+
+Everything below runs from the repository root. The [Push-T pipeline](#the-push-t-pipeline) section explains each piece.
+
+**1. Set up the environment** (once). `uv sync` installs the package, its dependencies and pytest from `uv.lock` into `.venv`:
+
+```bash
+uv sync
+uv run pytest            # about a minute on CPU; no downloads
+```
+
+**2. Download DINO-WM's data and checkpoint** from [OSF](https://osf.io/bmw48/?view_only=a56a296ce3b24cceaf408383a175ce28). Unzip `pusht_noise.zip` so that `data/pusht_noise/train` and `data/pusht_noise/val` exist, and put the Push-T checkpoint at `checkpoints/pusht/model_latest.pth` (DINO-WM's plan script expects it at `outputs/pusht/checkpoints/model_latest.pth` inside OSF's `checkpoints` folder). Both folders are git-ignored. DINOv2 itself downloads from torch.hub the first time it is used.
+
+**3. Reproduce DINO-WM's Push-T result** with its checkpoint. This needs a GPU: CEM rolls out 300 candidates × 30 iterations for each of 50 goals.
+
+```bash
+uv run python -m kwm.eval experiment=dino_wm_pusht suite=plan \
+    model.checkpoint=checkpoints/pusht/model_latest.pth
+```
+
+This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`. The paper reports 0.86 open-loop and 0.90 MPC (Table 8). To match DINO-WM's own setup exactly, add `suite.max_replans=null suite.sim_early_stop=true`. That removes the replan cap and turns on DINO-WM's simulator early stop, which is off by default because it uses ground truth. Use `suite.modes=[open_loop]` to run open-loop only.
+
+**4. Retrain DINO-WM** (optional), from video as DINO-WM does:
+
+```bash
+uv run python -m kwm.train experiment=dino_wm_pusht
+uv run python -m kwm.eval run=runs/dino_wm_pusht/<time> suite=plan planner=dino_wm_cem
+```
+
+A run folder holds `config.yaml`, `metrics.jsonl` and `checkpoints/last.pt` plus one checkpoint per epoch (see `kwm/runs.py`). `eval run=...` rebuilds the model from that folder's saved config.
+
+**Training from cached tokens.** The model accepts DINOv2 tokens in place of images, so the encoder can run once ahead of time:
+
+```bash
+uv run python -m kwm.data.cache --root data/pusht_noise --out data/cache/pusht_dinowm_196 --episodes 500
+uv run python -m kwm.train experiment=dino_wm_pusht data.use_cache=true model.load_encoder=false data.n_episodes=500
+```
+
+Each frame costs 150 KB at float16. The full dataset is 18,500 episodes of 100–300 frames, which comes to several hundred GB, and that is why DINO-WM encodes on the fly. A cache makes sense for subsets and for quick experiments. DINO-WM uses no image augmentation, so training from the cache gives exactly the same signal as training from video.
+
+## The Push-T pipeline
+
+| Piece | File | Ported from (dino_wm@0a9492f) |
+| --- | --- | --- |
+| Simulator: physics, rendering, success test | `kwm/envs/pusht.py` | `env/pusht/pusht_env.py`, `pusht_wrapper.py` |
+| Batch of episodes for planning | `kwm/envs/base.py` | `env/venv.py` (run serially here) |
+| Dataset: trajectories, normalization, 4-frame windows | `kwm/data/datasets.py` | `datasets/pusht_dset.py`, `traj_dset.py` |
+| Token cache | `kwm/data/cache.py` | new |
+| Train loop | `kwm/train.py` | `train.py` (optimizers and loss only) |
+| Plan suite: goals, open-loop, MPC | `kwm/suites/suites.py` | `plan.py`, `planning/evaluator.py`, `planning/mpc.py` |
+| Eval entry point and run folders | `kwm/eval.py`, `kwm/runs.py` | new |
+| Model and planner registry | `kwm/registry.py`, `kwm/components.py` | new |
+
+How each piece was checked:
+
+- **Simulator.** I ran the original `PushTEnv` and the port side by side through 60 steps of pushing the T. States and rendered frames were identical. The port keeps DINO-WM's drawing and physics code unchanged and drops what Push-T never uses: other shapes, the coverage reward, keypoints and the display window.
+- **Dataset.** `pusht_noise` arrives already split into `train/` and `val/`. DINO-WM's `split_ratio: 0.9` is never used by its Push-T loader. Actions are divided by 100 and then z-scored, and proprio is z-scored, exactly as in `pusht_dset.py`.
+- **Goals.** The 50 goals are drawn with Python's `random` seeded with 99, in the same order as `plan.py`, so they should be the same goal set as in the paper. The CEM's own random draws cannot match DINO-WM's bit for bit, because torch's random stream depends on what else ran before, so expect a few goals to differ.
+- **Executing plans.** Each execution replays every action so far from the episode's start state, as DINO-WM's evaluator does.
+- **Not checked here.** The real data, the checkpoint and DINOv2, because the sandbox this was written in could not reach OSF or the DINOv2 weights host. The tests use a fake dataset rendered by the real simulator and a tiny stand-in for DINOv2.
 
 ## The released checkpoint
 
@@ -120,7 +181,7 @@ DINOv2 is loaded from `torch.hub` (`facebookresearch/dinov2`, `dinov2_vits14`) o
 - I built the original `VWorldModel` from the cloned repo at full Push-T size and saved a checkpoint the way `train.py` does. I then loaded it into `DinoWM` in a process without the original repo. `z_loss`, `z_visual_loss`, `z_proprio_loss` and a 5-step rollout all matched exactly.
 - With the same seed, `plan_cem` returned exactly the same action means as the original `CEMPlanner`.
 - `tests/test_dino_wm.py` covers the mask, causality, the parameter count, the token layout, the loss, rollout against the interface, the image pipeline, CEM, MPC, checkpoint loading and building from the configs.
-- Not yet checked: the real OSF checkpoint and the DINOv2 weights, because the sandbox the port was written in could not reach those hosts. Do this as the first step of the comparison's order of work: load the checkpoint and reproduce about 0.86 open-loop and 0.90 MPC.
+- Not yet checked: the real OSF checkpoint and the DINOv2 weights, because the sandbox the port was written in could not reach those hosts. [Running it](#running-it), step 3, is that check: it should give about 0.86 open-loop and 0.90 MPC.
 
 ## Open questions
 

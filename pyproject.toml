@@ -13,9 +13,16 @@ dependencies = [
     "numpy>=1.24",
     "hydra-core>=1.3",
     "omegaconf>=2.3",
+    # Push-T simulator (kwm/envs/pusht.py). pymunk 7 changed its API; DINO-WM used 6.8.
+    "pymunk>=6.8,<7",
+    "pygame>=2.5",
+    "opencv-python-headless>=4.6",
+    # Decoding the dataset's mp4 episodes (kwm/data/datasets.py).
+    "av>=12",
 ]
 
-[dependancy-groups]
+# `uv sync` installs these too; `pip install -e . --group dev` with pip >= 25.1.
+[dependency-groups]
 dev = ["pytest>=7"]
 
 [tool.setuptools.packages.find]

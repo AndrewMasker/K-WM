@@ -20,6 +20,7 @@ seed: 0
 run: null
 checkpoint: last.pt
 results_dir: results
+device: auto          # cuda if available
 
 hydra:
   run:

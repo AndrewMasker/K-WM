@@ -7,9 +7,19 @@ The agent's belief is a set of continuous knowledge tokens K. A prediction model
 - Subsystems: [docs/subsystems/](docs/subsystems/README.md)
 - Experiments: [docs/experiments/](docs/experiments/)
 
+## Quick start
+
+```bash
+uv sync && uv run pytest
+# DINO-WM's released Push-T checkpoint, DINO-WM's planning protocol (needs a GPU and the OSF downloads):
+uv run python -m kwm.eval experiment=dino_wm_pusht suite=plan model.checkpoint=checkpoints/pusht/model_latest.pth
+```
+
+See [docs/subsystems/dino_wm_baseline.md](docs/subsystems/dino_wm_baseline.md#running-it) for the downloads, training and the token cache.
+
 ## Code layout
 
-This is scaffolding. Each Python file holds only a one-line docstring saying what it is for and which doc covers it; the code is still to be written. The Hydra configs are complete, with defaults taken from the docs.
+The K-WM model files are still scaffolding: each holds only a one-line docstring saying what it is for and which doc covers it. The DINO-WM baseline and the pipeline it runs on (Push-T env, dataset, cache, train, eval, run folders, registry) are implemented. The Hydra configs are complete, with defaults taken from the docs.
 
 ```
 kwm/

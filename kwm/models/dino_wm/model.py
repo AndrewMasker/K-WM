@@ -360,6 +360,10 @@ class DinoWM(nn.Module):
             ),
         ]
 
+    def train_window(self) -> tuple[int, int]:
+        """(frames per training window, env steps between frames): (history + 1, frameskip) = (4, 5)."""
+        return self.cfg.history + 1, self.cfg.frameskip
+
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
         """State dict without the frozen encoder, which is reloaded from torch.hub."""
         return {k: v for k, v in self.state_dict().items() if not k.startswith("encoder.")}

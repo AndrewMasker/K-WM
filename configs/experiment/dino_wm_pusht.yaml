@@ -1,12 +1,14 @@
 # @package _global_
-# DINO-WM's released Push-T checkpoint behind the same interface and planner.
+# DINO-WM on Push-T. Evaluate the released checkpoint:
+#   python -m kwm.eval experiment=dino_wm_pusht suite=plan model.checkpoint=<path>/model_latest.pth
+# or retrain it:
+#   python -m kwm.train experiment=dino_wm_pusht
 defaults:
-  - override /data: pusht_dinov2
+  - override /data: pusht_dinowm
   - override /model: dino_wm
   - override /norm: identity
   - override /loss: none
-  - override /planner: cem
+  - override /planner: dino_wm_cem
 
 name: dino_wm_pusht
-planner:
-  cost: {n_patches: null, proprio_weight: 1.0}   # DINO-WM's cost: all patches plus proprio
+train: {epochs: 100, batch_size: 32}   # DINO-WM's conf/train.yaml

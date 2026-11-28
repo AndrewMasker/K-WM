@@ -227,3 +227,7 @@ runs/
 results/
 outputs/
 multirun/
+
+# Datasets, feature caches and downloaded checkpoints
+/data/
+/checkpoints/

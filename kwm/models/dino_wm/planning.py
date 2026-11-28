@@ -155,6 +155,7 @@ def plan_mpc(
     n_taken_actions: int = 5,
     max_replans: int | None = None,
     generator: torch.Generator | None = None,
+    early_stop: Callable[[torch.Tensor], bool] | None = None,
 ) -> dict[str, np.ndarray]:
     """Receding-horizon MPC around ``plan_cem`` (planning/mpc.py:73-140).
 
@@ -167,7 +168,11 @@ def plan_mpc(
     ``max_replans = None`` is DINO-WM's setting (no cap: replan until all
     succeed). The comparison doc proposes a cap of 4; pass it explicitly.
 
-    Returns {"success": (B,) bool, "replans_to_success": (B,) float, inf if never}.
+    ``early_stop`` is passed to every ``plan_cem`` call (DINO-WM's simulator
+    check; off by default).
+
+    Returns {"success": (B,) bool, "replans_to_success": (B,) float, inf if
+    never, "replans": number of replans run}.
     """
     cfg = cfg or CEMConfig()
     n_evals = obs_0["proprio"].shape[0]
@@ -178,7 +183,7 @@ def plan_mpc(
 
     it = 0
     while not is_success.all() and (max_replans is None or it < max_replans):
-        actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator)
+        actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator, early_stop=early_stop)
         taken = actions[:, :n_taken_actions].clone()
         taken[torch.as_tensor(is_success, device=taken.device)] = zero_action.to(taken.device)
         memo = actions[:, n_taken_actions:]
@@ -187,7 +192,7 @@ def plan_mpc(
         replans_to_success[newly] = it + 1
         is_success |= newly
         it += 1
-    return {"success": is_success, "replans_to_success": replans_to_success}
+    return {"success": is_success, "replans_to_success": replans_to_success, "replans": it}
 
 
 def _normalized_zero_action(model: DinoWM) -> torch.Tensor:
