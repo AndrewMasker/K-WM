@@ -21,7 +21,8 @@ kwm/
   models/
     base.py      WorldModel interface: init_belief, predict, correct, decode, loss
     kwm/         model.py, predictor.py (P), corrector.py (C), readout.py (R), folder.py (F), decoder.py (D)
-    dino_wm/     model.py: DINO-WM baseline behind the same interface
+    dino_wm/     DINO-WM baseline behind the same interface, ported from its released code:
+                 model.py, predictor.py, embeddings.py, encoder.py, planning.py (see docs/subsystems/dino_wm_baseline.md)
   modules/       norms.py, attention.py, slots.py, sampling.py, heads.py
   losses/        base.py, terms.py
   planning/      base.py, cem.py, mppi.py, costs.py
