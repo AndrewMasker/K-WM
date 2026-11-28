@@ -160,6 +160,12 @@ def find_checkpoint_zip(files: list[RemoteFile]) -> RemoteFile | None:
     return min(hits, key=lambda f: len(f.path)) if hits else None
 
 
+def is_mac_junk(name: str) -> bool:
+    """macOS archive junk: anything under __MACOSX/, and AppleDouble "._" files."""
+    parts = name.split("/")
+    return "__MACOSX" in parts or parts[-1].startswith("._") or parts[-1] == ".DS_Store"
+
+
 def pick_pusht_member(names: list[str]) -> str:
     """The Push-T model_latest.pth among a checkpoints zip's members.
 
@@ -167,6 +173,7 @@ def pick_pusht_member(names: list[str]) -> str:
     ``outputs/pusht/checkpoints/model_latest.pth``). Stops with a listing of
     the candidates if that does not single one out.
     """
+    names = [n for n in names if not is_mac_junk(n)]
     hits = [n for n in names if n.endswith("model_latest.pth") and "pusht" in n.lower()]
     exact = [n for n in hits if "pusht" in n.lower().split("/")[:-1]]
     for group in (exact, hits):
@@ -195,17 +202,17 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
     """Unzip so that <data_dir>/pusht_noise/{train,val} exist, whatever folder prefix the zip uses."""
     target = data_dir / "pusht_noise"
     with zipfile.ZipFile(zip_path) as z:
-        names = z.namelist()
+        names = [n for n in z.namelist() if not is_mac_junk(n)]
         marker = next((n for n in names if n.endswith("train/states.pth")), None)
         if marker is None:
             raise SystemExit(f"{zip_path.name} has no train/states.pth; first entries: {names[:10]}")
         prefix = marker[: -len("train/states.pth")]  # e.g. "pusht_noise/" or "data/pusht_noise/"
         print(f"  extracting {zip_path.name} (prefix {prefix!r}) to {target}")
         for info in z.infolist():
-            if not info.filename.startswith(prefix) or info.is_dir():
+            if not info.filename.startswith(prefix) or info.is_dir() or is_mac_junk(info.filename):
                 continue
             rel = info.filename[len(prefix):]
-            if rel.startswith("__MACOSX") or not rel:
+            if not rel:
                 continue
             out = target / rel
             out.parent.mkdir(parents=True, exist_ok=True)
