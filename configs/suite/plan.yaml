@@ -1,0 +1,13 @@
+# DINO-WM's protocol: 50 goals from the validation split, seed 99.
+name: plan
+n_goals: 50
+seed: 99
+max_replans: 4          # proposed cap (100 env steps); still to be decided
+chunks_per_replan: 5
+env:
+  name: pusht
+  encoder: dinov2_vits14
+  goal_source: dset
+  goal_horizon: 5
+  success_pos: 20.0
+  success_angle: 0.3490658503988659   # pi / 9

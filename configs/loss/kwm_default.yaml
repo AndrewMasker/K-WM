@@ -1,0 +1,10 @@
+# The objective from docs/subsystems/training.md. Each term: a class (name),
+# a weight and its own settings. Weight 0 skips a term; ~loss.terms.<key> drops it.
+name: weighted
+terms:
+  rec:  {name: rec,    weight: 1.0}
+  dyn:  {name: kl_dyn, weight: 0.5, free_bits_per_slot: 0.0625, kl_uniform_mix: 0.0}
+  rep:  {name: kl_rep, weight: 0.1, free_bits_per_slot: 0.0625, kl_uniform_mix: 0.0}
+  prop: {name: prop,   weight: 1.0, scale: 1.0}
+  var:  {name: var,    weight: 1.0, threshold: 0.1}
+  roll: {name: roll,   weight: 0.0, n_rollouts: 4, horizon: 4, every: 4}   # lambda_roll set per run
