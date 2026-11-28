@@ -1,6 +1,6 @@
-# Knowledge-State (K) World Model — K-only Method
+# Knowledge-State (K) World Model — Method
 
-This is the stripped-down version of the method: the agent's whole belief lives in one set of knowledge tokens **K**, moved forward by a prediction model P and a correction model C ("P predicts, C corrects"). There is no world-model state **W**; what the full design kept in W is either re-inferred into K each episode or learned into the network weights.
+The agent's whole belief lives in one set of knowledge tokens **K**, moved forward by a prediction model P and a correction model C ("P predicts, C corrects").
 
 Working doc (Claude Docs): https://claude.ai/artifact/2uDgCkJvYZ2sFWqPyNJ3Qp
 
@@ -23,7 +23,7 @@ When planning, P runs alone over many candidate actions; in the real loop, C cor
 
 ## Core ideas
 
-Five choices define the K-only method; the sections below develop each one.
+Five choices define the method; the sections below develop each one.
 
 - **Predict, then correct.** P imagines the next K from K and a candidate action, with no observation, and is what planning searches over. C takes P's prediction for the action actually taken and corrects it with the observation that followed, rather than rebuilding K from scratch. These are the predict and update steps of a Bayes filter, as in Dreamer's RSSM.
 - **Memory plus sampled possibilities.** Each token has a deterministic part that carries memory and a stochastic part of categorical picks that carries what could turn out more than one way. An imagined rollout samples one coherent branch, so P can imagine several distinct futures instead of blurring them into an average.
@@ -31,7 +31,7 @@ Five choices define the K-only method; the sections below develop each one.
 - **Grounded on a fixed target.** A decoder D must recover the frozen encoders' observation tokens O from the state C built. No trained parameter can make O easier to predict, so it is the one target that keeps K from collapsing; every other loss is a stabilizer.
 - **A set of tokens that look for their content.** K is an unordered set of tokens. Each knowledge token reads the observation by querying the encoder tokens where it expects its content to be, through the perception readout R.
 
-Without W, slow properties of the world such as friction have two homes: the network weights, when they are fixed across the dataset, or K_d, re-inferred from scratch each episode when they vary. Nothing stops P from changing them mid-rollout.
+Slow properties of the world such as friction have two homes: the network weights, when they are fixed across the dataset, or K_d, re-inferred from scratch each episode when they vary. Nothing stops P from changing them mid-rollout.
 
 ## Notation
 
@@ -160,7 +160,7 @@ $$
 
 When P's prediction is right, π matches π̂ and C adds nothing; the difference between them is C's correction, in the spirit of the Kalman update.
 
-- **The action is optional for C.** K̂ₜ₊₁ already accounts for aₜ. Pass it to C as well only if knowing what was attempted helps: without W, C is now the only place an episode's friction can be inferred, and a push that moved nothing says something about it.
+- **The action is optional for C.** K̂ₜ₊₁ already accounts for aₜ. Pass it to C as well only if knowing what was attempted helps: C is the only place an episode's friction can be inferred, and a push that moved nothing says something about it.
 - **Missing observations are easy.** With no observation at a step, P's prediction stands: K_s is sampled from π̂ instead of π.
 
 ## Observations and perception
@@ -187,7 +187,7 @@ $$
 3. Each predicted knowledge token issues a query ("this is what I am looking for, and where I expect it now"). The query is compared against the keys of all observation tokens and returns a weighted mix of their values.
 4. The result is one perception token per knowledge token, paired one-to-one with the tokens of K.
 
-Because the encoders are frozen, observation tokens can be precomputed and cached, so only P, C and the decoder heads are trained. The full design's static queries, which surface new objects for the gated pool, are not needed with a fixed token set.
+Because the encoders are frozen, observation tokens can be precomputed and cached, so only P, C and the decoder heads are trained.
 
 ### Vision encoder options
 
@@ -249,7 +249,7 @@ L_rec is the only grounding loss, so what it rewards is what K holds. Anything c
 
 ## Training loop
 
-Training runs over single episodes, with backpropagation through a window of a few dozen steps. With no W there are no chains of episodes, no dice carried between them and no cross-episode backpropagation. Each real step runs in this order:
+Training runs over single episodes, with backpropagation through a window of a few dozen steps. Each real step runs in this order:
 
 1. P predicts K, with noise added to its inputs.
 2. C corrects the prediction with the next observation and samples K_s.
@@ -260,7 +260,7 @@ Noise on P's inputs, a residual update and per-step normalization of K_d carry t
 
 **Starting an episode.** K_d starts from a learned initial value for each token slot, which breaks the symmetry between tokens. P's probabilities from it say what scenes usually hold, and one C step on the first frame O₀ samples K_s from C's probabilities. The KL terms apply to this first step too, so the start is trained like any other step.
 
-The full design started K from a single still frame to keep physics out of K. Without W that reason is gone, so K could also start from a short burn-in of a few frames and actions, as DINO-WM conditions on frame history.
+K can also start from a short burn-in of a few frames and actions, as DINO-WM conditions on frame history.
 
 ## Planning
 
@@ -291,7 +291,7 @@ Each candidate is scored over N sampled futures. The planner draws one set of N 
 | Starting K_s | C's latest probabilities π: what the agent is unsure of now | One set per world, shared by all candidates |
 | K_s at each imagined step | P's probabilities π̂ | One set per world and step, shared by all candidates |
 
-A candidate's N costs are then combined. Start with the mean plus a small β times the standard deviation, which penalizes unpredictable outcomes, and compare against β = 0. Without W, the worlds differ only in what K is unsure of, not in the physics.
+A candidate's N costs are then combined. Start with the mean plus a small β times the standard deviation, which penalizes unpredictable outcomes, and compare against β = 0.
 
 ### Guarding against exploitation
 
@@ -310,7 +310,7 @@ The search will find P's mistakes where it can. For the first tests: clamp and s
 
 ## Rollout stability
 
-Rolling K forward with P is an autoregressive rollout of a continuous latent state, so errors compound. The P/C pair matches Dreamer's RSSM, so most failure modes have known fixes. Dropping W reopens one risk the full design handled: drift in static quantities.
+Rolling K forward with P is an autoregressive rollout of a continuous latent state, so errors compound. The P/C pair matches Dreamer's RSSM, so most failure modes have known fixes.
 
 | Risk | What goes wrong | Mitigations |
 | --- | --- | --- |
@@ -320,7 +320,7 @@ Rolling K forward with P is an autoregressive rollout of a continuous latent sta
 | Scale drift | Iterating a learned map can explode or shrink K out of the region P was trained on | Normalize each token's K_d after every step (SimNorm, LayerNorm or a sphere projection). Track token norms against rollout length |
 | Planner exploitation | The search finds sequences where P is wrong in a way that looks like reaching the goal | Short horizons and replanning every step. An ensemble of P with a disagreement penalty. Keep actions near the training data |
 | Too many steps | Compounding grows with the number of autoregressive steps | Coarser time steps, each taking a chunk of actions |
-| Drift in static quantities | Friction and other episode-level properties now live in K_d, so P can change them mid-rollout | None by design. Watch probes of these properties along open-loop rollouts; the residual update makes leaving them alone the default |
+| Drift in static quantities | Friction and other episode-level properties live in K_d, so P can change them mid-rollout | No structural guard. Watch probes of these properties along open-loop rollouts; the residual update makes leaving them alone the default |
 | Averaging under uncertainty | A deterministic P trained with L1/L2 predicts the mean of possible outcomes | Handled by K_s: each rollout samples one branch |
 | Belief certainty | Without observations, belief should get less certain | Handled by C's probabilities π: spread-out groups are what the agent does not know |
 
@@ -356,7 +356,7 @@ Roll P open-loop from C's states, decode each imagined state with D, and compare
 
 - **Does uncertainty survive more than one step?** K keeps one sample of K_s, and P folds it into K_d, so neither P nor C can tell a confident pick from a lucky draw. Under occlusion the belief can lock onto one guess, and nothing penalizes that until the object reappears. Options: pass each group's entropy beside the sample, carry M belief particles in the real loop, or accept Dreamer's behavior and test it with an occlusion diagnostic.
 - **Should C's correction be a residual on P's logits?** C's head reads K_d and Z but not π̂, so "C adds nothing when P is right" must be learned rather than being the default. One option: C's logits = P's logits + a learned correction.
-- **Should C also get the action?** Without W, C is the only place an episode's friction can be inferred, and what was attempted matters for that.
+- **Should C also get the action?** C is the only place an episode's friction can be inferred, and what was attempted matters for that.
 - **How many groups and options does K_s need?**
 - **Which normalization for K_d** (SimNorm, LayerNorm or a sphere projection), and the variance-floor threshold to match it. A floor set too high for the normalization is always active, and it forces noise into tokens that hold something truly constant, such as Push-T's fixed goal.
 
@@ -379,4 +379,3 @@ Roll P open-loop from C's states, decode each imagined state with D, and compare
 
 - What is the DINO-WM comparison: dataset, success metric, matched planning budget, and ablations?
 - Which further test scenarios, beyond fully observed Push-T, show the object-permanence benefit, preferably ones with DINO-WM pretrained checkpoints?
-- When should W come back, and with which randomized-physics data?
