@@ -23,7 +23,7 @@ $$
 
 - Computed once per step and used twice with the stop-gradient on opposite sides.
 - Well defined because P and C read the same slots Q (see [samples.md](samples.md)).
-- **Free bits.** The KL is clipped below a floor, `max(kl, free_bits)`, applied to each of L_dyn and L_rep as DreamerV3 does. The floor is set **per slot**, so changing N_s does not change what a bit costs; start around 1 nat per step in total at the starting size.
+- **Free bits.** The KL is clipped below a floor, `max(kl, free_bits)`, applied to each of L_dyn and L_rep as DreamerV3 does. The floor is set **per slot**, so changing N_s does not change what a bit costs; start at 0.125 nat per slot, which is 1 nat per step in total at the starting N_s = 8 (DreamerV3's total).
 - Whether to apply the 1% uniform mix inside the KL is open; DreamerV3 does, and it prevents spikes when C picks an option P gave near-zero probability.
 - An EMA copy of C as P's target is the fallback if balancing is not stable.
 
@@ -53,7 +53,7 @@ for t in window (t = −1 is the first frame O₀):
 backprop through the window; carry K detached into the next window of the same episode
 ```
 
-**First step.** The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits. It may draw more slots than later steps, or be replaced by a burn-in over a few frames and actions.
+**First step.** The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits, 256 at the starting sizes. It may draw more slots than later steps, or be replaced by a burn-in over a few frames and actions.
 
 ## Data
 
@@ -63,7 +63,7 @@ backprop through the window; carry K detached into the next window of the same e
 
 ## Settings still to choose
 
-d, N_k within 4–8, N_s, Slot Attention iterations, free-bits value per slot, λ_roll and its horizon schedule, input-noise scale, PCA size, L_prop scale, variance-floor threshold τ (must match the token normalization), window length, chunk size.
+d, N_k (starts at 16), N_s (starts at 8), Slot Attention iterations, free-bits value per slot (starts at 0.125 nat), λ_roll and its horizon schedule, input-noise scale, PCA size, L_prop scale, variance-floor threshold τ (must match the token normalization), window length, chunk size.
 
 ## What to log every run
 
