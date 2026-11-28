@@ -7,3 +7,4 @@ Project: This is a latent knowledge belief world model project.
 ## Reference (read when relevant)
 - Docs for each subsystem are in `docs/subsystems/` (index: `docs/subsystems/README.md`)
 - Experiment proposals are in `docs/experiments/`
+- Code layout: `README.md`

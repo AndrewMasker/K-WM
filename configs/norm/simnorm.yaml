@@ -1,0 +1,4 @@
+# @package model.norm
+name: simnorm
+group_size: 8
+temperature: 1.0
