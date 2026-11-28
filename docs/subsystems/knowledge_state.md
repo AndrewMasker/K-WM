@@ -1,25 +1,31 @@
 # Knowledge state K
 
-K is the agent's whole belief about itself and the world. Every other subsystem either writes it (P writes K_d, C writes K_s), reads it (D, readout heads, the planner), or is queried by it (R).
+K is the agent's whole belief about itself and the world, held as a set of continuous tokens. Every other subsystem either writes it (P predicts K̂, F folds samples into it), reads it (C, D, readout heads, the planner), or is queried by it (R). What could turn out more than one way does not live in K; it enters through the sample tokens described in [samples.md](samples.md).
 
 ## Structure
 
-K is an unordered set of N_k tokens. Token i at step t is
+K is an unordered set of N_k continuous tokens:
 
 $$
-\mathbf{k}_t^{i} = [\,\mathbf{k}_{d,t}^{i} \mid \mathbf{k}_{s,t}^{i}\,], \quad \mathbf{k}_{d,t}^{i} \in \mathbb{R}^{d}, \quad \mathbf{k}_{s,t}^{i} \in \{0,1\}^{G \times C}
+\mathbf{K}_t = \{\mathbf{k}_t^{1}, \dots, \mathbf{k}_t^{N_k}\}, \qquad \mathbf{k}_t^{i} \in \mathbb{R}^{d}
 $$
 
-with each of the G rows of k_s one-hot.
+There is no deterministic/stochastic split inside a token. K is deterministic given its inputs; the branching comes from the samples F folds in each step.
 
 | Field | Shape | Written by | Notes |
 | --- | --- | --- | --- |
-| K_d | N_k × d | P only | Normalized after every P step |
-| K_s | N_k × G × C | C (real loop) or P's sample (imagination, missing observations) | One-hot per group; straight-through gradient |
-| π (kept beside K) | N_k × G × C | C | C's latest probabilities. Not part of the state, but carried with the current belief because planning samples starting K_s from it |
-| π̂ (recomputable) | N_k × G × C | P | A function of K_d alone, so it never needs storing |
+| K̂ₜ₊₁ | N_k × d | P | The prediction before any sample is folded in. Normalized |
+| Kₜ₊₁ | N_k × d | F | K̂ₜ₊₁ with the step's samples folded in. Normalized |
+| Qₜ₊₁ (kept beside K) | N_s × d | P (Slot Attention) | The step's sample slots. Needed to fold a different sample into the same K̂ |
+| πₜ₊₁ (kept beside K) | N_s × n_g × n_c | C | C's latest probabilities. Not part of the state; planning draws starting worlds from it |
+| π̂ₜ₊₁ (recomputable) | N_s × n_g × n_c | P | A function of K̂ and Q, so it never needs storing |
 
-**Token embedding for downstream models.** P, C, D and the readout heads see a token as the concatenation of K_d and the flattened K_s (G·C values), projected to the model width. Whether K_s is embedded by a per-group lookup table instead of a linear map over the one-hot is an implementation choice; the lookup is equivalent and cheaper.
+## The belief and one world drawn from it
+
+Folding a sample commits K to one world. The full belief after seeing Oₜ₊₁ is the triple (K̂ₜ₊₁, Qₜ₊₁, πₜ₊₁). Kₜ₊₁ is one world drawn from it.
+
+- The **real loop** carries that one world forward to the next P step.
+- The **planner** keeps the triple and draws several starting worlds from it, each a fresh sample from π folded into K̂ by F (see [planning.md](planning.md)).
 
 ## Defaults
 
@@ -27,40 +33,47 @@ with each of the G rows of k_s one-hot.
 | --- | --- | --- |
 | N_k | 4–8, all active | Push-T needs the agent, the T block and the goal, with spares |
 | d | to set | Open in the overview |
-| G × C | 8 × 16 | 32 bits per token per step at most |
-| Uniform mix in sampling | 1% | DreamerV3 |
-| K_d normalization | to choose: SimNorm, LayerNorm or sphere | Open in the overview |
+| Token normalization | to choose: SimNorm, LayerNorm or sphere | Open in the overview. Applied after P's update and after F |
+| Initialization | Draws from a learned Gaussian | Per-token learned values are the fallback |
 
 ## Invariants
 
 These should hold in code and are worth asserting in tests.
 
-1. **C never changes K_d.** K_d in K̂ₜ₊₁ and Kₜ₊₁ are the same tensor.
-2. **The token stores a sample, never probabilities.** Nothing downstream of K may read π or π̂ as part of the state, except R's queries (which read π̂ by design) and the planner's starting-state sampler (which reads π).
-3. **No positional embeddings on token index.** P and C must be permutation-equivariant over tokens. A test: permute the tokens of Kₜ and of the initial values, and check that outputs permute the same way.
-4. **Token identity is kept by in-place update.** Token i at t is token i at t+1; no re-sorting or matching between steps.
-5. **Every option keeps nonzero probability** because of the uniform mix.
+1. **K depends on the observation only through the samples.** Neither P nor F reads O, Z or π as a real number. In a test: hold K̂, Q and S fixed, change O, and check that Kₜ₊₁ does not change.
+2. **K never stores probabilities.** Nothing downstream may read π or π̂ as part of the state. Only the sampler and the KL see them.
+3. **No positional embeddings on token index.** P, C, F and D must be permutation-equivariant over K. A test: permute the tokens of Kₜ and check that every output over K permutes the same way and outputs over S do not change.
+4. **Token identity is kept by in-place update.** Token i at t is token i at t+1, through both P and F; no re-sorting or matching between steps.
+5. **Every token is normalized** after P's update and after F.
 
 ## Initialization
 
-Each token slot has its own learned initial K_d, which breaks the symmetry between otherwise identical tokens. P's probabilities from that K_d are the prior over what scenes usually hold. The first C step on O₀ samples the first K_s, and the KL terms apply to that step like any other. An optional burn-in over a few frames and actions can replace the single first step.
+At the start of an episode the N_k tokens are drawn from a learned Gaussian. The draws differ, which breaks the symmetry an equivariant update would otherwise preserve, and N_k can change without retraining. P makes slots from these tokens, its probabilities say what scenes usually hold, and the first correction on O₀ draws a sample that F folds in. The KL terms apply to this step like any other.
+
+The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits. Because the slots are a set, the first step can draw more slots than later ones. A burn-in over a few frames and actions can replace the single first step.
+
+Fallback: give each token its own learned initial value. It breaks the symmetry more reliably, but ties N_k to an index.
+
+## Reading values out
+
+K is a set, so a readout head finds its value with a learned content query that attends over K (see [decoder.md](decoder.md)). With a fixed set, per-token losses need no matching. A gated pool, where tokens are switched on and off, is left for multi-object scenes.
 
 ## Interfaces
 
 ```python
 @dataclass
-class KState:
-    kd: Tensor        # (B, N_k, d)
-    ks: Tensor        # (B, N_k, G, C), one-hot with straight-through gradient
-    pi: Tensor | None # (B, N_k, G, C), C's probabilities, None in imagination
+class Belief:
+    k_hat: Tensor     # (B, N_k, d), P's prediction
+    slots: Tensor     # (B, N_s, d), Q for this step
+    pi: Tensor        # (B, N_s, n_g, n_c), C's probabilities
 
-def initial_state(batch_size) -> Tensor  # learned K_d for each slot, (B, N_k, d)
-def sample_ks(probs, noise=None) -> Tensor  # one-hot sample with 1% uniform mix; noise lets the planner share random numbers
+def initial_tokens(batch_size, n_k, noise=None) -> Tensor  # draws from the learned Gaussian, (B, N_k, d)
 ```
 
-`sample_ks` takes optional noise so the planner can reuse the same random numbers across candidates (see [planning.md](planning.md)).
+The world the real loop carries forward is a plain tensor K of shape (B, N_k, d).
 
 ## Open questions
 
-- How should a readout or downstream model tell a confident pick from a lucky draw? Passing each group's entropy beside the sample is the cheapest option to try (see the overview's first design question).
-- G and C: fewer, wider groups if option usage shows most groups stuck on one or two options.
+- Noise or per-token learned initial values (see above).
+- Which normalization, and the variance-floor threshold to match it. A floor too high for the normalization forces noise into tokens that hold something truly constant, such as Push-T's fixed goal.
+- After the fold, a confident pick and a lucky draw look the same. See the overview's first design question and the occlusion test in [diagnostics.md](diagnostics.md).

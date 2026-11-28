@@ -105,12 +105,14 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256
 | DINO-WM, released Push-T checkpoint | Their model, their planner config, our capped protocol | Does our harness reproduce 0.86 open-loop and about 0.90 MPC? |
 | DINO-WM, retrained by us | Same data, 3 seeds | Spread of the baseline (the paper itself shows 0.90 and 0.92) |
 | K-WM, full | As in the overview, matched search and cost | Main result |
-| K-WM, deterministic | K_s removed, no KL | Does the stochastic part matter on Push-T? |
-| K-WM, C writes K_d | Correction without the price | Does the "C writes only K_s" rule matter? |
+| K-WM, deterministic | No samples, no KL; C's correction written directly into K | Do the samples matter on Push-T? |
+| K-WM, C writes K | C adds an unpriced residual to K beside its samples | Does the "C outputs only probabilities" rule matter? |
+| K-WM, separate imagination fold | A second fold function for imagined steps | Does sharing one F between the real loop and imagination matter? |
 | K-WM, no L_roll | Best-of-N rollout loss off | Is the rollout loss needed for planning? |
 | K-WM, N = 1 vs 4, β = 0 vs > 0 | Planner settings | What do sampled worlds and risk aversion buy? |
 | K-WM, 64-patch image-only cost | The overview's planning cost | How much does the cheaper cost lose? |
 | K-WM, N_k = 4 vs 8 | State size | How small can K be? |
+| K-WM, N_s varied | Number of sample slots, at fixed n_g × n_c | How many bits per step does Push-T need? |
 
 The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.
 
@@ -125,7 +127,7 @@ Fully observed Push-T does not test object permanence, which is K's main claimed
 
 1. Reproduce DINO-WM's Push-T numbers with their checkpoint, using our capped-MPC harness.
 2. Build the feature cache from `pusht_noise`.
-3. Train K-WM full and deterministic, 1 seed each, and run the rollout-error diagnostic before any planning.
+3. Train K-WM full and deterministic, 1 seed each, and run the rollout-error and fold-sensitivity diagnostics before any planning.
 4. Plan with both at 30 and at 4 CEM iterations, then fill in seeds and ablations.
 5. Occluded Push-T.
 

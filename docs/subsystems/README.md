@@ -4,14 +4,16 @@ One doc per subsystem of the K world model. The [method overview](../method_over
 
 | Doc | Subsystem | One line |
 | --- | --- | --- |
-| [knowledge_state.md](knowledge_state.md) | **K** | The belief: N_k tokens, each a deterministic part K_d and a stochastic part K_s |
-| [prediction_model.md](prediction_model.md) | P | Predicts K̂ₜ₊₁ from Kₜ and an action; the only model planning runs |
-| [correction_model.md](correction_model.md) | C | Corrects P's prediction with the observation by sampling K_s; never writes K_d |
+| [knowledge_state.md](knowledge_state.md) | **K** | The belief: N_k continuous tokens, plus the slots and C's probabilities kept beside them |
+| [samples.md](samples.md) | **Q** and **S** | Sample slots made by Slot Attention from P's prediction, and the one-hot sample tokens drawn for them |
+| [prediction_model.md](prediction_model.md) | P | Predicts K̂ₜ₊₁, the slots Q and its probabilities π̂ from Kₜ and an action; what planning searches over |
+| [correction_model.md](correction_model.md) | C | Gives its probabilities π for each slot from the observation; outputs nothing else |
+| [fold_model.md](fold_model.md) | F | Writes the step's samples into K̂; never sees the observation; one F for both loops |
 | [perception.md](perception.md) | Encoders and R | Frozen encoders give O; the readout R turns O into one perception token per knowledge token |
 | [decoder.md](decoder.md) | D and readout heads | Recovers O from K (grounding loss and planning cost); content-query heads for proprioception and probes |
-| [training.md](training.md) | Losses and loop | The objective, the KL balancing and free bits, the per-episode training loop |
+| [training.md](training.md) | Losses and loop | The objective, the KL balancing and per-slot free bits, the per-episode training loop |
 | [planning.md](planning.md) | Planner | CEM over action chunks, scored on shared sampled worlds, run as receding-horizon MPC |
-| [diagnostics.md](diagnostics.md) | Diagnostics | Rollout error against horizon, collapse signals, K_s health, capacity checks |
+| [diagnostics.md](diagnostics.md) | Diagnostics | Rollout error against horizon, collapse signals, sample and slot health, fold sensitivity, capacity checks |
 
 The DINO-WM comparison is proposed in [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md).
 
@@ -19,10 +21,18 @@ The DINO-WM comparison is proposed in [../experiments/dino_wm_comparison.md](../
 
 ```
 Kₜ ──┐
-     ├─► P ──► K̂ₜ₊₁ = (K_d,ₜ₊₁, π̂ₜ₊₁) ──┐
-aₜ ──┘                                  ├─► R ──► Zₜ₊₁ ──► C head ──► πₜ₊₁ ──► sample K_s ──► Kₜ₊₁ ──► D ──► L_rec vs Oₜ₊₁
-                         Oₜ₊₁ (frozen) ─┘
+aₜ ──┼─► P ──► K̂ₜ₊₁, Qₜ₊₁, π̂ₜ₊₁
+εₜ₊₁ ┘           │
+                 ├─► R(K̂, Oₜ₊₁) ──► Zₜ₊₁ ──► C head(Q, K̂, Z) ──► πₜ₊₁ ──► Sₜ₊₁ ~ π
+Oₜ₊₁ (frozen) ───┘                                                        │
+                 K̂ₜ₊₁, Qₜ₊₁ ──────────────────────────────────────► F ◄───┘
+                                                                     │
+                                                                     ▼
+                                                     Kₜ₊₁ ──► D ──► L_rec vs Oₜ₊₁
+KL(π, π̂) per slot and group: L_dyn trains P, L_rep prices C
 ```
+
+In imagination the same picture runs without O, R and C: S is drawn from π̂ instead.
 
 ## Shared conventions
 

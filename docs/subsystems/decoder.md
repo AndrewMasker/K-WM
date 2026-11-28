@@ -8,7 +8,7 @@ For each target observation token, D builds a query from that token's position a
 
 | | Shape | Notes |
 | --- | --- | --- |
-| In: K | N_k tokens | C's corrected state in training; an imagined state when planning or for L_roll |
+| In: K | N_k × d | The folded state F(K̂, Q, S): with C's sample in training, with P's in imagination (planning, L_roll) |
 | In: target positions | M query positions | A subset of the 256 patches per step |
 | Out | M × p | p = PCA size, 64–128 |
 
@@ -31,10 +31,10 @@ M patches per step, half sampled uniformly and half sampled in proportion to how
 
 | Use | Input state | Target |
 | --- | --- | --- |
-| L_rec | Kₜ₊₁ from C | Oₜ₊₁ |
+| L_rec | Kₜ₊₁ = F(K̂, Q, S), S drawn from C's π | Oₜ₊₁ |
 | L_roll | Each of N imagined rollouts | Real future observations; only the closest rollout counts |
 | Planning cost | Final imagined state | Goal frame's tokens, prepared the same way, 64 patches |
-| Diagnostics | Imagined states | Real observations, by horizon |
+| Diagnostics | Imagined states; one K̂ folded with several samples (fold sensitivity) | Real observations, by horizon; each other |
 
 The planning cost uses the same normalization and PCA as the training target, so the goal is compared in the space D was trained to predict.
 
@@ -47,6 +47,8 @@ A readout head holds one or more learned queries, attends over K, and regresses 
 | Proprioception (L_prop) | Pusher position (Push-T agent state) | Yes |
 | Probes | T-block pose, pusher pose | No: stop-gradient on K, linear head, for diagnostics only |
 | Goal head (later) | Steps to goal | Open |
+
+D and the heads read only K. They never see K̂, Q, S or the probabilities, so what they decode is what the fold actually wrote.
 
 Probes must be trained under stop-gradient, or they become another grounding loss and stop measuring what K holds on its own.
 
