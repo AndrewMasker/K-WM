@@ -24,9 +24,16 @@ and finds the files by name:
 - dataset: a zip whose name contains ``pusht_noise`` (README: "unzip them";
   the unzipped folder is ``pusht_noise/`` with ``train/`` and ``val/``)
 - checkpoint: a ``model_latest.pth`` whose path contains ``pusht``, either as
-  a plain file or inside a zip whose name contains ``checkpoint`` (README:
-  "under checkpoints"; DINO-WM's plan.py reads
-  ``<ckpt_base_path>/outputs/<model_name>/checkpoints/model_latest.pth``)
+  a plain file or inside a zip under the ``checkpoints`` folder. On OSF this
+  is ``/checkpoints/outputs.zip`` (953 MB), which holds every environment's
+  model; only the Push-T one is extracted. DINO-WM's plan.py reads
+  ``<ckpt_base_path>/outputs/<model_name>/checkpoints/model_latest.pth``.
+
+The layout OSF had on 2026-11-28 (``--list``)::
+
+     953.2 MB  /checkpoints/outputs.zip
+    2785.3 MB  /datasets/pusht_noise.zip
+               /datasets/point_maze.zip, wall_single.zip, deformable.zip + .z01-.z03 (never touched)
 
 If OSF's layout differs from that, the script stops and prints every file it
 found, so the right one can be picked by hand (or the matching rules below
@@ -148,8 +155,28 @@ def find_checkpoint(files: list[RemoteFile]) -> RemoteFile | None:
 
 
 def find_checkpoint_zip(files: list[RemoteFile]) -> RemoteFile | None:
-    hits = [f for f in files if "checkpoint" in f.name.lower() and f.name.lower().endswith(".zip")]
+    """A .zip in a checkpoints folder, or with "checkpoint" in its name (OSF: /checkpoints/outputs.zip)."""
+    hits = [f for f in files if f.name.lower().endswith(".zip") and "checkpoint" in f.path.lower()]
     return min(hits, key=lambda f: len(f.path)) if hits else None
+
+
+def pick_pusht_member(names: list[str]) -> str:
+    """The Push-T model_latest.pth among a checkpoints zip's members.
+
+    Prefers a path with a folder named exactly ``pusht`` (e.g.
+    ``outputs/pusht/checkpoints/model_latest.pth``). Stops with a listing of
+    the candidates if that does not single one out.
+    """
+    hits = [n for n in names if n.endswith("model_latest.pth") and "pusht" in n.lower()]
+    exact = [n for n in hits if "pusht" in n.lower().split("/")[:-1]]
+    for group in (exact, hits):
+        if len(group) == 1:
+            return group[0]
+    pths = [n for n in names if n.endswith(".pth")]
+    raise SystemExit(
+        ("Several Push-T checkpoints in the zip; pick one by hand:\n  " + "\n  ".join(hits)) if hits else
+        ("No Push-T model_latest.pth in the zip. Its .pth files:\n  " + "\n  ".join(pths[:50] or ["(none)"]))
+    )
 
 
 def _layout_error(what: str, files: list[RemoteFile]) -> SystemExit:
@@ -190,11 +217,7 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
 def extract_checkpoint(zip_path: Path, dest: Path) -> Path:
     """Pull the Push-T model_latest.pth (and its hydra.yaml, if any) out of a checkpoints zip."""
     with zipfile.ZipFile(zip_path) as z:
-        hits = [n for n in z.namelist() if n.endswith("model_latest.pth") and "pusht" in n.lower()]
-        if not hits:
-            raise SystemExit(f"{zip_path.name} has no Push-T model_latest.pth; .pth files: "
-                             f"{[n for n in z.namelist() if n.endswith('.pth')][:20]}")
-        member = min(hits, key=len)
+        member = pick_pusht_member(z.namelist())
         dest.parent.mkdir(parents=True, exist_ok=True)
         with z.open(member) as src, open(dest, "wb") as dst:
             shutil.copyfileobj(src, dst)
