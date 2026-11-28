@@ -4,8 +4,8 @@ modalities:
   image: {n_tokens: 256, dim: 384}   # 16 x 16 patches at 224 x 224
 action_dim: 2
 action_chunk: 5                      # frameskip 5: one K step per 5 env actions
-proprio_dim: 2                       # TODO confirm against the dataset's proprio layout
-state_dim: 5                         # TODO confirm against the dataset's state layout
+proprio_dim: 4                       # agent x, y, vx, vy (dino_wm datasets/pusht_dset.py, with_velocity)
+state_dim: 7                         # agent x, y, T x, y, angle, agent vx, vy (same file)
 root: data/pusht_noise
 cache: data/cache/pusht_dinov2_vits14
 encoder: dinov2_vits14

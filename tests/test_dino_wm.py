@@ -1,0 +1,341 @@
+"""Tests for the DINO-WM baseline (kwm/models/dino_wm).
+
+Everything runs on CPU with a tiny model and a stand-in for DINOv2, so no
+weights are downloaded.
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+from torch import nn
+
+from kwm.models.dino_wm import (
+    CEMConfig,
+    DinoWM,
+    DinoWMConfig,
+    load_released_checkpoint,
+    objective_last,
+    plan_cem,
+    plan_mpc,
+)
+from kwm.models.dino_wm.embeddings import ProprioceptiveEmbedding
+from kwm.models.dino_wm.encoder import DinoV2Encoder, preprocess_frames
+from kwm.models.dino_wm.predictor import ViTPredictor, frame_causal_mask
+
+ROOT = Path(__file__).resolve().parents[1]
+
+TINY = dict(n_patches=4, visual_dim=8, action_dim=2, frameskip=5, proprio_dim=4, action_emb_dim=3,
+            proprio_emb_dim=3, history=3, depth=2, heads=2, dim_head=4, mlp_dim=16, dropout=0.0)
+
+
+def tiny_model(seed: int = 0, **overrides) -> DinoWM:
+    torch.manual_seed(seed)
+    return DinoWM(DinoWMConfig(**{**TINY, **overrides}), load_encoder=False).eval()
+
+
+def random_obs(model: DinoWM, b: int, t: int) -> dict[str, torch.Tensor]:
+    c = model.cfg
+    return {"visual": torch.randn(b, t, c.n_patches, c.visual_dim), "proprio": torch.randn(b, t, c.proprio_dim)}
+
+
+def random_act(model: DinoWM, b: int, t: int) -> torch.Tensor:
+    return torch.randn(b, t, model.cfg.model_action_dim)
+
+
+# --------------------------------------------------------------- predictor
+
+
+def test_mask_is_block_lower_triangular():
+    m = frame_causal_mask(n_patches=2, n_frames=3)
+    expected = torch.tensor(
+        [[1, 1, 0, 0, 0, 0],
+         [1, 1, 0, 0, 0, 0],
+         [1, 1, 1, 1, 0, 0],
+         [1, 1, 1, 1, 0, 0],
+         [1, 1, 1, 1, 1, 1],
+         [1, 1, 1, 1, 1, 1]],
+        dtype=torch.float,
+    )
+    assert torch.equal(m, expected)
+
+
+def test_predictor_is_causal_over_frames():
+    torch.manual_seed(0)
+    pred = ViTPredictor(num_patches=4, num_frames=3, dim=12, depth=2, heads=2, mlp_dim=16, dim_head=4).eval()
+    x = torch.randn(2, 12, 12)
+    y = pred(x)
+    x2 = x.clone()
+    x2[:, 8:] += torch.randn(2, 4, 12)  # change only frame 2 (a constant shift would vanish in LayerNorm)
+    y2 = pred(x2)
+    assert torch.allclose(y[:, :8], y2[:, :8], atol=1e-6), "frames 0 and 1 must not see frame 2"
+    assert not torch.allclose(y[:, 8:], y2[:, 8:])
+
+
+def test_full_size_predictor_matches_paper_parameter_count():
+    # Paper A.9: about 19M parameters for the Push-T predictor (dim 404).
+    cfg = DinoWMConfig()
+    pred = ViTPredictor(num_patches=cfg.n_patches, num_frames=cfg.history, dim=cfg.token_dim,
+                        depth=cfg.depth, heads=cfg.heads, mlp_dim=cfg.mlp_dim, dim_head=cfg.dim_head)
+    n = sum(p.numel() for p in pred.parameters())
+    assert cfg.token_dim == 404
+    assert 18e6 < n < 21e6, n
+
+
+def test_embedding_is_per_step_linear():
+    emb = ProprioceptiveEmbedding(in_chans=10, emb_dim=10)
+    x = torch.randn(3, 4, 10)
+    y = emb(x)
+    w, b = emb.patch_embed.weight[:, :, 0], emb.patch_embed.bias
+    assert torch.allclose(y, x @ w.T + b, atol=1e-6)
+
+
+# ------------------------------------------------------------------ model
+
+
+def test_encode_layout():
+    model = tiny_model()
+    obs, act = random_obs(model, 2, 3), random_act(model, 2, 3)
+    z = model.encode(obs, act)
+    assert z.shape == (2, 3, 4, 8 + 3 + 3)
+    assert torch.equal(z[..., :8], obs["visual"])
+    # proprio and action embeddings are copied onto every patch
+    assert torch.allclose(z[:, :, 0, 8:], z[:, :, 3, 8:])
+    z_obs, z_act = model.separate_emb(z)
+    assert torch.allclose(z_act, model.encode_act(act))
+    assert torch.allclose(z_obs["proprio"], model.proprio_encoder(obs["proprio"]))
+
+
+def test_loss_ignores_action_dims_and_trains_the_right_parts():
+    model = tiny_model().train()
+    batch = {"obs": random_obs(model, 2, 4), "action": random_act(model, 2, 4)}
+    loss, parts = model.loss(batch)
+    assert torch.isfinite(loss)
+    assert torch.equal(loss, parts["z_loss"])
+
+    # Recompute by hand: predict frames 1..3 from 0..2, compare without action dims.
+    z = model.encode(batch["obs"], batch["action"])
+    manual = ((model.predict_z(z[:, :3]) - z[:, 1:])[..., :-3] ** 2).mean()
+    assert torch.allclose(loss, manual, atol=1e-6)
+
+    loss.backward()
+    assert model.predictor.pos_embedding.grad is not None
+    assert model.action_encoder.patch_embed.weight.grad is not None
+    assert model.proprio_encoder.patch_embed.weight.grad is not None
+
+
+def test_loss_does_not_depend_on_last_action():
+    model = tiny_model()
+    batch = {"obs": random_obs(model, 2, 4), "action": random_act(model, 2, 4)}
+    a2 = batch["action"].clone()
+    a2[:, -1] += 5.0
+    assert torch.allclose(model.loss(batch)[0], model.loss({**batch, "action": a2})[0])
+
+
+def test_rollout_matches_interface_steps():
+    model = tiny_model()
+    obs_0, act = random_obs(model, 2, 1), random_act(model, 2, 5)
+    z_obs, z = model.rollout(obs_0, act)
+    assert z.shape[1] == 6  # 1 start frame + 4 + 1 final prediction
+
+    belief = model.init_belief(obs_0)
+    for t in range(5):
+        belief = model.predict(belief, act[:, t])
+    assert belief.n_frames == 3  # history is capped
+    out = model.decode(belief)
+    assert torch.allclose(out["visual"], z_obs["visual"][:, -1], atol=1e-5)
+    assert torch.allclose(out["proprio"], z_obs["proprio"][:, -1], atol=1e-5)
+
+
+def test_correct_replaces_last_frame():
+    model = tiny_model()
+    belief = model.predict(model.init_belief(random_obs(model, 2, 2)), random_act(model, 2, 1)[:, 0])
+    obs = random_obs(model, 2, 1)
+    corrected = model.correct(belief, obs)
+    assert torch.equal(corrected.z[:, :-1], belief.z[:, :-1])
+    assert torch.equal(model.decode(corrected)["visual"], obs["visual"][:, 0])
+
+
+def test_rejects_wrong_patch_count():
+    model = tiny_model()
+    obs = random_obs(model, 1, 1)
+    obs["visual"] = torch.randn(1, 1, 5, 8)
+    with pytest.raises(ValueError, match="patches"):
+        model.init_belief(obs)
+
+
+# ---------------------------------------------------------------- encoder
+
+
+class FakeDino(nn.Module):
+    """Stands in for DINOv2: 14 px patches, mean colour per patch -> num_features dims."""
+
+    patch_size = 14
+    num_features = 8
+
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(3, self.num_features)
+
+    def forward_features(self, x):
+        p = nn.functional.avg_pool2d(x, self.patch_size).flatten(2).transpose(1, 2)
+        return {"x_norm_patchtokens": self.proj(p)}
+
+
+def test_encoder_uses_dino_wm_resize_and_stays_frozen():
+    enc = DinoV2Encoder(backbone=FakeDino())
+    assert enc.encoder_image_size == 196 and enc.n_patches == 196
+    frames = torch.randint(0, 256, (2, 240, 320, 3), dtype=torch.uint8)
+    images = preprocess_frames(frames)
+    assert images.shape == (2, 3, 224, 224)
+    assert images.min() >= -1 and images.max() <= 1
+    enc.train()
+    assert not enc.backbone.training
+    assert all(not p.requires_grad for p in enc.parameters())
+    assert enc(images).shape == (2, 196, 8)
+
+
+def test_model_encodes_images_with_encoder():
+    torch.manual_seed(0)
+    cfg = DinoWMConfig(**{**TINY, "n_patches": 196})
+    model = DinoWM(cfg, encoder=DinoV2Encoder(backbone=FakeDino())).eval()
+    obs = {"visual": torch.rand(1, 2, 3, 224, 224) * 2 - 1, "proprio": torch.randn(1, 2, 4)}
+    assert model.init_belief(obs).z.shape == (1, 2, 196, cfg.token_dim)
+    assert not any(k.startswith("encoder.") for k in model.trainable_state_dict())
+
+
+# --------------------------------------------------------------- planning
+
+
+def test_objective_last_is_mse_plus_alpha_proprio():
+    pred = {"visual": torch.zeros(3, 6, 4, 8), "proprio": torch.zeros(3, 6, 3)}
+    goal = {"visual": torch.ones(3, 1, 4, 8), "proprio": 2 * torch.ones(3, 1, 3)}
+    assert torch.allclose(objective_last(pred, goal, alpha=1.0), torch.full((3,), 1.0 + 4.0))
+    assert torch.allclose(objective_last(pred, goal, alpha=0.5), torch.full((3,), 1.0 + 2.0))
+
+
+def test_cem_finds_actions_that_reach_an_imagined_goal():
+    model = tiny_model()
+    obs_0 = random_obs(model, 2, 1)
+    true_act = random_act(model, 2, 5)
+    goal_z, _ = model.rollout(obs_0, true_act)
+    # A goal "observation" whose encoding equals the imagined final frame.
+    # Proprio goes through the (linear) proprio encoder, so invert it.
+    w, b = model.proprio_encoder.patch_embed.weight[:, :, 0], model.proprio_encoder.patch_embed.bias
+    goal_proprio = torch.linalg.lstsq(w, (goal_z["proprio"][:, -1] - b).T).solution.T
+    obs_goal = {"visual": goal_z["visual"][:, -1:], "proprio": goal_proprio[:, None]}
+
+    cfg = CEMConfig(num_samples=64, topk=8, opt_steps=6)
+    g = torch.Generator().manual_seed(0)
+    mu, history = plan_cem(model, obs_0, obs_goal, cfg, generator=g)
+    assert mu.shape == (2, 5, 10)
+    assert history[-1] < history[0]
+
+    zero_cost = objective_last(model.rollout(obs_0, torch.zeros_like(mu))[0], model.encode_obs(obs_goal))
+    plan_cost = objective_last(model.rollout(obs_0, mu)[0], model.encode_obs(obs_goal))
+    assert (plan_cost < zero_cost).all()
+
+    # Same seed, same plan.
+    mu2, _ = plan_cem(model, obs_0, obs_goal, cfg, generator=torch.Generator().manual_seed(0))
+    assert torch.allclose(mu, mu2)
+
+
+def test_cem_early_stop_and_warm_start():
+    model = tiny_model()
+    obs = random_obs(model, 1, 1)
+    calls = []
+    cfg = CEMConfig(num_samples=8, topk=2, opt_steps=5)
+    warm = torch.ones(1, 2, 10)
+    mu, history = plan_cem(model, obs, obs, cfg, init_actions=warm, early_stop=lambda m: calls.append(m.clone()) or True)
+    assert len(history) == 1 and len(calls) == 1
+
+
+class ToyEnv:
+    """Succeeds for every episode after a fixed number of executions."""
+
+    def __init__(self, model, n, succeed_after):
+        self.model, self.n, self.after, self.calls = model, n, succeed_after, 0
+
+    def execute(self, actions):
+        assert actions.shape[1:] == (5, 10)
+        self.calls += 1
+        return random_obs(self.model, self.n, 1)
+
+    def success(self):
+        import numpy as np
+
+        return np.full(self.n, self.calls >= self.after)
+
+
+def test_mpc_stops_on_success_and_respects_cap():
+    model = tiny_model()
+    cfg = CEMConfig(num_samples=8, topk=2, opt_steps=1)
+    obs = random_obs(model, 2, 1)
+
+    env = ToyEnv(model, 2, succeed_after=2)
+    out = plan_mpc(model, env, obs, obs, cfg)
+    assert out["success"].all() and env.calls == 2
+    assert (out["replans_to_success"] == 2).all()
+
+    env = ToyEnv(model, 2, succeed_after=10)
+    out = plan_mpc(model, env, obs, obs, cfg, max_replans=3)
+    assert not out["success"].any() and env.calls == 3
+
+
+# ------------------------------------------------------- checkpoint & config
+
+
+def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
+    """DINO-WM saves whole modules whose classes live in its own `models` package.
+
+    Fake that package, save a checkpoint the way train.py does, remove the
+    package again, and check our loader still recovers the weights.
+    """
+    src = tiny_model(seed=1)
+    fake = {name: types.ModuleType(name) for name in ("models", "models.vit", "models.proprio", "models.vqvae")}
+    classes = {
+        "models.vit": type("ViTPredictor", (ViTPredictor,), {"__module__": "models.vit"}),
+        "models.proprio": type("ProprioceptiveEmbedding", (ProprioceptiveEmbedding,), {"__module__": "models.proprio"}),
+        "models.vqvae": type("VQVAE", (nn.Module,), {"__module__": "models.vqvae"}),
+    }
+    for mod, cls in classes.items():
+        setattr(fake[mod], cls.__name__, cls)
+    sys.modules.update(fake)
+    try:
+        def recast(module, cls):
+            module.__class__ = cls
+            return module
+
+        pred = recast(src.predictor, classes["models.vit"])
+        act = recast(src.action_encoder, classes["models.proprio"])
+        prop = recast(src.proprio_encoder, classes["models.proprio"])
+        decoder = classes["models.vqvae"]()
+        decoder.conv = nn.Conv2d(3, 3, 1)
+        payload = {"epoch": 7, "predictor": pred, "action_encoder": act, "proprio_encoder": prop,
+                   "decoder": decoder, "predictor_optimizer": torch.optim.AdamW(pred.parameters())}
+        path = tmp_path / "model_latest.pth"
+        torch.save(payload, path)
+    finally:
+        for name in fake:
+            sys.modules.pop(name, None)
+
+    dst = tiny_model(seed=2)
+    assert not torch.equal(dst.predictor.pos_embedding, src.predictor.pos_embedding)
+    assert load_released_checkpoint(dst, path) == 7
+    for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
+        assert torch.equal(a, b)
+
+
+def test_config_builds_the_push_t_model():
+    data = OmegaConf.load(ROOT / "configs/data/pusht_dinov2.yaml")
+    model_cfg = OmegaConf.load(ROOT / "configs/model/dino_wm.yaml")
+    cfg = OmegaConf.to_container(OmegaConf.merge({"data": data, "model": model_cfg}), resolve=True)["model"]
+    model = DinoWM.from_config(cfg, load_encoder=False)
+    c = model.cfg
+    assert (c.n_patches, c.history, c.frameskip, c.model_action_dim, c.proprio_dim, c.token_dim) == (196, 3, 5, 10, 4, 404)
+    assert (c.depth, c.heads, c.mlp_dim, c.dropout) == (6, 16, 2048, 0.1)

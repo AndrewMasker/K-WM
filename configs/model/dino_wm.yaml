@@ -1,9 +1,30 @@
-# DINO-WM baseline wrapper; evaluated from its released checkpoint.
+# DINO-WM baseline (kwm/models/dino_wm). Defaults are DINO-WM's Push-T settings,
+# checked against gaoyuezhou/dino_wm@0a9492f conf/train.yaml, conf/predictor/vit.yaml
+# and train.py. Set `checkpoint` to the released model_latest.pth to evaluate it.
 name: dino_wm
 checkpoint: null
-history: 3
+history: 3                      # num_hist
 frameskip: 5
 modalities: ${data.modalities}
-action_dim: ${data.action_dim}
+action_dim: ${data.action_dim}  # per env step; the model sees frameskip * action_dim = 10
 action_chunk: ${data.action_chunk}
 proprio_dim: ${data.proprio_dim}
+# DINO-WM resizes 224 px frames to 196 px before DINOv2, so each frame is 14 x 14 = 196
+# patches, not 256. The released checkpoint only accepts 196 (its positional embedding
+# has 3 x 196 positions). See kwm/models/dino_wm/encoder.py.
+n_patches: 196
+visual_dim: 384
+img_size: 224
+encoder: dinov2_vits14
+action_emb_dim: 10
+proprio_emb_dim: 10
+# Predictor: ViT with a frame-causal mask, about 19M parameters.
+depth: 6
+heads: 16
+dim_head: 64
+mlp_dim: 2048
+dropout: 0.1
+emb_dropout: 0.0
+# Training (DINO-WM: AdamW, batch 32, 100 epochs, encoder frozen).
+predictor_lr: 5.0e-4
+action_encoder_lr: 5.0e-4
