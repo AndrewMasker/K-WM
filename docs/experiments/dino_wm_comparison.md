@@ -86,12 +86,15 @@ The success check includes the **agent's** position, so a goal image also fixes 
 
 ### 3. Planning budget
 
-DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256 patch tokens and the other is a transformer over N_k tokens. K-WM also scores each candidate over N worlds. The proposal is to match the search and report the compute.
+DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256 patch tokens and the other is a transformer over N_k tokens. K-WM also scores each candidate over N worlds. The comparison matches the search settings, not the compute.
 
-- **Matched search:** CEM with 300 candidates, 30 elites, **30 iterations**, horizon 5, var_scale 1, and the same open-loop and capped-MPC protocols for both. This replaces the overview's starting setting of 4 iterations for the comparison. The 4-iteration setting stays as a separate, cheaper K-WM row.
-- **Worlds:** K-WM at N = 1, which has the same number of rollouts as DINO-WM (300 × 30 × 5 = 45,000 model steps per plan), and at N = 4 (180,000).
+- **Matched search (decided).** Fairness comes from identical search settings, not from equal compute. Both models use the same CEM: 300 candidates, 30 elites, horizon 5, var_scale 1, under the same open-loop and capped-MPC protocols.
+- **Two iteration counts, both run for both models (decided):**
+  - **30 iterations**, DINO-WM's Push-T setting (`conf/plan_pusht.yaml:53`).
+  - **4 iterations**, the overview's starting setting.
+- **Worlds:** K-WM at N = 1, which has the same number of rollouts as DINO-WM (300 × 30 × 5 = 45,000 model steps per plan at 30 iterations, 6,000 at 4), and at N = 4 (4× those).
 - **Cost:** DINO-WM's cost uses all patches of the final frame plus α = 1 times proprio. For parity, the main K-WM row decodes all 256 patches with D and adds the proprio head's prediction against the goal's agent position at α = 1. The overview's 64-patch, image-only cost becomes an ablation.
-- **Reported:** model forward passes and wall-clock per plan for both.
+- **Speed is a side note.** Model forward passes and wall-clock per plan are logged for both. Mention them only if K-WM turns out to be faster; they are not part of the comparison.
 
 ### 4. Baselines and ablations
 
@@ -104,7 +107,7 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256
 | K-WM, C writes K_d | Correction without the price | Does the "C writes only K_s" rule matter? |
 | K-WM, no L_roll | Best-of-N rollout loss off | Is the rollout loss needed for planning? |
 | K-WM, N = 1 vs 4, β = 0 vs > 0 | Planner settings | What do sampled worlds and risk aversion buy? |
-| K-WM, 64-patch image-only cost, 4 iterations | The overview's planning defaults | How much is lost at about 1/8 of the search compute? |
+| K-WM, 64-patch image-only cost | The overview's planning cost | How much does the cheaper cost lose? |
 | K-WM, N_k = 4 vs 8 | State size | How small can K be? |
 
 The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.
@@ -121,15 +124,19 @@ Fully observed Push-T does not test object permanence, which is K's main claimed
 1. Reproduce DINO-WM's Push-T numbers with their checkpoint, using our capped-MPC harness.
 2. Build the feature cache from `pusht_noise`.
 3. Train K-WM full and deterministic, 1 seed each, and run the rollout-error diagnostic before any planning.
-4. Plan with both at the matched budget, then fill in seeds and ablations.
+4. Plan with both at 30 and at 4 CEM iterations, then fill in seeds and ablations.
 5. Occluded Push-T.
+
+## Decided
+
+- **Budget matching:** match the search settings; speed is only a side note if K-WM is faster (Andrew, 2026-11-28).
+- **CEM iterations:** run both methods at 30 and both at 4 (Andrew, 2026-11-28).
 
 ## Open questions for Andrew
 
 1. **MPC cap.** DINO-WM's default replans with no limit until success. Is a cap of 4 replans (100 env steps) right, or do you want a different budget? Report open-loop alongside it either way?
 2. **Headline metric.** Use DINO-WM's state-threshold success as the headline, with state distance as secondary?
-3. **Budget matching.** Match the search (300 × 30 × 5) and report compute, or also add a matched wall-clock row?
-4. **Cost parity.** Is it acceptable for K-WM's main row to use the proprio head in the cost, like DINO-WM's α = 1 proprio term, with the overview's image-only cost as an ablation?
-5. **Retraining DINO-WM.** Worth the compute for 3 seeds, or is the released checkpoint enough?
-6. **Second test.** Is occluded Push-T the right next scenario, or should it be Wall, where DINO-WM already has numbers?
-7. **Compute.** Which GPU should wall-clock be reported on?
+3. **Cost parity.** Is it acceptable for K-WM's main row to use the proprio head in the cost, like DINO-WM's α = 1 proprio term, with the overview's image-only cost as an ablation?
+4. **Retraining DINO-WM.** Worth the compute for 3 seeds, or is the released checkpoint enough?
+5. **Second test.** Is occluded Push-T the right next scenario, or should it be Wall, where DINO-WM already has numbers?
+6. **Compute.** Which GPU should the speed side note be measured on?
