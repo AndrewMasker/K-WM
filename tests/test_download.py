@@ -173,3 +173,38 @@ def test_list(tmp_path, capsys):
     run(osf, tmp_path, "--list")
     out = capsys.readouterr().out
     assert "/a/b.zip" in out and "/c.txt" in out
+
+
+def test_osf_real_layout_outputs_zip(tmp_path):
+    """OSF's actual layout: every env's checkpoints in /checkpoints/outputs.zip, deformable split archives."""
+    osf = FakeOSF({
+        "/checkpoints/outputs.zip": make_zip({
+            "outputs/pusht/checkpoints/model_latest.pth": CKPT,
+            "outputs/pusht/hydra.yaml": b"num_hist: 3",
+            "outputs/wall/checkpoints/model_latest.pth": b"wall",
+            "outputs/point_maze/checkpoints/model_latest.pth": b"maze",
+            "outputs/deformable/rope/checkpoints/model_latest.pth": b"rope",
+        }),
+        "/datasets/deformable.z01": b"part1",
+        "/datasets/deformable.zip": b"part-last",
+        "/datasets/point_maze.zip": b"maze-data",
+        "/datasets/pusht_noise.zip": DATASET_ZIP,
+        "/datasets/wall_single.zip": b"wall-data",
+    })
+    run(osf, tmp_path)
+    assert (tmp_path / "checkpoints/pusht/model_latest.pth").read_bytes() == CKPT
+    assert (tmp_path / "checkpoints/pusht/hydra.yaml").read_bytes() == b"num_hist: 3"
+    assert sorted(p.name for p in (tmp_path / "checkpoints/pusht").iterdir()) == ["hydra.yaml", "model_latest.pth"]
+    assert (tmp_path / "data/pusht_noise/train/states.pth").read_bytes() == b"s-train"
+    downloaded = {r.split("?")[0] for r in osf.requests if r.startswith("/dl/")}
+    assert downloaded == {"/dl/checkpoints/outputs.zip", "/dl/datasets/pusht_noise.zip"}
+    assert not (tmp_path / "downloads/outputs.zip").exists()
+
+
+def test_ambiguous_pusht_members_are_listed():
+    with pytest.raises(SystemExit, match="pusht_a/checkpoints/model_latest.pth"):
+        dl.pick_pusht_member(["outputs/pusht_a/checkpoints/model_latest.pth",
+                              "outputs/pusht_b/checkpoints/model_latest.pth"])
+    assert dl.pick_pusht_member(["outputs/pusht/checkpoints/model_latest.pth",
+                                 "outputs/pusht_old/checkpoints/model_latest.pth"]) == \
+        "outputs/pusht/checkpoints/model_latest.pth"
