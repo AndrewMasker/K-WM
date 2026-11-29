@@ -30,6 +30,25 @@ Two ways to get the visual input
   encoder. This is what DINO-WM itself does.
 - From cache (``cache_dir`` set): read DINOv2 tokens written by
   ``kwm.data.cache``. Returns tokens (4, 196, 384); the model skips the encoder.
+
+How a window is cut, for one episode (frameskip 5, num_frames 4)::
+
+    env step:   0 1 2 3 4 | 5 6 7 8 9 | 10 ... 14 | 15 ... 19
+    frames:     ^            ^            ^            ^           frames 0, 5, 10, 15 (start = 0)
+    actions:    a0..a4       a5..a9       a10..a14     a15..a19    each group of 5 -> one 10-dim action
+    The next window starts at env step 1, the one after at 2, and so on.
+
+The action attached to a frame is the 5 env actions that follow it, so
+``action[i]`` is what moves frame i to frame i + 1. The last frame's action
+is carried along but never used by the loss (it would lead past the window).
+
+For K-WM: K-WM trains on longer windows ("a window of a few dozen steps",
+``train.window`` in kwm/config/schema.py) and from cached tokens rather than
+images. ``PushTWindows`` already takes any ``num_frames``, and the model's
+``train_window()`` is what sets it, so K-WM can reuse this loader. K-WM's
+own token cache is planned at 224 px (256 patches), see
+configs/data/pusht_dinov2.yaml, so it would be a second cache next to
+DINO-WM's 196-patch one.
 """
 
 from __future__ import annotations
@@ -48,7 +67,7 @@ from kwm.models.dino_wm.model import PUSHT_STATS
 
 def read_video(path: str | Path) -> np.ndarray:
     """Decode every frame of an mp4 to (T, H, W, 3) uint8 RGB with PyAV."""
-    import av
+    import av  # imported here so that importing this module does not need PyAV
 
     with av.open(str(path)) as container:
         return np.stack([f.to_ndarray(format="rgb24") for f in container.decode(video=0)])
@@ -60,12 +79,23 @@ class PushTTrajectories:
     actions: (N, T_max, 2) = (rel_actions / 100 - mean) / std
     proprio: (N, T_max, 4) = ([agent x, y, vx, vy] - mean) / std
     states:  (N, T_max, 7) raw, for the success test (not normalized)
+
+    N is the number of episodes, T_max the longest episode's length. Shorter
+    episodes are zero-padded past ``seq_lengths[i]``; ``PushTWindows`` never
+    cuts a window from the padding.
+
+    Args:
+        split_dir: e.g. data/pusht_noise/train.
+        with_velocity: add the agent velocity to states (5 -> 7) and proprio (2 -> 4).
+        cache_dir: if set, ``visual`` reads cached tokens from here instead of decoding video.
+        n_episodes: keep only the first N episodes (smoke tests and small caches).
     """
 
     def __init__(self, split_dir: str | Path, with_velocity: bool = True, cache_dir: str | Path | None = None,
                  n_episodes: int | None = None):
         self.dir = Path(split_dir)
         self.cache_dir = Path(cache_dir) if cache_dir else None
+        # Small helper: read one .pth tensor file of the split as float32.
         load = lambda name: torch.load(self.dir / name, weights_only=False).float()  # noqa: E731
         states = load("states.pth")
         actions = load("rel_actions.pth") / PUSHT_STATS["action_scale"]  # scaled back up by the env
@@ -74,7 +104,7 @@ class PushTTrajectories:
         shapes = self.dir / "shapes.pkl"
         self.shapes = pickle.load(open(shapes, "rb")) if shapes.exists() else ["T"] * len(states)
 
-        n = n_episodes or len(states)
+        n = n_episodes or len(states)  # None (or 0) means every episode
         states, actions, self.seq_lengths, self.shapes = states[:n], actions[:n], self.seq_lengths[:n], self.shapes[:n]
         proprio = states[..., :2].clone()  # agent position
         if with_velocity:
@@ -82,27 +112,40 @@ class PushTTrajectories:
             states = torch.cat([states, vel], dim=-1)
             proprio = torch.cat([proprio, vel], dim=-1)
 
+        # z-score with DINO-WM's fixed statistics (not statistics of this
+        # split), so the released checkpoint sees inputs on the scale it was
+        # trained on. The statistics broadcast over (N, T_max, dim).
         s = PUSHT_STATS
         self.states = states
         self.actions = (actions - s["action_mean"]) / s["action_std"]
+        # [: proprio.shape[-1]] picks the first 2 statistics when with_velocity is off.
         self.proprio = (proprio - s["proprio_mean"][: proprio.shape[-1]]) / s["proprio_std"][: proprio.shape[-1]]
         self.action_dim = self.actions.shape[-1]
         self.proprio_dim = self.proprio.shape[-1]
 
     def __len__(self) -> int:
+        """Number of episodes."""
         return len(self.seq_lengths)
 
     def video_path(self, idx: int) -> Path:
+        """The episode's mp4, named as in pusht_noise (3-digit index, more digits past 999)."""
         return self.dir / "obses" / f"episode_{idx:03d}.mp4"
 
     def cache_path(self, idx: int) -> Path:
+        """Where kwm.data.cache writes this episode's tokens: <cache>/<split>/episode_00000.pt."""
         assert self.cache_dir is not None
         return self.cache_dir / self.dir.name / f"episode_{idx:05d}.pt"
 
     def visual(self, idx: int, frames: np.ndarray) -> torch.Tensor:
         """Visual input for the given env-step indices: tokens if cached, else preprocessed images."""
         if self.cache_dir is not None:
+            # Cached tokens are (T, 196, 384) float16 for every env step; pick the
+            # window's frames and convert to float32: -> (len(frames), 196, 384).
             return torch.load(self.cache_path(idx), weights_only=True)[frames].float()
+        # Decode the whole video, keep the window's frames (len(frames), H, W, 3),
+        # then DINO-WM's transform -> (len(frames), 3, 224, 224) in [-1, 1].
+        # Decoding a whole episode per window is slow but simple; it is what
+        # makes DataLoader workers (train.num_workers) worth having.
         video = read_video(self.video_path(idx))
         return preprocess_frames(torch.from_numpy(video[frames]))
 
@@ -116,21 +159,29 @@ class PushTWindows(Dataset):
                  "proprio": (num_frames, 4)},
          "action": (num_frames, frameskip * 2),
          "state": (num_frames, 7)}
+
+    The DataLoader stacks items into a batch, adding a leading batch axis B
+    to every tensor (the dict structure is kept).
     """
 
     def __init__(self, trajs: PushTTrajectories, num_frames: int = 4, frameskip: int = 5):
         self.trajs, self.num_frames, self.frameskip = trajs, num_frames, frameskip
-        span = num_frames * frameskip
+        span = num_frames * frameskip  # env steps covered by one window (20)
+        # Every (episode, start) pair whose window fits inside the episode's real length.
+        # An episode of length T gives T - span + 1 windows.
         self.slices = [(i, start) for i, T in enumerate(trajs.seq_lengths) for start in range(T - span + 1)]
 
     def __len__(self) -> int:
+        """Number of windows over all episodes."""
         return len(self.slices)
 
     def __getitem__(self, k: int) -> dict[str, Any]:
         i, start = self.slices[k]
         end = start + self.num_frames * self.frameskip
-        frames = np.arange(start, end, self.frameskip)
+        frames = np.arange(start, end, self.frameskip)  # e.g. [start, start+5, start+10, start+15]
         t = self.trajs
+        # All 20 env actions of the window, (20, 2), regrouped into 4 chunks of
+        # 5 consecutive actions, each flattened: (4, 10) = [x0, y0, x1, y1, ..., x4, y4].
         act = t.actions[i, start:end].reshape(self.num_frames, self.frameskip * t.action_dim)
         return {
             "obs": {"visual": t.visual(i, frames), "proprio": t.proprio[i, frames]},
@@ -140,7 +191,13 @@ class PushTWindows(Dataset):
 
 
 def build_datasets(data_cfg: dict, num_frames: int, frameskip: int) -> dict[str, PushTWindows]:
-    """{"train": ..., "val": ...} windows from a data config (configs/data/pusht_dinowm.yaml)."""
+    """{"train": ..., "val": ...} windows from a data config (configs/data/pusht_dinowm.yaml).
+
+    ``num_frames`` and ``frameskip`` come from the model's ``train_window()``
+    (see kwm/train.py), so the model, not the data config, decides how long a
+    window is. Only ``name: pusht`` exists so far; a new dataset would add a
+    branch (or a registry) here.
+    """
     if data_cfg["name"] != "pusht":
         raise ValueError(f"no loader for data {data_cfg['name']!r}")
     out = {}
