@@ -51,9 +51,9 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
         device: where the encoder runs.
         splits: which split folders to encode.
     """
-    encoder = encoder.to(device).eval()  # onto the GPU if asked; eval mode (no dropout)
-    written = 0                          # episodes encoded in this call
-    for split in splits:                 # train, then val
+    encoder = encoder.to(device).eval()                         # onto the GPU if asked; eval mode (no dropout)
+    written = 0                                                 # episodes encoded in this call
+    for split in splits:                                        # train, then val
         # Reads states etc., used here for paths and the episode count
         trajs = PushTTrajectories(Path(root) / split, n_episodes=episodes)
         trajs.cache_dir = Path(out)                             # only so trajs.cache_path() gives the output path
@@ -61,16 +61,16 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
         for idx in range(len(trajs)):                           # every episode in the split
             path = trajs.cache_path(idx)                        # <out>/<split>/episode_00000.pt
             if path.exists():                                   # this episode is already done
-                continue  # resumable: a rerun only encodes what is missing
+                continue                                        # resumable: a rerun only encodes what is missing
             # Every frame of the episode: (T, H, W, 3) uint8 -> (T, 3, 224, 224) in [-1, 1].
             images = preprocess_frames(torch.from_numpy(read_video(trajs.video_path(idx))))
             # Encode batch_size frames at a time, store as float16 to halve the disk
             # size, and join the batches back into (T, P, dim).
             tokens = torch.cat([encoder(images[i : i + batch_size].to(device)).half().cpu()
                                 for i in range(0, len(images), batch_size)])
-            torch.save(tokens, path.with_suffix(".tmp"))  # write to a temporary name first...
-            path.with_suffix(".tmp").rename(path)         # never leave a half-written file behind
-            written += 1                                  # count it
+            torch.save(tokens, path.with_suffix(".tmp"))        # write to a temporary name first...
+            path.with_suffix(".tmp").rename(path)               # never leave a half-written file behind
+            written += 1                                        # count it
     return written
 
 
@@ -78,15 +78,15 @@ def main() -> None:
     """Command-line entry point; the flags mirror ``build_cache``'s arguments."""
     # The description is the first paragraph of this module's docstring.
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--root", default="data/pusht_noise")  # dataset folder with train/ and val/
+    p.add_argument("--root", default="data/pusht_noise")                                # dataset folder with train/ and val/
     # Matches configs/data/pusht_dinowm.yaml: cache
     p.add_argument("--out", default="data/cache/pusht_dinowm_196")
     p.add_argument("--episodes", type=int, default=None, help="only the first N episodes of each split")
     p.add_argument("--batch-size", type=int, default=256)                               # frames per DINOv2 call
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")  # GPU if there is one
-    args = p.parse_args()  # reads sys.argv
+    args = p.parse_args()                                                               # reads sys.argv
     n = build_cache(args.root, args.out, DinoV2Encoder("dinov2_vits14"), args.episodes, args.batch_size, args.device)
-    print(f"wrote {n} episodes to {args.out}")  # skipped episodes are not counted
+    print(f"wrote {n} episodes to {args.out}")                                          # skipped episodes are not counted
 
 
 if __name__ == "__main__":  # run as `python -m kwm.data.cache`, not when imported

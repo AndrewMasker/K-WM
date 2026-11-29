@@ -42,12 +42,12 @@ class TrainSettings:
 class TrainSchema:
     """Top level of configs/train.yaml after composition."""
 
-    name: str = "default"  # run name: runs/<name>/<time>/
-    seed: int = 0          # passed to seed_everything
-    data: Any = None       # the data group (configs/data/)
-    model: Any = None      # the model group (configs/model/), with norm inside it
-    loss: Any = None       # the loss group (configs/loss/)
-    planner: Any = None    # the planner group (configs/planner/)
+    name: str = "default"                                        # run name: runs/<name>/<time>/
+    seed: int = 0                                                # passed to seed_everything
+    data: Any = None                                             # the data group (configs/data/)
+    model: Any = None                                            # the model group (configs/model/), with norm inside it
+    loss: Any = None                                             # the loss group (configs/loss/)
+    planner: Any = None                                          # the planner group (configs/planner/)
     train: TrainSettings = field(default_factory=TrainSettings)  # a fresh TrainSettings per config
 
 

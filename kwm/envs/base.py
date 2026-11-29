@@ -108,8 +108,8 @@ class SerialBatchEnv:
 
 def make_env(cfg: Mapping[str, Any], n: int) -> BatchEnv:
     """Build a batch of n episodes from a suite's ``env`` config (configs/suite/plan.yaml)."""
-    name = cfg["name"]   # e.g. "pusht"
-    if name == "pusht":  # the only env so far
+    name = cfg["name"]                         # e.g. "pusht"
+    if name == "pusht":                        # the only env so far
         from .pusht import PushTEnv
 
         # Pass on only the keys PushTEnv takes. The suite's env config also

@@ -136,8 +136,8 @@ class Attention(nn.Module):
                  fused: bool = False):
         """Create the q/k/v projection, the output projection and store the mask (see the class docstring)."""
         super().__init__()
-        self.fused = fused            # which of the two forward paths to take
-        inner_dim = dim_head * heads  # 1024 on Push-T
+        self.fused = fused                  # which of the two forward paths to take
+        inner_dim = dim_head * heads        # 1024 on Push-T
         # lucidrains skips the output projection only when it would be a no-op
         # (one head of exactly the token width). Never the case here.
         project_out = not (heads == 1 and dim_head == dim)
@@ -168,14 +168,14 @@ class Attention(nn.Module):
             (b, n, dim): for each token, a mix of the value vectors of the
             tokens it is allowed to see. The caller adds this to x (residual).
         """
-        b, n, _ = x.shape  # n = (frames given) * n_patches; can be fewer than `history` frames
-        x = self.norm(x)   # pre-norm
+        b, n, _ = x.shape                       # n = (frames given) * n_patches; can be fewer than `history` frames
+        x = self.norm(x)                        # pre-norm
         # (b, n, 3 * h * d) split into three (b, n, h * d) tensors.
         q, k, v = self.to_qkv(x).chunk(3, dim=-1)
         # (b, n, h * d) -> (b, h, n, d)
         q, k, v = (t.reshape(b, n, self.heads, -1).transpose(1, 2) for t in (q, k, v))
 
-        if self.fused:  # two equivalent implementations; the explicit one below is the default
+        if self.fused:                          # two equivalent implementations; the explicit one below is the default
             # Same computation through PyTorch's fused kernel, which on GPU can
             # avoid materializing the (b, heads, n, n) attention matrix. Equal
             # to the path below up to float rounding (tests/test_dino_wm.py).
@@ -196,7 +196,7 @@ class Attention(nn.Module):
 
         # Weighted sum of values, then merge heads: (b, h, n, d) -> (b, n, h, d) -> (b, n, h * d).
         out = torch.matmul(attn, v).transpose(1, 2).reshape(b, n, -1)
-        return self.to_out(out)  # project back to the token width: (b, n, dim)
+        return self.to_out(out)                 # project back to the token width: (b, n, dim)
 
 
 class Transformer(nn.Module):
@@ -232,8 +232,8 @@ class Transformer(nn.Module):
             # instead of replacing it. K-WM's P uses the same idea at the level
             # of the whole step ("nothing changes" is the default update).
             x = attn(x) + x
-            x = ff(x) + x    # then the per-token MLP, also residual
-        return self.norm(x)  # final LayerNorm, as in lucidrains' ViT (its weights are "transformer.norm.*")
+            x = ff(x) + x             # then the per-token MLP, also residual
+        return self.norm(x)           # final LayerNorm, as in lucidrains' ViT (its weights are "transformer.norm.*")
 
 
 class ViTPredictor(nn.Module):
@@ -278,8 +278,8 @@ class ViTPredictor(nn.Module):
     ):
         """Build the mask, the positional embedding table and the transformer (see the class docstring for the arguments)."""
         super().__init__()
-        self.num_patches = num_patches  # 196
-        self.num_frames = num_frames    # 3: also the size of the positional table in frames
+        self.num_patches = num_patches          # 196
+        self.num_frames = num_frames            # 3: also the size of the positional table in frames
         # Built once at full size (3 * 196 square); Attention slices it when fewer frames are given.
         mask = frame_causal_mask(num_patches, num_frames)
         # torch.randn init, as in the original (no truncated-normal scaling).
@@ -297,5 +297,5 @@ class ViTPredictor(nn.Module):
         # With t < num_frames frames, the first t frames' position vectors are used.
         # So a one-frame rollout start is "history slot 0", the second step slots 0-1, etc.
         x = x + self.pos_embedding[:, :n]
-        x = self.dropout(x)         # emb_dropout (0 on Push-T)
-        return self.transformer(x)  # (b, n, dim)
+        x = self.dropout(x)                  # emb_dropout (0 on Push-T)
+        return self.transformer(x)           # (b, n, dim)
