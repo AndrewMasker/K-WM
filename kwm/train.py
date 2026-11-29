@@ -12,6 +12,29 @@ The loop is model-agnostic. It needs four things from the model:
 ``train_window() -> (frames, frameskip)`` for the data windows, and
 optionally ``trainable_state_dict()`` for what to save. The ``loss`` config
 group is not used by models that define their own loss (DINO-WM).
+
+What happens when you run it::
+
+    configs/train.yaml + experiment=... + overrides   (Hydra composes one config)
+      -> build_model(cfg.model)                         registry: name -> model (kwm/components.py)
+      -> model.configure_optimizers()
+      -> model.train_window() -> build_datasets(...)    windows of (frames, frameskip)
+      -> for each epoch: for each batch:
+             loss, parts = model.loss(batch); backward; step every optimizer
+         then validation loss, then save checkpoints/last.pt and epoch_N.pt
+
+For K-WM: this is where K-WM plugs in without any change to this file.
+kwm/models/kwm/model.py needs ``loss``, ``configure_optimizers`` and
+``train_window``, and a builder registered under ``kwm`` in
+kwm/components.py (configs/model/kwm.yaml has ``name: kwm``). Return the
+individual loss terms as ``parts`` so they are logged. One thing to decide
+when writing it: ``build_model`` is given only ``cfg.model`` (the ``norm``
+group already lands inside it, at ``model.norm``), while the loss weights
+live in the separate ``cfg.loss`` group (configs/loss/kwm_default.yaml), so
+they have to reach the model some other way, for example by passing
+``cfg.loss`` to the builder too. Note that ``loss(batch)`` sees a whole window at once, so K-WM's
+per-step filtering loop (P, C, F over the window, training.md "Training
+loop") runs inside ``loss``.
 """
 
 from __future__ import annotations
@@ -35,28 +58,33 @@ register_schemas()
 
 
 def seed_everything(seed: int) -> None:
+    """Seed Python's, NumPy's and torch's global random number generators."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
 
 
 def pick_device(name: str) -> torch.device:
+    """"auto" -> cuda if a GPU is visible, else cpu; anything else is passed to torch.device."""
     if name == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(name)
 
 
 def to_device(x: Any, device: torch.device) -> Any:
+    """Move a tensor, or every tensor in a (nested) dict, to ``device``. Anything else is returned as is."""
     if torch.is_tensor(x):
+        # non_blocking lets the copy overlap with compute when the batch is in pinned memory.
         return x.to(device, non_blocking=True)
-    if isinstance(x, dict):
+    if isinstance(x, dict):  # batches are nested dicts: {"obs": {"visual", "proprio"}, "action", "state"}
         return {k: to_device(v, device) for k, v in x.items()}
     return x
 
 
 @torch.no_grad()
 def evaluate(model, loader, device, max_batches: int | None) -> dict[str, float]:
-    model.eval()
+    """Average each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix."""
+    model.eval()  # dropout off
     totals: dict[str, float] = {}
     n = 0
     for i, batch in enumerate(loader):
@@ -70,16 +98,25 @@ def evaluate(model, loader, device, max_batches: int | None) -> dict[str, float]
 
 
 def train(cfg: DictConfig) -> dict[str, float]:
+    """Train the model named in ``cfg.model`` and return the last logged metrics (train and val).
+
+    ``cfg`` is the composed train config (configs/train.yaml); tests call
+    this directly with a config from ``hydra.compose``.
+    """
     seed_everything(cfg.seed)
-    run_dir = output_dir()
-    save_config(run_dir, cfg)
+    run_dir = output_dir()  # runs/<name>/<time>/, made by Hydra
+    save_config(run_dir, cfg)  # first, so even a crashed run records what it was
     t = cfg.train
     device = pick_device(t.device)
 
+    # to_container(resolve=True) turns the OmegaConf node into a plain dict and
+    # fills in ${...} interpolations such as action_dim: ${data.action_dim}.
     model = build_model(OmegaConf.to_container(cfg.model, resolve=True)).to(device)
     optimizers = model.configure_optimizers()
     frames, frameskip = model.train_window()
     data = build_datasets(OmegaConf.to_container(cfg.data, resolve=True), frames, frameskip)
+    # Shuffle and drop the last incomplete batch only for training;
+    # pin_memory speeds up host -> GPU copies.
     loaders = {
         split: DataLoader(ds, batch_size=t.batch_size, shuffle=(split == "train"), num_workers=t.num_workers,
                           drop_last=(split == "train"), pin_memory=device.type == "cuda")
@@ -88,13 +125,16 @@ def train(cfg: DictConfig) -> dict[str, float]:
     print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows; device {device}")
 
     step, last = 0, {}
+    # train.steps (smoke tests) overrides the epoch count: run until that many steps.
     epochs = t.epochs if t.steps is None else math.inf
     epoch = 0
     while epoch < epochs and (t.steps is None or step < t.steps):
         epoch += 1
-        model.train()
+        model.train()  # dropout on (the frozen encoder ignores this, see encoder.py)
         for batch in loaders["train"]:
             loss, parts = model.loss(to_device(batch, device))
+            # The usual three steps, for every optimizer the model asked for:
+            # clear old gradients, backpropagate, update the parameters.
             for o in optimizers:
                 o.zero_grad(set_to_none=True)
             loss.backward()
@@ -115,8 +155,11 @@ def train(cfg: DictConfig) -> dict[str, float]:
     return last
 
 
+# Hydra parses the command line (experiment=..., key=value overrides),
+# composes configs/train.yaml with them, creates the run folder and calls main.
 @hydra.main(version_base=None, config_path="../configs", config_name="train")
 def main(cfg: DictConfig) -> None:
+    """``python -m kwm.train``: Hydra builds ``cfg`` from configs/ and the command line."""
     train(cfg)
 
 

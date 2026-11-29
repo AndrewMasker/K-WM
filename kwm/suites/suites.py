@@ -20,6 +20,23 @@ The plan suite reproduces DINO-WM's Push-T planning protocol
 
 Every execution replays all actions so far from the episode's start state, as
 DINO-WM's evaluator does, so the simulator sees exactly the same sequence.
+
+Units at each boundary (the most common source of bugs here)::
+
+    dataset actions     normalized, (n, 25, 2)        from PushTTrajectories
+      denormalize_actions -> env units (pixels / 100)  what PushTEnv.step takes
+    env observations    {"visual": (n, 224, 224, 3) uint8, "proprio": (n, 4) raw}
+      model_obs          -> {"visual": (n, 1, 3, 224, 224) in [-1, 1], "proprio": (n, 1, 4) z-scored}
+    CEM plans           normalized, (n, 5, 10)
+      denormalize_actions -> (n, 25, 2) env units
+
+For K-WM: the goal sampling, the start/goal rendering, ``ReplayFromStart``
+and the success metric are what the DINO-WM comparison holds fixed, so a
+K-WM plan suite should reuse them unchanged and swap only the planner
+(kwm/planning/ instead of ``plan_cem``/``plan_mpc``). In K-WM's MPC loop the
+new observation after each execution goes through ``model.correct`` into the
+belief, rather than starting from a fresh one-frame belief. The
+``diagnostics`` suite at the bottom is the stub for docs/subsystems/diagnostics.md.
 """
 
 from __future__ import annotations
@@ -52,14 +69,16 @@ def sample_goal_segments(trajs: PushTTrajectories, n_goals: int, traj_len: int, 
     if max(trajs.seq_lengths) < traj_len:
         raise ValueError("no validation episode is long enough for the goal horizon")
     states, actions = [], []
+    # The order of random calls (episode, then offset, per goal) must match
+    # DINO-WM's exactly, or a different goal set comes out of seed 99.
     for _ in range(n_goals):
         max_offset = -1
         while max_offset < 0:  # resample episodes that are too short
             traj_id = random.randint(0, len(trajs) - 1)
             max_offset = trajs.seq_lengths[traj_id] - traj_len
-        offset = random.randint(0, max_offset)
-        states.append(trajs.states[traj_id, offset].numpy())
-        actions.append(trajs.actions[traj_id, offset : offset + frameskip * goal_h])
+        offset = random.randint(0, max_offset)  # inclusive at both ends
+        states.append(trajs.states[traj_id, offset].numpy())  # (7,) raw board units
+        actions.append(trajs.actions[traj_id, offset : offset + frameskip * goal_h])  # (25, 2) normalized
     return np.stack(states), torch.stack(actions)
 
 
@@ -69,38 +88,57 @@ def sample_goal_segments(trajs: PushTTrajectories, n_goals: int, traj_len: int, 
 def denormalize_actions(actions: torch.Tensor, frameskip: int) -> np.ndarray:
     """Model actions (B, T, frameskip * 2) -> env actions (B, T * frameskip, 2), dataset units."""
     b, t, _ = actions.shape
+    # Unchunk: each 10-dim model action is 5 consecutive 2-dim env actions.
     a = actions.detach().cpu().reshape(b, t * frameskip, -1)
+    # Undo the z-score; the /100 is undone later by the env itself (action_scale).
     return (a * PUSHT_STATS["action_std"] + PUSHT_STATS["action_mean"]).numpy()
 
 
 def model_obs(env_obs: dict[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
     """Env obs {"visual": (B, H, W, 3) uint8, "proprio": (B, 4)} -> one-frame model obs."""
     proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)
-    proprio = (proprio - PUSHT_STATS["proprio_mean"]) / PUSHT_STATS["proprio_std"]
-    visual = preprocess_frames(torch.as_tensor(env_obs["visual"]))
+    proprio = (proprio - PUSHT_STATS["proprio_mean"]) / PUSHT_STATS["proprio_std"]  # same z-score as the dataset
+    visual = preprocess_frames(torch.as_tensor(env_obs["visual"]))  # (B, 3, 224, 224) in [-1, 1]
+    # [:, None] adds the time axis the model expects: one frame, t = 1.
     return {"visual": visual[:, None].to(device), "proprio": proprio[:, None].to(device)}
 
 
 class ReplayFromStart:
-    """The MPC loop's view of the env: execute appends actions and replays all of them from the start."""
+    """The MPC loop's view of the env: execute appends actions and replays all of them from the start.
+
+    Implements ``PlanningEnv`` (kwm/models/dino_wm/planning.py) on top of a
+    ``BatchEnv``. ``actions`` holds every env action executed so far,
+    (B, T_so_far, 2) in env units; ``cur_states`` is each episode's latest state.
+    """
 
     def __init__(self, env: BatchEnv, seeds, init_states, goal_states, frameskip, device):
         self.env, self.seeds, self.init_states, self.goal_states = env, seeds, init_states, goal_states
         self.frameskip, self.device = frameskip, device
-        self.actions = np.zeros((env.n, 0, 2), dtype=np.float32)
+        self.actions = np.zeros((env.n, 0, 2), dtype=np.float32)  # nothing executed yet
         self.cur_states = init_states
 
     def execute(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Append (B, t, 10) normalized model actions and replay everything from the start states.
+
+        Returns the latest frame as a one-frame model observation.
+        """
         self.actions = np.concatenate([self.actions, denormalize_actions(actions, self.frameskip)], axis=1)
         obs, states = self.env.rollout(self.seeds, self.init_states, self.actions)
         self.cur_states = states[:, -1]
+        # Only the last frame matters to the planner: {k: (B, ...)} -> model obs.
         return model_obs({k: v[:, -1] for k, v in obs.items()}, self.device)
 
     def success(self) -> np.ndarray:
+        """(B,) bool: does each episode's current state pass the success test?"""
         return self.env.eval_state(self.goal_states, self.cur_states)["success"]
 
     def early_stop(self, mu: torch.Tensor) -> bool:
-        """DINO-WM's simulator check: would the current CEM mean solve every episode from here?"""
+        """DINO-WM's simulator check: would the current CEM mean solve every episode from here?
+
+        Uses ground truth during planning, which is why it is off by default
+        (``suite.sim_early_stop``). Runs the plan from ``cur_states`` without
+        changing them.
+        """
         _, states = self.env.rollout(self.seeds, self.cur_states, denormalize_actions(mu, self.frameskip))
         return bool(self.env.eval_state(self.goal_states, states[:, -1])["success"].all())
 
@@ -110,39 +148,50 @@ class ReplayFromStart:
 
 @register_suite("plan")
 def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
-    """Run DINO-WM's Push-T planning eval. ``cfg`` is the whole eval config."""
-    s, p = cfg.suite, cfg.planner
+    """Run DINO-WM's Push-T planning eval. ``cfg`` is the whole eval config.
+
+    Returns {"n_goals", "seed", "planner", and per mode ("open_loop", "mpc")
+    a summary with success_rate, mean_state_dist, per-goal lists and seconds}.
+    kwm/eval.py writes it to a JSON file.
+    """
+    s, p = cfg.suite, cfg.planner  # configs/suite/plan.yaml and configs/planner/dino_wm_cem.yaml
     if p.name != "dino_wm_cem":
         raise ValueError("the plan suite currently runs DINO-WM's own planner (planner=dino_wm_cem)")
-    frameskip = model.cfg.frameskip
-    goal_h = s.env.goal_horizon
-    n = s.n_goals
+    frameskip = model.cfg.frameskip  # 5 env steps per model step
+    goal_h = s.env.goal_horizon      # 5 model steps between start and goal
+    n = s.n_goals                    # 50
 
     # DINO-WM's utils.seed(99): python, numpy and torch.
     random.seed(s.seed)
     np.random.seed(s.seed)
     torch.manual_seed(s.seed)
 
+    # Steps 1 and 2 of the protocol: pick 50 (start state, 25 actions) segments
+    # from the validation split, then replay them in the simulator.
     val = PushTTrajectories(Path(cfg.data.root) / "val")
+    # traj_len = 26: a start frame plus 25 env steps after it must fit in the episode.
     init_states, data_actions = sample_goal_segments(val, n, frameskip * goal_h + 1, frameskip, goal_h)
     seeds = [s.seed * i + 1 for i in range(n)]  # plan.py:132
     env = make_env(s.env, n)
+    # (n, 25, 2) -> (n, 5, 10) so denormalize_actions can unchunk it -> (n, 25, 2) env units.
     obs, states = env.rollout(seeds, init_states, denormalize_actions(data_actions.reshape(n, goal_h, -1), frameskip))
-    goal_states = states[:, -1]
-    obs_0 = model_obs({k: v[:, 0] for k, v in obs.items()}, device)
-    obs_g = model_obs({k: v[:, -1] for k, v in obs.items()}, device)
+    goal_states = states[:, -1]  # (n, 7): the success test compares against these
+    obs_0 = model_obs({k: v[:, 0] for k, v in obs.items()}, device)   # first frame: where planning starts
+    obs_g = model_obs({k: v[:, -1] for k, v in obs.items()}, device)  # last frame: the goal image
 
     cem = CEMConfig(horizon=p.horizon, topk=p.topk, num_samples=p.num_samples, var_scale=p.var_scale,
                     opt_steps=p.opt_steps, alpha=p.alpha, chunk_size=p.get("chunk_size", 100))
     model.eval()
     results: dict[str, Any] = {"n_goals": n, "seed": s.seed, "planner": dict(p)}
 
+    # Step 3. Each mode gets a fresh ReplayFromStart, so both start from the same states.
+
     if "open_loop" in s.modes:
         t0 = time.time()
         runner = ReplayFromStart(env, seeds, init_states, goal_states, frameskip, device)
         early = runner.early_stop if s.sim_early_stop else None
-        mu, _ = plan_cem(model, obs_0, obs_g, cem, early_stop=early)
-        runner.execute(mu)
+        mu, _ = plan_cem(model, obs_0, obs_g, cem, early_stop=early)  # one plan, (n, 5, 10)
+        runner.execute(mu)  # run all 25 env steps of it
         m = env.eval_state(goal_states, runner.cur_states)
         results["open_loop"] = _summary(m, time.time() - t0)
         print(f"open-loop success {results['open_loop']['success_rate']:.3f}")
@@ -163,6 +212,7 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
 
 
 def _summary(metrics: dict[str, np.ndarray], seconds: float) -> dict[str, Any]:
+    """Per-goal metrics -> JSON-friendly summary (plain floats and lists, no NumPy types)."""
     return {
         "success_rate": float(np.mean(metrics["success"])),
         "mean_state_dist": float(np.mean(metrics["state_dist"])),
@@ -174,4 +224,10 @@ def _summary(metrics: dict[str, np.ndarray], seconds: float) -> dict[str, Any]:
 
 @register_suite("diagnostics")
 def diagnostics_suite(cfg, model, device: torch.device) -> dict[str, Any]:
+    """Placeholder for the K-WM diagnostics (docs/subsystems/diagnostics.md).
+
+    The first one to write is rollout error against horizon: roll P and F
+    open-loop from a belief, decode each imagined step with D, and compare
+    with the real observations. Helpers belong in kwm/diagnostics/metrics.py.
+    """
     raise NotImplementedError("the diagnostics suite is not written yet (docs/subsystems/diagnostics.md)")

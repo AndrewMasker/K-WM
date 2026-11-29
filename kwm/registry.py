@@ -9,17 +9,31 @@ group's config dict and returns the component, and register it::
 
 ``kwm/components.py`` imports every module that registers something, so
 importing it fills the registries.
+
+How a decorator registers something: ``register_model("dino_wm")`` returns
+the function ``wrap``; Python then calls ``wrap(build)`` on the function
+below the decorator, which stores it in ``MODELS["dino_wm"]`` and gives it
+back unchanged. Later, ``build_model({"name": "dino_wm", ...})`` looks the
+name up and calls the stored builder with the whole config dict.
+
+For K-WM: register the K-WM builder in kwm/components.py under ``kwm``,
+the ``name`` in configs/model/kwm.yaml. Losses, norms and planners can get
+their own tables here the same way, so that train and eval never branch on
+a component's name.
 """
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
+# name -> builder(cfg dict) -> model
 MODELS: dict[str, Callable[[dict], Any]] = {}
+# name -> suite(eval cfg, model, device) -> results dict
 SUITES: dict[str, Callable[..., dict]] = {}
 
 
 def _register(table: dict, name: str):
+    """A decorator that stores the decorated function in ``table[name]``; registering a name twice is an error."""
     def wrap(fn):
         if name in table:
             raise KeyError(f"{name!r} is already registered")
@@ -30,14 +44,17 @@ def _register(table: dict, name: str):
 
 
 def register_model(name: str):
+    """Decorator: ``@register_model("name")`` above a builder ``fn(cfg: dict) -> model``."""
     return _register(MODELS, name)
 
 
 def register_suite(name: str):
+    """Decorator: ``@register_suite("name")`` above ``fn(cfg, model, device) -> dict``."""
     return _register(SUITES, name)
 
 
 def _lookup(table: dict, kind: str, name: str):
+    """``table[name]``, after making sure every registering module has been imported."""
     import kwm.components  # noqa: F401  (fills the tables)
 
     if name not in table:
@@ -51,4 +68,5 @@ def build_model(cfg: dict) -> Any:
 
 
 def get_suite(name: str) -> Callable[..., dict]:
+    """The eval suite registered under ``name`` (``cfg.suite.name``)."""
     return _lookup(SUITES, "suite", name)
