@@ -41,10 +41,10 @@ TINY = dict(n_patches=4, visual_dim=8, action_dim=2, frameskip=5, proprio_dim=4,
             proprio_emb_dim=3, history=3, depth=2, heads=2, dim_head=4, mlp_dim=16, dropout=0.0)
 
 
-def tiny_model(seed: int = 0, attention: str = "sdpa", **overrides) -> DinoWM:
+def tiny_model(seed: int = 0, attention: str = "sdpa", kv_cache: bool = True, **overrides) -> DinoWM:
     """A TINY DinoWM in eval mode, with seeded random weights and no encoder."""
     torch.manual_seed(seed)
-    return DinoWM(DinoWMConfig(**{**TINY, **overrides}), load_encoder=False, attention=attention).eval()
+    return DinoWM(DinoWMConfig(**{**TINY, **overrides}), load_encoder=False, attention=attention, kv_cache=kv_cache).eval()
 
 
 def random_obs(model: DinoWM, b: int, t: int) -> dict[str, torch.Tensor]:
@@ -489,10 +489,32 @@ def test_attention_backends_match_explicit_and_load_the_same_weights(backend):
     out.sum().backward()
 
 
+@pytest.mark.parametrize("backend", ["explicit", "sdpa", "flex"])
+@pytest.mark.parametrize("n_start", [1, 2, 3])
+def test_rollout_kv_cache_and_last_layer_trim_match_uncached(backend, n_start):
+    """Prefix KV caching + last-layer query trimming produce identical rollouts across all backends and start lengths."""
+    ref = tiny_model(seed=10, attention=backend, kv_cache=False, dim_head=16)
+    fast = tiny_model(seed=11, attention=backend, kv_cache=True, dim_head=16)
+    fast.load_state_dict(ref.state_dict(), strict=True)
+    obs = random_obs(ref, 2, n_start)
+    act = random_act(ref, 2, n_start + 5)                  # 6 steps -> covers both prefix KV steps and sliding steps
+    with torch.inference_mode():
+        z_obs_ref, z_ref = ref.rollout(obs, act)
+        z_obs_fast, z_fast = fast.rollout(obs, act)
+        for k in z_obs_ref:
+            assert torch.allclose(z_obs_ref[k], z_obs_fast[k], atol=1e-5, rtol=1e-4), k
+        assert torch.allclose(z_ref, z_fast, atol=1e-5, rtol=1e-4)
+        # Also verify forward_last directly matches the last frame of full forward.
+        z_in = torch.randn(2, 3 * ref.cfg.n_patches, ref.cfg.token_dim)
+        full = ref.predictor(z_in)[:, -ref.cfg.n_patches :]
+        trimmed = fast.predictor.forward_last(z_in)
+        assert torch.allclose(full, trimmed, atol=1e-5, rtol=1e-4)
+
+
 def test_inplace_compile_preserves_state_dict_and_matches_eager():
-    """compile_transformer() keeps checkpoint keys free of _orig_mod and matches eager outputs."""
-    eager = tiny_model(seed=6, attention="sdpa", dim_head=16)
-    compiled = tiny_model(seed=7, attention="sdpa", dim_head=16)
+    """compile_transformer() keeps checkpoint keys free of _orig_mod and matches eager outputs with KV cache."""
+    eager = tiny_model(seed=6, attention="sdpa", kv_cache=False, dim_head=16)
+    compiled = tiny_model(seed=7, attention="sdpa", kv_cache=True, dim_head=16)
     compiled.load_state_dict(eager.state_dict(), strict=True)
     compiled.predictor.compile_transformer(mode="default")
     # State dict keys stay identical to the uncompiled model, so checkpoints remain portable.
@@ -501,7 +523,7 @@ def test_inplace_compile_preserves_state_dict_and_matches_eager():
     rebuilt = tiny_model(seed=8, attention="sdpa", dim_head=16)
     rebuilt.load_state_dict(compiled.state_dict(), strict=True)
     obs, act = random_obs(eager, 2, 1), random_act(eager, 2, 5)
-    with torch.no_grad():
+    with torch.inference_mode():
         a, _ = eager.rollout(obs, act)
         b, _ = compiled.rollout(obs, act)
     for k in a:

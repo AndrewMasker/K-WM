@@ -159,7 +159,6 @@ def _score_batched(
     return costs.reshape(b, n)
 
 
-@torch.no_grad()                               # planning never trains anything
 def plan_cem(
     model: DinoWM,
     obs_0: Mapping[str, torch.Tensor],
@@ -199,87 +198,90 @@ def plan_cem(
     cfg = cfg or CEMConfig()                   # DINO-WM's Push-T settings unless the caller passes others
     if rollout_batch_size is not None and rollout_batch_size < 1:
         raise ValueError(f"rollout_batch_size must be >= 1 or None, got {rollout_batch_size}")
-    model.eval()                               # dropout off, so rollouts are deterministic
-    device = next(model.parameters()).device   # run the search wherever the model lives (CPU or GPU)
-    a_dim = model.cfg.model_action_dim         # 10
-    n_evals = obs_0["proprio"].shape[0]        # B, the number of start/goal pairs
+    with torch.inference_mode():               # skips both autograd and version/view tracking during search
+        model.eval()                           # dropout off, so rollouts are deterministic
+        device = next(model.parameters()).device  # run the search wherever the model lives (CPU or GPU)
+        a_dim = model.cfg.model_action_dim     # 10
+        n_evals = obs_0["proprio"].shape[0]    # B, the number of start/goal pairs
 
-    # init_mu_sigma: mean is the warm start padded with zeros, std var_scale.
-    # mu, sigma: (B, horizon, A). Zero is the dataset's average action, since actions are z-scored.
-    if init_actions is None:
-        mu = torch.zeros(n_evals, 0, a_dim, device=device)
-    else:
-        if init_actions.shape[1] > cfg.horizon:
-            raise ValueError(f"init_actions has {init_actions.shape[1]} steps, more than horizon={cfg.horizon}")
-        mu = init_actions.to(device).clone()   # never mutate the caller's warm-start tensor in place
-    # a warm start is shorter than the horizon (MPC executed part of the old plan)
-    if mu.shape[1] < cfg.horizon:
-        # pad the missing steps with the average action, 0
-        mu = torch.cat([mu, torch.zeros(n_evals, cfg.horizon - mu.shape[1], a_dim, device=device)], dim=1)
-    # the std is always reset to var_scale, even with a warm start
-    sigma = cfg.var_scale * torch.ones(n_evals, cfg.horizon, a_dim, device=device)
-
-    # Encode obs_0's images and obs_goal once up front. Without pre-encoding obs_0,
-    # rollout() would re-run the frozen DINOv2 encoder on every chunk of every CEM
-    # iteration (hundreds of thousands of identical encodes per eval). Proprio stays
-    # raw so rollout()'s encode_obs() skips DINOv2 on 4-D tokens and runs proprio_encoder.
-    if obs_0["visual"].dim() == 5:
-        obs_0 = {"visual": model.encode_obs(obs_0)["visual"], "proprio": obs_0["proprio"]}
-    # Encode the goal once: {"visual": (B, 1, P, 384), "proprio": (B, 1, 10)}.
-    z_goal = model.encode_obs(obs_goal)
-    history: list[float] = []                  # best cost per iteration, for logging and tests
-    for it in range(cfg.opt_steps):            # CEM iterations (30)
-        if batch_goals:
-            # Draw per-goal noise in the exact same order as DINO-WM's per-goal loop so
-            # batch_goals=True and batch_goals=False evaluate identical candidates.
-            noise = torch.stack([
-                torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
-                for _ in range(n_evals)
-            ])                                 # (B, N, horizon, A)
-            actions = noise * sigma[:, None] + mu[:, None]  # (B, N, horizon, A)
-            actions[:, 0] = mu                 # candidate 0 of every goal is its current mean
-
-            prev_cost = history[-1] if history else None
-
-            def _report_done(first_goal: int, mins: list[float], _it: int = it, _prev: float | None = prev_cost) -> None:
-                for offset, best_val in enumerate(mins):
-                    progress({"iter": _it + 1, "iters": cfg.opt_steps, "goal": first_goal + offset + 1,
-                              "goals": n_evals, "best": best_val, "prev_cost": _prev})
-
-            costs = _score_batched(model, obs_0, z_goal, actions, cfg.alpha, rollout_batch_size,
-                                   on_goals_done=_report_done if progress is not None else None)
-            top = torch.argsort(costs, dim=1)[:, : cfg.topk]  # (B, topk) elite indices per goal
-            elites = actions.gather(1, top[:, :, None, None].expand(-1, -1, cfg.horizon, a_dim))
-            mu = elites.mean(dim=1)            # (B, horizon, A)
-            sigma = elites.std(dim=1)          # (B, horizon, A), unbiased (n - 1) std matching DINO-WM
-            best = costs.gather(1, top[:, :1]).squeeze(1).tolist()  # one small transfer for all B goals
+        # init_mu_sigma: mean is the warm start padded with zeros, std var_scale.
+        # mu, sigma: (B, horizon, A). Zero is the dataset's average action, since actions are z-scored.
+        if init_actions is None:
+            mu = torch.zeros(n_evals, 0, a_dim, device=device)
         else:
-            best = []                          # best cost of each goal in this iteration
-            for i in range(n_evals):           # each goal is planned on its own, as in DINO-WM
-                # 1. Sample candidates around the current Gaussian: (N, horizon, A).
-                noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
-                action = noise * sigma[i] + mu[i]  # reparameterize: N(0, 1) -> N(mu, sigma^2); (N, horizon, A)
-                action[0] = mu[i]              # keep the current mean among the candidates
-                # 2. Score every candidate by imagining it with the world model.
-                cost = _score(model, obs_0, z_goal, i, action, cfg.alpha, rollout_batch_size)
-                # 3. Keep the topk cheapest (the "elites").
-                top = torch.argsort(cost)[: cfg.topk]
-                best.append(cost[top[0]].item())  # top[0] is the single cheapest candidate
-                if progress is not None:       # the suites' status line (kwm/progress.py)
-                    progress({"iter": it + 1, "iters": cfg.opt_steps, "goal": i + 1, "goals": n_evals,
-                              "best": best[-1], "prev_cost": history[-1] if history else None})
-                # 4. Refit the Gaussian to the elites. torch.std is the unbiased
-                #    (n - 1) estimate, matching DINO-WM.
-                mu[i] = action[top].mean(dim=0)
-                # (horizon, A): the spread of the elites, so the search narrows as they agree
-                sigma[i] = action[top].std(dim=0)
-        history.append(float(np.mean(best)))   # average over goals
-        # optional: ask the real simulator whether the current means already succeed
-        if early_stop is not None and early_stop(mu):
-            if progress is not None:
-                progress({"early_stop": it + 1})
-            break                              # stop optimizing; mu is the plan
-    return mu, history
+            if init_actions.shape[1] > cfg.horizon:
+                raise ValueError(f"init_actions has {init_actions.shape[1]} steps, more than horizon={cfg.horizon}")
+            mu = init_actions.to(device).clone()  # never mutate the caller's warm-start tensor in place
+        # a warm start is shorter than the horizon (MPC executed part of the old plan)
+        if mu.shape[1] < cfg.horizon:
+            # pad the missing steps with the average action, 0
+            mu = torch.cat([mu, torch.zeros(n_evals, cfg.horizon - mu.shape[1], a_dim, device=device)], dim=1)
+        # the std is always reset to var_scale, even with a warm start
+        sigma = cfg.var_scale * torch.ones(n_evals, cfg.horizon, a_dim, device=device)
+
+        # Encode obs_0's images and obs_goal once up front. Without pre-encoding obs_0,
+        # rollout() would re-run the frozen DINOv2 encoder on every chunk of every CEM
+        # iteration (hundreds of thousands of identical encodes per eval). Proprio stays
+        # raw so rollout()'s encode_obs() skips DINOv2 on 4-D tokens and runs proprio_encoder.
+        if obs_0["visual"].dim() == 5:
+            obs_0 = {"visual": model.encode_obs(obs_0)["visual"], "proprio": obs_0["proprio"]}
+        # Encode the goal once: {"visual": (B, 1, P, 384), "proprio": (B, 1, 10)}.
+        z_goal = model.encode_obs(obs_goal)
+        history: list[float] = []              # best cost per iteration, for logging and tests
+        for it in range(cfg.opt_steps):        # CEM iterations (30)
+            if batch_goals:
+                # Draw per-goal noise in the exact same order as DINO-WM's per-goal loop so
+                # batch_goals=True and batch_goals=False evaluate identical candidates.
+                noise = torch.stack([
+                    torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
+                    for _ in range(n_evals)
+                ])                             # (B, N, horizon, A)
+                actions = noise * sigma[:, None] + mu[:, None]  # (B, N, horizon, A)
+                actions[:, 0] = mu             # candidate 0 of every goal is its current mean
+
+                prev_cost = history[-1] if history else None
+
+                def _report_done(first_goal: int, mins: list[float], _it: int = it, _prev: float | None = prev_cost) -> None:
+                    for offset, best_val in enumerate(mins):
+                        progress({"iter": _it + 1, "iters": cfg.opt_steps, "goal": first_goal + offset + 1,
+                                  "goals": n_evals, "best": best_val, "prev_cost": _prev})
+
+                costs = _score_batched(model, obs_0, z_goal, actions, cfg.alpha, rollout_batch_size,
+                                       on_goals_done=_report_done if progress is not None else None)
+                top = torch.argsort(costs, dim=1)[:, : cfg.topk]  # (B, topk) elite indices per goal
+                elites = actions.gather(1, top[:, :, None, None].expand(-1, -1, cfg.horizon, a_dim))
+                mu = elites.mean(dim=1)        # (B, horizon, A)
+                sigma = elites.std(dim=1)      # (B, horizon, A), unbiased (n - 1) std matching DINO-WM
+                best = costs.gather(1, top[:, :1]).squeeze(1).tolist()  # one small transfer for all B goals
+            else:
+                best = []                      # best cost of each goal in this iteration
+                for i in range(n_evals):       # each goal is planned on its own, as in DINO-WM
+                    # 1. Sample candidates around the current Gaussian: (N, horizon, A).
+                    noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
+                    action = noise * sigma[i] + mu[i]  # reparameterize: N(0, 1) -> N(mu, sigma^2); (N, horizon, A)
+                    action[0] = mu[i]          # keep the current mean among the candidates
+                    # 2. Score every candidate by imagining it with the world model.
+                    cost = _score(model, obs_0, z_goal, i, action, cfg.alpha, rollout_batch_size)
+                    # 3. Keep the topk cheapest (the "elites").
+                    top = torch.argsort(cost)[: cfg.topk]
+                    best.append(cost[top[0]].item())  # top[0] is the single cheapest candidate
+                    if progress is not None:   # the suites' status line (kwm/progress.py)
+                        progress({"iter": it + 1, "iters": cfg.opt_steps, "goal": i + 1, "goals": n_evals,
+                                  "best": best[-1], "prev_cost": history[-1] if history else None})
+                    # 4. Refit the Gaussian to the elites. torch.std is the unbiased
+                    #    (n - 1) estimate, matching DINO-WM.
+                    mu[i] = action[top].mean(dim=0)
+                    # (horizon, A): the spread of the elites, so the search narrows as they agree
+                    sigma[i] = action[top].std(dim=0)
+            history.append(float(np.mean(best)))  # average over goals
+            # optional: ask the real simulator whether the current means already succeed
+            if early_stop is not None and early_stop(mu):
+                if progress is not None:
+                    progress({"early_stop": it + 1})
+                break                          # stop optimizing; mu is the plan
+    # Clone the small (B, horizon, A) plan outside inference_mode so callers running with
+    # autograd enabled (e.g. notebooks or tests) can pass mu straight into model.rollout().
+    return mu.clone(), history
 
 
 class PlanningEnv(Protocol):
@@ -303,7 +305,7 @@ class PlanningEnv(Protocol):
         ...
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def plan_mpc(
     model: DinoWM,
     env: PlanningEnv,

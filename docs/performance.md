@@ -35,8 +35,9 @@ See [`kwm/config/schema.py`](../kwm/config/schema.py) for the exact defaults (de
 | `perf.fused_optimizer` | train only | `auto \| on \| off` | Single-kernel fused `AdamW` on CUDA |
 | `perf.rollout_batch_size` | eval only | `int >= 1 \| null` | Max candidate rollouts per forward pass (`null` = all at once) |
 | `perf.batch_goals` | eval only | `bool` | Pack candidates across multiple goals into shared rollout batches |
+| `perf.kv_cache` | eval only | `bool` | Reuse prefix K/V on rollout steps 1..`history` and trim the final layer to the last frame |
 
-Passing a train-only key (`perf.fused_optimizer`) to `kwm.eval` or an eval-only key (`perf.rollout_batch_size`, `perf.batch_goals`) to `kwm.train` fails loudly at startup via Hydra's typed schemas.
+Passing a train-only key (`perf.fused_optimizer`) to `kwm.eval` or an eval-only key (`perf.rollout_batch_size`, `perf.batch_goals`, `perf.kv_cache`) to `kwm.train` fails loudly at startup via Hydra's typed schemas.
 
 ---
 
@@ -121,7 +122,7 @@ In [`kwm/models/dino_wm/model.py`](../kwm/models/dino_wm/model.py), `DinoWM.conf
 | **`max-autotune`** | Slow (1–3 min once) | Fastest | Benchmarks multiple Triton matmul/attention tile configs plus CUDA Graphs. Worth it for long 50-goal evals or full 100-epoch training runs. |
 | **`max-autotune-no-cudagraphs`** | Slow | Very fast | Autotuned Triton kernels without CUDA Graph memory overhead. |
 
-`perf.compile=auto` enables compilation on CUDA and disables it on CPU (where Inductor C++ compilation adds heavy startup latency for minimal gain).
+`perf.compile=auto` enables compilation on CUDA and disables it on CPU (where Inductor C++ compilation adds heavy startup latency for minimal gain). When compilation is enabled, [`kwm/perf.py`](../kwm/perf.py) also sets `TRITON_DEFAULT_FP_FUSION=1` via `os.environ.setdefault` so Triton 3.9 keeps FMA fusion enabled without emitting a deprecation warning (an explicit `TRITON_DEFAULT_FP_FUSION=0` in your shell still wins).
 
 ---
 
@@ -134,17 +135,48 @@ Standard PyTorch `AdamW` loops over every parameter tensor and launches separate
 
 ---
 
-## 6. CEM Planning & Rollout Batching (`perf.rollout_batch_size`, `perf.batch_goals`, eval only)
+## 6. Rollout KV Cache & Last-Layer Query Trim (`perf.kv_cache`, eval only)
+
+Implemented in [`kwm/models/dino_wm/predictor.py`](../kwm/models/dino_wm/predictor.py) (`ViTPredictor.forward_cached`, `ViTPredictor.forward_last`) and [`kwm/models/dino_wm/model.py`](../kwm/models/dino_wm/model.py) (`DinoWM.rollout`).
+
+### Why `rollout()` had redundant work
+
+On Push-T (`history = 3`, `horizon = 5`, `196` tokens per frame, `6` Transformer layers), a naive 5-step rollout feeds:
+
+- Step 1: `[f0]` (196 tokens) → `f1`
+- Step 2: `[f0, f1]` (392 tokens) → `f2`
+- Step 3: `[f0, f1, f2]` (588 tokens) → `f3`
+- Step 4: `[f1, f2, f3]` (588 tokens) → `f4`
+- Step 5: `[f2, f3, f4]` (588 tokens) → `f5`
+
+Two exact algebraic shortcuts remove ~31% of total FLOPs with **zero** change to the math:
+
+1. **Prefix KV cache (steps 1 → 2 → 3):** While the rollout grows from `1` to `history` frames, `f0` stays in `pos_embedding[0:196]` and `f1` stays in `pos_embedding[196:392]`. Because attention is frame-causal, earlier frames can never see newer frames—so their per-layer `(K, V)` tensors never change. Caching `(K, V)` across steps 1–3 means steps 2 and 3 only run the **196 new tokens** through QKV, attention (`attn_mask=None` → pure FlashAttention-2), output projection, and MLP. Once `cur_len == history` (step 3), the cache is immediately freed because step 4 slides the window and shifts every frame's `pos_embedding` slot.
+2. **Last-layer query trim (steps 4 & 5):** Sliding-window steps must run all `history` frames through layers `0..depth - 2` (since later layers read earlier frames' K/V), **but** `rollout()` immediately discards all but the last frame (`[:, -1:]`). On the final layer (`depth - 1`), `Attention.forward(..., last_only=True)` still projects `K` and `V` for all 3 frames (`588` tokens) using slices of `to_qkv.weight` (no extra weights), while projecting `Q`, running unmasked attention (`attn_mask=None`), `to_out`, the MLP (`404 → 2048 → 404`), and final `LayerNorm` **only** on the last frame (`196` tokens)—skipping 2/3 of the final layer.
+
+| Step | Uncached frame-layers | With `perf.kv_cache=true` |
+| --- | --- | --- |
+| Step 1 (`1` frame) | `1 × 6 = 6` | `1 × 6 = 6` (unmasked FlashAttn, caches `f0`) |
+| Step 2 (`2` frames) | `2 × 6 = 12` | `1 × 6 = 6` (KV cache, unmasked FlashAttn) |
+| Step 3 (`3` frames) | `3 × 6 = 18` | `1 × 6 = 6` (KV cache, unmasked FlashAttn, then freed) |
+| Step 4 (`3` frames) | `3 × 6 = 18` | `3 × 5 + 1 = 16` (final layer trimmed) |
+| Step 5 (`3` frames) | `3 × 6 = 18` | `3 × 5 + 1 = 16` (final layer trimmed) |
+| **Total** | **72** | **50 (~31% fewer FLOPs, exact same outputs)** |
+
+- **Trade-off:** Uses ~1.4 GB of transient VRAM during steps 1–3 at `rollout_batch_size=300` in `bf16` (freed before steps 4–5). All three forward paths (`full`, `cached`, `last_only`) route through `Transformer.forward`, so in-place `self.transformer.compile()` compiles every path automatically with identical `state_dict` keys.
+
+---
+
+## 7. CEM Planning & Rollout Batching (`perf.rollout_batch_size`, `perf.batch_goals`, eval only)
 
 Implemented in [`kwm/models/dino_wm/planning.py`](../kwm/models/dino_wm/planning.py) (`plan_cem`, `_score_batched`).
 
 ### Why DINO-WM planning is compute-heavy
 
-One open-loop Push-T plan runs `30` CEM iterations × `300` candidates × `5` predictor steps = **45,000 ViT forward passes (~1.1 PFLOPs)** per goal, and 4-replan MPC runs up to 4× that. Three optimizations target this loop without altering DINO-WM's search algorithm:
+One open-loop Push-T plan runs `30` CEM iterations × `300` candidates × `5` predictor steps = **45,000 ViT forward passes** per goal, and 4-replan MPC runs up to 4× that. Three optimizations target this loop without altering DINO-WM's search algorithm:
 
 1. **Pre-encoding `obs_0` once (`plan_cem`):** Visual observations are encoded through frozen DINOv2 once per `plan_cem` call instead of on every chunk of every CEM iteration.
 2. **Rollout batch sizing (`perf.rollout_batch_size`):** Caps how many candidate rollouts run in one `model.rollout()` forward pass.
-   - In `bf16` with fused attention (`sdpa` or `flex`), inference activations take roughly **8–10 MB per candidate** (~2.5–3 GB for 300 candidates, vs. >6 GB in explicit `fp32`).
    - Larger batches saturate GPU SMs and launch fewer kernels; smaller batches bound peak VRAM on smaller GPUs.
    - Splitting into chunks never changes the math or plans (`tests/test_dino_wm.py` verifies `rollout_batch_size` of `1`, `7`, `64`, `100`, and `None` produce identical plans to `1e-6`).
 3. **Cross-goal batching (`perf.batch_goals`):**
@@ -155,20 +187,21 @@ One open-loop Push-T plan runs `30` CEM iterations × `300` candidates × `5` pr
 
 ---
 
-## 7. Data Pipeline Optimizations (Always On)
+## 8. Inference Mode & Data Pipeline Optimizations (Always On)
 
 These are unconditionally enabled because they have no accuracy trade-off:
 
+- **`torch.inference_mode()`** ([`kwm/eval.py`](../kwm/eval.py), [`kwm/models/dino_wm/planning.py`](../kwm/models/dino_wm/planning.py), validation in [`kwm/train.py`](../kwm/train.py), [`kwm/data/cache.py`](../kwm/data/cache.py)): disables both autograd and tensor version-counter / view tracking at the C++ dispatcher level for lower CPU overhead than `torch.no_grad()`. Note that [`DinoV2Encoder.forward`](../kwm/models/dino_wm/encoder.py) intentionally keeps `@torch.no_grad()` because its frozen patch tokens are concatenated with trainable embeddings and saved for `loss.backward()` during training (PyTorch forbids saving inference tensors for backward).
 - **Partial video decoding** ([`kwm/data/datasets.py`](../kwm/data/datasets.py), `read_video(path, frames=...)`): only converts the requested window frames from YUV to RGB24 and stops decoding the `.mp4` immediately after `max(frames)`.
 - **Memory-mapped token caches** ([`kwm/data/cache.py`](../kwm/data/cache.py), `PushTTrajectories.visual`): precomputed float16 `.npy` token files are opened with `mmap_mode="r"` so each training window pages in only its 4 frames instead of loading the full episode (legacy `.pt` caches still load as a fallback).
 - **Async host-to-GPU transfers & persistent workers** ([`kwm/train.py`](../kwm/train.py)): `pin_memory=True` on CUDA, `non_blocking=True` in `to_device()`, and `persistent_workers=True` whenever `train.num_workers > 0` so DataLoader workers are not torn down and respawned every epoch.
 
 ---
 
-## 8. Practical CLI Recipes
+## 9. Practical CLI Recipes
 
 ```bash
-# Default (fastest safe settings for your hardware: bf16 + flex + compile + fused AdamW / batched goals on Ampere+ CUDA)
+# Default (fastest safe settings for your hardware: bf16 + flex + compile + KV cache + fused AdamW / batched goals on Ampere+ CUDA)
 uv run python -m kwm.train
 uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 
@@ -176,13 +209,13 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth \
   perf.rollout_batch_size=1200 perf.compile_mode=max-autotune
 
-# Tight VRAM GPU (8-12 GB): shrink rollout batches while keeping bf16 + flex + compile
+# Tight VRAM GPU (8-12 GB): shrink rollout batches while keeping bf16 + flex + compile + KV cache
 uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth \
   perf.rollout_batch_size=100
 
-# Exact upstream DINO-WM numeric parity / debugging (no autocast, explicit softmax, no compile, per-goal CEM)
+# Exact upstream DINO-WM numeric parity / debugging (no autocast, explicit softmax, no compile, no KV cache, per-goal CEM)
 uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth \
-  perf.precision=fp32 perf.attention=explicit perf.compile=off perf.batch_goals=false
+  perf.precision=fp32 perf.attention=explicit perf.compile=off perf.kv_cache=false perf.batch_goals=false
 
 # Fast single-goal video check with minimal compile warmup
 uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth \
