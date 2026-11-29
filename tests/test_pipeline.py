@@ -2,6 +2,9 @@
 
 All on CPU with a fake pusht_noise dataset rendered by the real simulator
 (conftest.fake_pusht) and a tiny stand-in for DINOv2 (conftest.fake_dino).
+
+Run just this file with ``uv run pytest tests/test_pipeline.py``, or one test
+with ``-k test_cache_round_trip``.
 """
 
 from __future__ import annotations
@@ -27,12 +30,16 @@ from kwm.suites.suites import denormalize_actions, sample_goal_segments
 
 from .conftest import ROOT, FakeDino
 
+# Hydra overrides that shrink DINO-WM to a few hundred parameters, so training
+# and planning take seconds on CPU. visual_dim=8 matches FakeDino's tokens.
 TINY_MODEL = ["model.visual_dim=8", "model.depth=1", "model.heads=2", "model.dim_head=4", "model.mlp_dim=16",
               "model.dropout=0.0"]
+# A CEM with 6 candidates, 2 elites and 2 iterations: checks the plumbing, not the plans.
 TINY_CEM = ["planner.num_samples=6", "planner.topk=2", "planner.opt_steps=2"]
 
 
 def compose_cfg(config_name: str, overrides: list[str]):
+    """Compose configs/<config_name>.yaml with command-line style overrides, without running Hydra's main."""
     register_schemas()
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None):
         return compose(config_name=config_name, overrides=overrides)
@@ -42,6 +49,7 @@ def compose_cfg(config_name: str, overrides: list[str]):
 
 
 def test_env_is_deterministic_and_renders_224():
+    """Same start state and actions give identical states and frames, whatever the seed, and the T moves."""
     env = PushTEnv()
     init = np.array([256.0, 230.0, 256.0, 300.0, 0.3, 0.0, 0.0])
     acts = np.tile([[0.05, 0.3]], (20, 1))
@@ -54,6 +62,7 @@ def test_env_is_deterministic_and_renders_224():
 
 
 def test_success_test_matches_dino_wm():
+    """eval_state: position norm < 20 and angle < pi / 9, with angles wrapping around 2 pi."""
     g = np.array([100.0, 100.0, 200.0, 200.0, 0.1, 0.0, 0.0])
     ok = g + np.array([5, 5, 5, 5, 0.3, 50, 50])  # pos norm 10, angle 0.3 < pi/9, velocity ignored
     far = g + np.array([15, 15, 0, 0, 0, 0, 0])   # pos norm 21.2
@@ -66,6 +75,7 @@ def test_success_test_matches_dino_wm():
 
 
 def test_batch_env_rollout_matches_single():
+    """SerialBatchEnv stacks per-episode results along a new batch axis, unchanged."""
     env = make_env({"name": "pusht"}, 2)
     init = np.array([[200.0, 200, 256, 300, 0, 0, 0], [300.0, 300, 256, 300, 1, 0, 0]])
     acts = np.random.default_rng(0).normal(0, 0.2, (2, 5, 2))
@@ -79,6 +89,7 @@ def test_batch_env_rollout_matches_single():
 
 
 def test_dataset_normalizes_like_dino_wm(fake_pusht):
+    """Actions are /100 then z-scored, and proprio z-scores back to the raw agent position."""
     trajs = PushTTrajectories(fake_pusht / "train")
     raw_states = torch.load(fake_pusht / "train" / "states.pth")
     raw_acts = torch.load(fake_pusht / "train" / "rel_actions.pth")
@@ -90,9 +101,10 @@ def test_dataset_normalizes_like_dino_wm(fake_pusht):
 
 
 def test_windows_from_video(fake_pusht):
+    """Window count, shapes, and that frame i's action is env actions 5i..5i+4 concatenated."""
     trajs = PushTTrajectories(fake_pusht / "train")
     windows = PushTWindows(trajs, num_frames=4, frameskip=5)
-    assert len(windows) == 3 * (40 - 20 + 1)
+    assert len(windows) == 3 * (40 - 20 + 1)  # 3 episodes x (length - span + 1) start offsets
     item = windows[0]
     assert item["obs"]["visual"].shape == (4, 3, 224, 224)
     assert item["action"].shape == (4, 10)
@@ -102,6 +114,7 @@ def test_windows_from_video(fake_pusht):
 
 
 def test_cache_round_trip(fake_pusht, tmp_path):
+    """Cached tokens equal encoding the video on the fly (up to float16 rounding), and reruns skip done episodes."""
     enc = DinoV2Encoder(backbone=FakeDino())
     assert build_cache(fake_pusht, tmp_path, enc, batch_size=16) == 5
     assert build_cache(fake_pusht, tmp_path, enc) == 0  # already cached
@@ -118,6 +131,7 @@ def test_cache_round_trip(fake_pusht, tmp_path):
 
 
 def test_goal_sampling_follows_dino_wm_random_order(fake_pusht):
+    """Goals use Python's random in DINO-WM's order: episode id, then offset, per goal."""
     trajs = PushTTrajectories(fake_pusht / "val")
     random.seed(99)
     states, actions = sample_goal_segments(trajs, n_goals=3, traj_len=26, frameskip=5, goal_h=5)
@@ -131,6 +145,7 @@ def test_goal_sampling_follows_dino_wm_random_order(fake_pusht):
 
 
 def test_denormalize_inverts_dataset_normalization(fake_pusht):
+    """Model actions -> env units recovers rel_actions / 100 exactly."""
     trajs = PushTTrajectories(fake_pusht / "train")
     a = trajs.actions[0, :10]
     env_units = denormalize_actions(a.reshape(1, 2, 10), frameskip=5)[0]
@@ -142,9 +157,15 @@ def test_denormalize_inverts_dataset_normalization(fake_pusht):
 
 
 def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """Train a tiny DINO-WM for 3 steps, then rebuild it from the run folder and run both plan modes.
+
+    This is the closest thing to a full end-to-end check: config -> registry ->
+    data -> train loop -> run folder -> load_run -> plan suite -> results JSON.
+    """
     from kwm.eval import evaluate
     from kwm.train import train
 
+    # Outside Hydra's main there is no run folder, so output_dir() is the cwd: point it at tmp_path.
     monkeypatch.chdir(tmp_path)
     cfg = compose_cfg("train", ["experiment=dino_wm_pusht", f"data.root={fake_pusht}", "train.steps=3",
                                 "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
@@ -155,7 +176,7 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
     lines = (tmp_path / "metrics.jsonl").read_text().splitlines()
     assert json.loads(lines[0])["step"] == 1
     saved = torch.load(tmp_path / "checkpoints" / "last.pt")
-    assert not any(k.startswith("encoder.") for k in saved["model"])
+    assert not any(k.startswith("encoder.") for k in saved["model"])  # frozen DINOv2 is not saved
 
     ecfg = compose_cfg("eval", [f"run={tmp_path}", "suite=plan", "planner=dino_wm_cem", "suite.n_goals=2",
                                 "suite.max_replans=2", f"results_dir={tmp_path / 'results'}", "device=cpu", *TINY_CEM])
@@ -168,6 +189,7 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
 
 
 def test_train_from_cache(fake_pusht, tmp_path, monkeypatch):
+    """Training reads cached tokens and runs with no encoder at all (model.load_encoder=false)."""
     from kwm.train import train
 
     build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
@@ -191,6 +213,7 @@ def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
 
 
 def test_configs_compose_with_dino_wm_defaults():
+    """experiment=dino_wm_pusht yields DINO-WM's planner, model and suite settings; the schema rejects bad types."""
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan"])
     assert OmegaConf.to_container(cfg.planner) == {"name": "dino_wm_cem", "horizon": 5, "num_samples": 300, "topk": 30,
                                                      "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0,

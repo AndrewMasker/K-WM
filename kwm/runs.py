@@ -11,6 +11,17 @@ see configs/train.yaml)::
 
 ``load_run`` rebuilds a model from such a folder, which is what
 ``python -m kwm.eval run=<folder>`` does.
+
+Two kinds of checkpoint exist in this repo, and they are loaded differently:
+
+- Run checkpoints written here (``checkpoints/last.pt``): a plain state dict,
+  loaded by ``load_run`` with ``weights_only=True`` (safe).
+- DINO-WM's released ``model_latest.pth``: pickled whole modules, loaded by
+  ``load_released_checkpoint`` in kwm/models/dino_wm/model.py (needs trust).
+
+For K-WM: nothing to change. If K-WM keeps a frozen part (e.g. an encoder
+used on the fly), giving the model a ``trainable_state_dict()`` keeps that
+part out of the checkpoint, and ``load_run`` will then accept its absence.
 """
 
 from __future__ import annotations
@@ -35,11 +46,13 @@ def output_dir() -> Path:
 
 
 def save_config(run_dir: Path, cfg: DictConfig) -> None:
+    """Write the fully resolved config to <run_dir>/config.yaml (interpolations filled in)."""
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
 
 
 def log_metrics(run_dir: Path, record: dict[str, Any]) -> None:
+    """Append one JSON line (with a timestamp) to <run_dir>/metrics.jsonl. Tensors become numbers."""
     record = {"time": time.time(), **{k: (v.item() if torch.is_tensor(v) else v) for k, v in record.items()}}
     with open(run_dir / "metrics.jsonl", "a") as f:
         f.write(json.dumps(record) + "\n")
@@ -47,11 +60,13 @@ def log_metrics(run_dir: Path, record: dict[str, Any]) -> None:
 
 def model_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     """Weights worth saving: models with frozen pretrained parts can leave them out."""
+    # Duck typing: use the model's own method if it has one, else everything.
     fn = getattr(model, "trainable_state_dict", None)
     return fn() if fn is not None else model.state_dict()
 
 
 def save_checkpoint(run_dir: Path, model, optimizers, epoch: int, step: int, keep_epoch: bool = True) -> Path:
+    """Save weights, optimizer states, epoch and step to checkpoints/last.pt (and epoch_N.pt). Returns last.pt's path."""
     ckpt_dir = run_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     payload = {"model": model_state(model), "optimizers": [o.state_dict() for o in optimizers], "epoch": epoch, "step": step}
@@ -70,13 +85,15 @@ def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str
     only if the model says they are frozen pretrained weights it loads
     itself (``encoder.*`` for DINO-WM).
     """
-    from kwm.registry import build_model
+    from kwm.registry import build_model  # imported here to avoid a circular import at module load
 
     run_dir = Path(run_dir)
     cfg = OmegaConf.load(run_dir / "config.yaml")
     model = build_model(OmegaConf.to_container(cfg.model, resolve=True))
     payload = torch.load(run_dir / "checkpoints" / checkpoint, map_location=map_location, weights_only=True)
+    # strict=False so the frozen keys may be missing; every other mismatch is checked by hand below.
     result = model.load_state_dict(payload["model"], strict=False)
+    # The keys the model chose not to save (for DINO-WM: encoder.*).
     frozen = set(model.state_dict()) - set(model_state(model))
     bad_missing = [k for k in result.missing_keys if k not in frozen]
     if bad_missing or result.unexpected_keys:

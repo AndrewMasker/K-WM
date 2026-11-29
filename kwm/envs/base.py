@@ -8,6 +8,15 @@ env is not needed here.
 Units: everything that crosses this interface is in the **env's own units**
 (for Push-T: actions are pusher offsets / 100, states are board pixels). The
 world model's normalization lives with the model and the plan suite, not here.
+
+Shapes use B for the number of episodes (one per goal), T for steps, A for
+the env action width (2 on Push-T) and D for the state width (7 on Push-T).
+
+For K-WM: nothing here is specific to a world model, so K-WM uses these
+envs unchanged. A new task (for example an occlusion test, see
+docs/subsystems/diagnostics.md) would add a single-episode env class with
+``prepare``, ``rollout``, ``step`` and ``eval_state`` like ``PushTEnv`` and a
+branch in ``make_env``.
 """
 
 from __future__ import annotations
@@ -18,7 +27,12 @@ import numpy as np
 
 
 class BatchEnv(Protocol):
-    """A batch of B episodes the plan suite can reset, step and score."""
+    """A batch of B episodes the plan suite can reset, step and score.
+
+    A ``typing.Protocol``: any class with these attributes and methods
+    satisfies it, without inheriting from it. ``SerialBatchEnv`` is the one
+    implementation so far.
+    """
 
     n: int
 
@@ -40,7 +54,15 @@ class BatchEnv(Protocol):
 
 
 class SerialBatchEnv:
-    """B copies of a single-episode env, stepped in a loop."""
+    """B copies of a single-episode env, stepped in a loop.
+
+    Args:
+        make_one: a zero-argument function that builds one env (e.g. ``PushTEnv``).
+        n: how many episodes, B.
+
+    Each method calls the same method on every env and stacks the results
+    along a new leading batch axis.
+    """
 
     def __init__(self, make_one, n: int):
         self.envs = [make_one() for _ in range(n)]
@@ -48,17 +70,21 @@ class SerialBatchEnv:
 
     @staticmethod
     def _stack(items: list[Mapping[str, np.ndarray]]) -> dict[str, np.ndarray]:
+        """[{key: x_0}, {key: x_1}, ...] -> {key: stack([x_0, x_1, ...])}, a new axis 0."""
         return {k: np.stack([it[k] for it in items]) for k in items[0]}
 
     def prepare(self, seeds, init_states):
+        """Reset episode i to init_states[i]; see ``BatchEnv.prepare``."""
         out = [env.prepare(int(s), st) for env, s, st in zip(self.envs, seeds, init_states)]
         return self._stack([o for o, _ in out]), np.stack([s for _, s in out])
 
     def rollout(self, seeds, init_states, actions):
+        """Reset and replay actions (B, T, A); see ``BatchEnv.rollout``."""
         out = [env.rollout(int(s), st, a) for env, s, st, a in zip(self.envs, seeds, init_states, actions)]
         return self._stack([o for o, _ in out]), np.stack([s for _, s in out])
 
     def step(self, actions):
+        """Continue each episode with its own actions (B, T, A); see ``BatchEnv.step``."""
         obs_all, states_all = [], []
         for env, acts in zip(self.envs, actions):
             obs, states = [], []
@@ -71,6 +97,7 @@ class SerialBatchEnv:
         return self._stack(obs_all), np.stack(states_all)
 
     def eval_state(self, goal_states, cur_states):
+        """Success test per episode. eval_state is a staticmethod, so envs[0] can score every episode."""
         per = [self.envs[0].eval_state(g, c) for g, c in zip(goal_states, cur_states)]
         return {k: np.array([p[k] for p in per]) for k in per[0]}
 
@@ -81,6 +108,10 @@ def make_env(cfg: Mapping[str, Any], n: int) -> BatchEnv:
     if name == "pusht":
         from .pusht import PushTEnv
 
+        # Pass on only the keys PushTEnv takes. The suite's env config also
+        # holds other keys: goal_horizon is read by the plan suite, and
+        # encoder, goal_source, success_pos and success_angle are descriptive
+        # only (the success test's 20 px and pi / 9 are fixed in PushTEnv.eval_state).
         kwargs = {k: cfg[k] for k in ("render_size", "with_velocity", "with_target") if k in cfg}
         return SerialBatchEnv(lambda: PushTEnv(**kwargs), n)
     raise ValueError(f"unknown env {name!r}")

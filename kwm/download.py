@@ -40,6 +40,15 @@ found, so the right one can be picked by hand (or the matching rules below
 adjusted). Files already in place are skipped, and partial downloads resume.
 
 Only the Python standard library is used.
+
+How the script runs, top to bottom (``main``)::
+
+    list_files()        ask OSF's API for every file in the project (paginated, folder by folder)
+    get_checkpoint()    find_checkpoint -> download it, or find_checkpoint_zip -> download -> extract_checkpoint
+    get_dataset()       find_dataset_zip -> download -> extract_dataset -> delete the zip
+
+For K-WM: nothing here is model-specific beyond the file names. K-WM trains
+on the same pusht_noise dataset, so it needs only ``--only dataset``.
 """
 
 from __future__ import annotations
@@ -62,12 +71,15 @@ USER_AGENT = "kwm-download/0.1 (python urllib)"
 
 @dataclass
 class RemoteFile:
+    """One file in the OSF project, as listed by its API."""
+
     path: str   # e.g. "/checkpoints/outputs/pusht/checkpoints/model_latest.pth"
     size: int
     url: str    # download link
 
     @property
     def name(self) -> str:
+        """The last part of the path, e.g. "model_latest.pth"."""
         return self.path.rstrip("/").rsplit("/", 1)[-1]
 
 
@@ -75,15 +87,21 @@ class RemoteFile:
 
 
 def _with_key(url: str, key: str | None) -> str:
+    """Add ``?view_only=<key>`` to a URL (keeping any query it has), unless it already has one.
+
+    OSF's view-only links grant read access to a private project; every API
+    and download request has to carry the key.
+    """
     if not key:
         return url
-    parts = urllib.parse.urlsplit(url)
+    parts = urllib.parse.urlsplit(url)  # scheme, host, path, query, fragment
     query = dict(urllib.parse.parse_qsl(parts.query))
     query.setdefault("view_only", key)
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
 def _get_json(url: str) -> dict:
+    """GET a URL and parse the JSON:API response."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.api+json"})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)
@@ -92,6 +110,7 @@ def _get_json(url: str) -> dict:
 def list_files(api: str = OSF_API, node: str = OSF_NODE, key: str | None = OSF_VIEW_ONLY, max_depth: int = 8) -> list[RemoteFile]:
     """Every file in the project's OSF Storage, walking folders breadth-first."""
     files: list[RemoteFile] = []
+    # Breadth-first search over folders: a queue of (folder listing URL, depth).
     queue = [(f"{api}/nodes/{node}/files/osfstorage/", 0)]
     while queue:
         url, depth = queue.pop(0)
@@ -100,17 +119,23 @@ def list_files(api: str = OSF_API, node: str = OSF_NODE, key: str | None = OSF_V
             for item in page.get("data", []):
                 a = item["attributes"]
                 if a.get("kind") == "folder":
+                    # A folder: queue its own listing URL to visit later.
                     if depth < max_depth:
                         queue.append((item["relationships"]["files"]["links"]["related"]["href"], depth + 1))
                 else:
+                    # materialized_path is the full path inside the project, e.g. /datasets/pusht_noise.zip.
                     files.append(RemoteFile(a.get("materialized_path") or a["name"], int(a.get("size") or 0),
                                             item["links"]["download"]))
-            url = (page.get("links") or {}).get("next")
+            url = (page.get("links") or {}).get("next")  # None on the last page
     return files
 
 
 def download(f: RemoteFile, dest: Path, key: str | None = OSF_VIEW_ONLY) -> Path:
-    """Download to dest, resuming a .part file if one is there. Checks the size OSF reports."""
+    """Download to dest, resuming a .part file if one is there. Checks the size OSF reports.
+
+    Bytes go to ``<dest>.part`` first and are renamed to ``dest`` only once
+    complete, so ``dest`` existing always means a whole file.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and (not f.size or dest.stat().st_size == f.size):
         print(f"  already have {dest}")
@@ -119,19 +144,20 @@ def download(f: RemoteFile, dest: Path, key: str | None = OSF_VIEW_ONLY) -> Path
     have = part.stat().st_size if part.exists() else 0
     headers = {"User-Agent": USER_AGENT}
     if have:
+        # HTTP range request: "send me everything from byte `have` onwards".
         headers["Range"] = f"bytes={have}-"
     req = urllib.request.Request(_with_key(f.url, key), headers=headers)
     with urllib.request.urlopen(req, timeout=60) as r:
-        if have and r.status != 206:  # server ignored the range: start over
+        if have and r.status != 206:  # server ignored the range: start over (206 = Partial Content)
             have = 0
         total = f.size or (have + int(r.headers.get("Content-Length") or 0))
         with open(part, "ab" if have else "wb") as out:
             done, last = have, -1
-            while chunk := r.read(1 << 20):
+            while chunk := r.read(1 << 20):  # 1 MiB at a time
                 out.write(chunk)
                 done += len(chunk)
                 pct = int(100 * done / total) if total else -1
-                if pct != last and pct % 5 == 0:
+                if pct != last and pct % 5 == 0:  # print progress every 5%; \r rewrites the same line
                     print(f"\r  {f.name}: {done / 1e9:.2f} / {total / 1e9:.2f} GB ({pct}%)", end="", flush=True)
                     last = pct
     print()
@@ -145,11 +171,13 @@ def download(f: RemoteFile, dest: Path, key: str | None = OSF_VIEW_ONLY) -> Path
 
 
 def find_dataset_zip(files: list[RemoteFile]) -> RemoteFile | None:
+    """The pusht_noise zip, preferring the shortest path if several match; None if there is none."""
     hits = [f for f in files if "pusht_noise" in f.name.lower() and f.name.lower().endswith(".zip")]
     return min(hits, key=lambda f: len(f.path)) if hits else None
 
 
 def find_checkpoint(files: list[RemoteFile]) -> RemoteFile | None:
+    """A plain (unzipped) Push-T model_latest.pth on OSF, or None. On today's OSF there is none."""
     hits = [f for f in files if f.name == "model_latest.pth" and "pusht" in f.path.lower()]
     return min(hits, key=lambda f: len(f.path)) if hits else None
 
@@ -174,8 +202,11 @@ def pick_pusht_member(names: list[str]) -> str:
     the candidates if that does not single one out.
     """
     names = [n for n in names if not is_mac_junk(n)]
+    # Loose match: "pusht" anywhere in the path (also catches e.g. pusht_old/).
     hits = [n for n in names if n.endswith("model_latest.pth") and "pusht" in n.lower()]
+    # Strict match: some folder on the path is named exactly "pusht".
     exact = [n for n in hits if "pusht" in n.lower().split("/")[:-1]]
+    # Take the strict match if it is unique, else the loose one if that is unique.
     for group in (exact, hits):
         if len(group) == 1:
             return group[0]
@@ -187,6 +218,7 @@ def pick_pusht_member(names: list[str]) -> str:
 
 
 def _layout_error(what: str, files: list[RemoteFile]) -> SystemExit:
+    """An error that lists every OSF file, so a changed layout can be fixed by hand. The caller raises it."""
     listing = "\n".join(f"  {f.path}  ({f.size / 1e6:.1f} MB)" for f in sorted(files, key=lambda f: f.path))
     return SystemExit(
         f"Could not find {what} on OSF. Its layout is not what this script expects.\n"
@@ -203,6 +235,7 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
     target = data_dir / "pusht_noise"
     with zipfile.ZipFile(zip_path) as z:
         names = [n for n in z.namelist() if not is_mac_junk(n)]
+        # Find the folder prefix by locating train/states.pth, whatever folders the zip wraps it in.
         marker = next((n for n in names if n.endswith("train/states.pth")), None)
         if marker is None:
             raise SystemExit(f"{zip_path.name} has no train/states.pth; first entries: {names[:10]}")
@@ -211,13 +244,13 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
         for info in z.infolist():
             if not info.filename.startswith(prefix) or info.is_dir() or is_mac_junk(info.filename):
                 continue
-            rel = info.filename[len(prefix):]
+            rel = info.filename[len(prefix):]  # path inside pusht_noise/, e.g. "train/obses/episode_000.mp4"
             if not rel:
                 continue
             out = target / rel
             out.parent.mkdir(parents=True, exist_ok=True)
             with z.open(info) as src, open(out, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                shutil.copyfileobj(src, dst)  # streams, so large members never sit in memory
     return target
 
 
@@ -228,6 +261,8 @@ def extract_checkpoint(zip_path: Path, dest: Path) -> Path:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with z.open(member) as src, open(dest, "wb") as dst:
             shutil.copyfileobj(src, dst)
+        # DINO-WM's training config sits next to the checkpoints folder:
+        # outputs/pusht/checkpoints/model_latest.pth -> outputs/pusht/hydra.yaml.
         hydra = member.rsplit("/checkpoints/", 1)[0] + "/hydra.yaml"
         if hydra in z.namelist():
             with z.open(hydra) as src, open(dest.parent / "hydra.yaml", "wb") as dst:
@@ -237,11 +272,13 @@ def extract_checkpoint(zip_path: Path, dest: Path) -> Path:
 
 
 def dataset_present(data_dir: Path) -> bool:
+    """True if both <data_dir>/pusht_noise/train and /val look unzipped (have states.pth)."""
     root = data_dir / "pusht_noise"
     return all((root / s / "states.pth").exists() for s in ("train", "val"))
 
 
 def get_dataset(files: list[RemoteFile], data_dir: Path, downloads: Path, keep_zip: bool, key) -> None:
+    """Make sure <data_dir>/pusht_noise/{train,val} exist: find, download and unzip the dataset if not."""
     if dataset_present(data_dir):
         print(f"dataset: already at {data_dir / 'pusht_noise'}, skipping")
         return
@@ -258,9 +295,11 @@ def get_dataset(files: list[RemoteFile], data_dir: Path, downloads: Path, keep_z
 
 
 def get_checkpoint(files: list[RemoteFile], dest: Path, downloads: Path, keep_zip: bool, key) -> None:
+    """Make sure the Push-T checkpoint is at ``dest``: a plain file on OSF if there is one, else from inside a zip."""
     if dest.exists():
         print(f"checkpoint: already at {dest}, skipping")
         return
+    # Case 1: a loose model_latest.pth on OSF.
     remote = find_checkpoint(files)
     if remote is not None:
         print(f"checkpoint: {remote.path} ({remote.size / 1e6:.0f} MB)")
@@ -269,6 +308,7 @@ def get_checkpoint(files: list[RemoteFile], dest: Path, downloads: Path, keep_zi
         if hydra is not None:
             download(hydra, dest.parent / "hydra.yaml", key)  # DINO-WM's training config, for reference
         return
+    # Case 2 (OSF's layout today): every env's checkpoints in one zip.
     remote = find_checkpoint_zip(files)
     if remote is None:
         raise _layout_error("the Push-T checkpoint (model_latest.pth, or a checkpoints zip)", files)
@@ -280,6 +320,7 @@ def get_checkpoint(files: list[RemoteFile], dest: Path, downloads: Path, keep_zi
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Command-line entry point. ``argv`` lets tests call it without a subprocess."""
     p = argparse.ArgumentParser(description="Download DINO-WM's Push-T dataset and checkpoint from OSF.")
     p.add_argument("--only", choices=["dataset", "checkpoint"], help="fetch just one of the two")
     p.add_argument("--list", action="store_true", help="print the OSF file tree and exit")

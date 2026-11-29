@@ -10,6 +10,16 @@ Examples::
 With ``run=...``, the model and data come from that run's ``config.yaml`` and
 weights from ``checkpoints/<checkpoint>``; suite and planner still come from
 the command line. Results are written to ``<results_dir>/<name>_<suite>_<time>.json``.
+
+Without ``run=...`` the model is built straight from the ``model`` config
+group, which is how DINO-WM's released checkpoint is evaluated
+(``model.checkpoint=...`` is loaded inside ``DinoWM.from_config``).
+
+For K-WM: a trained K-WM run is evaluated with ``run=runs/kwm_pusht/<time>``.
+The suite is chosen by name from the registry (``@register_suite`` in
+kwm/suites/suites.py). The plan suite is DINO-WM-specific today; the
+``diagnostics`` suite and a plan suite on the shared planner in
+kwm/planning/ are where K-WM's evaluation goes.
 """
 
 from __future__ import annotations
@@ -30,6 +40,7 @@ register_schemas()
 
 
 def evaluate(cfg: DictConfig) -> dict:
+    """Build or load the model, run the suite named in ``cfg.suite.name``, save and return its results."""
     seed_everything(cfg.seed)
     device = pick_device(cfg.device)
     if cfg.run is not None:
@@ -40,7 +51,9 @@ def evaluate(cfg: DictConfig) -> dict:
         model = build_model(OmegaConf.to_container(cfg.model, resolve=True))
     model = model.to(device).eval()
 
+    # Every suite has the signature (whole eval config, model, device) -> dict of results.
     results = get_suite(cfg.suite.name)(cfg, model, device)
+    # Record what was evaluated next to the numbers.
     results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
                "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint, **results}
     out = Path(cfg.results_dir) / f"{cfg.name}_{cfg.suite.name}_{time.strftime('%Y%m%d_%H%M%S')}.json"
@@ -52,6 +65,7 @@ def evaluate(cfg: DictConfig) -> dict:
 
 @hydra.main(version_base=None, config_path="../configs", config_name="eval")
 def main(cfg: DictConfig) -> None:
+    """``python -m kwm.eval``: Hydra builds ``cfg`` from configs/eval.yaml and the command line."""
     evaluate(cfg)
 
 

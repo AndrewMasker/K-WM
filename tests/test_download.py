@@ -3,6 +3,11 @@
 The real OSF layout could not be checked when this was written (OSF was not
 reachable), so these cover both layouts the script accepts: a plain
 model_latest.pth and a checkpoints zip.
+
+How the fake works: ``FakeOSF`` starts a real HTTP server on 127.0.0.1 in a
+background thread, serving folder listings shaped like OSF's JSON API (split
+over two pages) and file downloads (with Range support). ``run`` points
+``kwm.download.main`` at it with ``--api``.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from kwm import download as dl
 
 
 def make_zip(entries: dict[str, bytes]) -> bytes:
+    """An in-memory zip with the given {member path: contents}."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         for name, data in entries.items():
@@ -35,11 +41,12 @@ class FakeOSF:
         self.files = files  # "/a/b/file" -> bytes
         self.requests: list[str] = []
         handler = partial(self._Handler, self)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)  # port 0: the OS picks a free port
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def listing(self, folder: str) -> dict:
+        """The direct children of ``folder`` as OSF JSON items, split into two pages."""
         children, seen = [], set()
         for path, data in self.files.items():
             if not path.startswith(folder):
@@ -47,6 +54,7 @@ class FakeOSF:
             rest = path[len(folder):]
             head = rest.split("/", 1)[0]
             if "/" in rest:
+                # Deeper than one level: list the subfolder once, not each file in it.
                 if head not in seen:
                     seen.add(head)
                     sub = folder + head + "/"
@@ -68,6 +76,7 @@ class FakeOSF:
             pass
 
         def do_GET(self):
+            """Route: /nodes/... and /folder/... are listings, /dl/<path> is a file download."""
             path, _, query = self.path.partition("?")
             self.osf.requests.append(self.path)
             assert "view_only=key" in query, "every request must carry the view-only key"
@@ -113,12 +122,14 @@ CKPT = b"checkpoint-bytes" * 1000
 
 
 def run(osf: FakeOSF, tmp: Path, *extra: str) -> None:
+    """Run the download CLI against the fake server, with every output under ``tmp``."""
     dl.main(["--api", osf.base, "--view-only", "key", "--data-dir", str(tmp / "data"),
              "--checkpoint", str(tmp / "checkpoints/pusht/model_latest.pth"),
              "--downloads", str(tmp / "downloads"), *extra])
 
 
 def test_plain_checkpoint_and_dataset_zip(tmp_path):
+    """A loose model_latest.pth plus the dataset zip; the wall checkpoint must not be picked; reruns download nothing."""
     osf = FakeOSF({
         "/datasets/pusht_noise.zip": DATASET_ZIP,
         "/checkpoints/outputs/pusht/checkpoints/model_latest.pth": CKPT,
@@ -141,6 +152,7 @@ def test_plain_checkpoint_and_dataset_zip(tmp_path):
 
 
 def test_checkpoint_inside_a_zip_and_only_flag(tmp_path):
+    """The checkpoint comes out of a zip, and --only checkpoint leaves the dataset alone."""
     osf = FakeOSF({
         "/checkpoints.zip": make_zip({"checkpoints/outputs/pusht/checkpoints/model_latest.pth": CKPT,
                                       "checkpoints/outputs/pusht/hydra.yaml": b"cfg",
@@ -154,6 +166,7 @@ def test_checkpoint_inside_a_zip_and_only_flag(tmp_path):
 
 
 def test_resumes_a_partial_download(tmp_path):
+    """A .part file with the first 5000 bytes is completed with a Range request."""
     osf = FakeOSF({"/checkpoints/outputs/pusht/checkpoints/model_latest.pth": CKPT})
     dest = tmp_path / "checkpoints/pusht/model_latest.pth"
     dest.parent.mkdir(parents=True)
@@ -163,12 +176,14 @@ def test_resumes_a_partial_download(tmp_path):
 
 
 def test_unexpected_layout_lists_what_is_there(tmp_path):
+    """With no recognisable checkpoint, the error message lists OSF's files."""
     osf = FakeOSF({"/something_else/model.ckpt": b"x"})
     with pytest.raises(SystemExit, match="something_else/model.ckpt"):
         run(osf, tmp_path, "--only", "checkpoint")
 
 
 def test_list(tmp_path, capsys):
+    """--list prints every remote file (capsys captures stdout)."""
     osf = FakeOSF({"/a/b.zip": b"12", "/c.txt": b"3"})
     run(osf, tmp_path, "--list")
     out = capsys.readouterr().out
