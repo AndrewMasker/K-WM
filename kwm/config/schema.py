@@ -60,6 +60,7 @@ class EvalSchema:
     run: Optional[str] = None     # a run folder from kwm.train; its saved config wins
     checkpoint: str = "last.pt"   # which file in <run>/checkpoints/ to load
     results_dir: str = "results"  # where the results JSON goes
+    out_stem: Optional[str] = None  # set by kwm.eval: results/<name>_<suite>_<time>, the JSON and the suite's folder
     device: str = "auto"          # cuda if available
     data: Any = None              # replaced by the run's data config when run= is given
     model: Any = None             # replaced by the run's model config when run= is given

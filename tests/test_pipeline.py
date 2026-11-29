@@ -195,7 +195,33 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
         assert 0.0 <= res[mode]["success_rate"] <= 1.0
         assert len(res[mode]["success"]) == 2
     assert 1 <= res["mpc"]["replans"] <= 2                    # the cap of 2 was respected
-    assert list((tmp_path / "results").glob("*.json"))        # a results file was written
+    (json_path,) = (tmp_path / "results").glob("*.json")      # a results file was written...
+    folder = Path(res["episodes_dir"])                        # ...beside a folder of the same name
+    assert folder == json_path.with_suffix("")
+    # One episode per goal and mode
+    assert sorted(p.name for p in folder.glob("*.npz")) == [f"goal{i:02d}_{m}.npz" for i in (0, 1) for m in ("mpc", "open_loop")]
+    check_saved_episode(folder / "goal01_mpc.npz", res["mpc"], 1, frameskip=5)
+    check_saved_episode(folder / "goal00_open_loop.npz", res["open_loop"], 0, frameskip=5)
+
+
+def check_saved_episode(path: Path, res: dict, i: int, frameskip: int) -> None:
+    """A saved episode is consistent with the results JSON and replays to exactly its own states."""
+    from kwm.suites.episodes import load_episode, replay
+
+    ep = load_episode(path)
+    assert ep["goal_index"] == i and ep["success"] == res["success"][i]
+    assert np.isclose(ep["state_dist"], res["state_dist"][i])
+    r = len(ep["replan_starts"])                                  # one per replan (1 for open loop)
+    assert ep["plans"].shape == (r, 5, 2 * frameskip) and ep["plans_env"].shape == (r, 5 * frameskip, 2)
+    assert list(ep["replan_starts"]) == [k * 5 * frameskip for k in range(r)]
+    assert ep["actions"].shape == (r * 5 * frameskip, 2) and ep["states"].shape == (len(ep["actions"]) + 1, 7)
+    obs, states = replay(ep)                                      # the simulator is deterministic...
+    assert np.array_equal(states, ep["states"])                   # ...so the saved actions rebuild the episode exactly
+    assert obs["visual"].shape == (len(states), 224, 224, 3)
+    _, goal_states = replay(ep, goal=True)                        # the goal segment ends at the goal state
+    assert np.allclose(goal_states[-1], ep["goal_state"])
+    # Planned actions in env units match what was executed for the first replan's chunk.
+    assert np.allclose(ep["plans_env"][0, : 5 * frameskip], ep["actions"][: 5 * frameskip], atol=1e-5)
 
 
 def test_train_from_cache(fake_pusht, tmp_path, monkeypatch):
@@ -220,6 +246,40 @@ def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
                                "device=cpu", *TINY_MODEL, *TINY_CEM])
     res = evaluate(cfg)                             # model from the config, no run folder
     assert "open_loop" in res and "mpc" not in res  # only the requested mode ran
+
+
+def test_viz_suite_writes_video_for_one_goal(fake_pusht, fake_dino, tmp_path):
+    """suite=viz plans one goal in both modes and writes a readable mp4 and a PNG for each."""
+    import av
+    import cv2
+
+    from kwm.eval import evaluate
+    from kwm.suites.suites import setup_goals
+
+    cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=viz", f"data.root={fake_pusht}", "suite.goal_index=1",
+                               "suite.modes=[open_loop,mpc]", "suite.max_replans=2", "suite.hold_seconds=0.5",
+                               f"results_dir={tmp_path}", "device=cpu", *TINY_MODEL, *TINY_CEM])
+    assert cfg.suite.name == "viz" and cfg.suite.env.goal_horizon == 5  # plan.yaml's settings are inherited
+    res = evaluate(cfg)
+    assert res["goal_index"] == 1
+    for mode in ("open_loop", "mpc"):
+        r = res[mode]
+        with av.open(r["video"]) as f:                     # the video decodes, at the expected size and length
+            frames = list(f.decode(video=0))
+        assert (frames[0].width, frames[0].height) == (2 * 2 * 224, 2 * 224 + 40)  # two panels, scale 2, header
+        assert len(frames) == r["env_steps"] + 1 + 5       # start + every env step + 0.5 s held at 10 fps
+        assert cv2.imread(r["image"]).shape == (2 * 224 + 40, 3 * 2 * 224, 3)    # start | final | goal
+        assert Path(r["video"]).parent == Path(res["episodes_dir"])   # everything in the run's folder
+        check_saved_episode(Path(r["episode"]), {"success": [None, r["success"]], "state_dist": [None, r["state_dist"]]},
+                            1, frameskip=5)
+    assert res["open_loop"]["env_steps"] == 25             # one 5-chunk plan of 5 env steps each
+    assert res["mpc"]["env_steps"] == 25 * res["mpc"]["replans"]
+
+    # goal_index=1 is goal 1 of the plan suite's set: same start state as sampling all of them.
+    model_cfg = OmegaConf.create({"frameskip": 5})
+    one = setup_goals(cfg, type("M", (), {"cfg": model_cfg})(), torch.device("cpu"), n=2, keep=[1])
+    both = setup_goals(cfg, type("M", (), {"cfg": model_cfg})(), torch.device("cpu"), n=3)
+    assert np.allclose(one.init_states[0], both.init_states[1]) and one.seeds[0] == both.seeds[1]
 
 
 def test_configs_compose_with_dino_wm_defaults():

@@ -1,0 +1,15 @@
+# Plan one Push-T goal and write a video of it (kwm/suites/viz.py).
+#   python -m kwm.eval experiment=dino_wm_pusht suite=viz suite.goal_index=7 model.checkpoint=<path>/model_latest.pth
+#   python -m kwm.eval experiment=dino_wm_pusht suite=viz suite.modes=[open_loop,mpc]
+# Everything else (seed, env, MPC settings) comes from plan.yaml, so goal_index=i
+# is goal i of the plan suite's 50. plan.yaml's n_goals is not used here.
+defaults:
+  - plan
+  - _self_
+
+name: viz
+goal_index: 0          # which of DINO-WM's goals (0-49 matches the plan suite)
+modes: [open_loop]     # one video per mode: open_loop and/or mpc
+fps: 10                # Push-T's control rate, so 10 is real time
+scale: 2               # enlarge the 224 px frames this many times
+hold_seconds: 1.0      # hold the last frame this long so the outcome can be read

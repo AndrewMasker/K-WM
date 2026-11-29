@@ -248,7 +248,10 @@ def plan_mpc(
     check; off by default).
 
     Returns {"success": (B,) bool, "replans_to_success": (B,) float, inf if
-    never, "replans": number of replans run}.
+    never, "replans": number of replans run, "plans": (replans, B, horizon, A)
+    each replan's full CEM mean in normalized units, of which the first
+    ``n_taken_actions`` steps were executed}. "plans" is not in DINO-WM; the
+    plan suite saves it so a figure can show what was intended.
 
     For K-WM the loop is the same, with one difference that is the point of
     the method: after executing, the new observation is *folded into the
@@ -264,12 +267,14 @@ def plan_mpc(
     # memo: the part of the last plan that was not executed, used as the next warm start.
     cur_obs, memo = obs_0, None
     zero_action = _normalized_zero_action(model)      # (10,)
+    plans = []                                        # each replan's CEM mean, (B, horizon, A)
 
     it = 0                                            # replans run so far
     # stop when all succeed or the cap is reached
     while not is_success.all() and (max_replans is None or it < max_replans):
         # DINO-WM restarts from the latest single observation every time (no belief carried over).
         actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator, early_stop=early_stop)
+        plans.append(actions.detach().cpu().numpy())  # kept for the saved episodes, not used here
         taken = actions[:, :n_taken_actions].clone()  # (B, n_taken, 10)
         # Episodes that already succeeded stand still (boolean-mask indexing over the batch).
         taken[torch.as_tensor(is_success, device=taken.device)] = zero_action.to(taken.device)
@@ -279,7 +284,8 @@ def plan_mpc(
         replans_to_success[newly] = it + 1            # record when they first succeeded (1-based)
         is_success |= newly                           # sticky: once solved, always solved
         it += 1                                       # one more replan done
-    return {"success": is_success, "replans_to_success": replans_to_success, "replans": it}
+    plans = np.stack(plans) if plans else np.zeros((0, n_evals, cfg.horizon, model.cfg.model_action_dim), np.float32)
+    return {"success": is_success, "replans_to_success": replans_to_success, "replans": it, "plans": plans}
 
 
 def _normalized_zero_action(model: DinoWM) -> torch.Tensor:

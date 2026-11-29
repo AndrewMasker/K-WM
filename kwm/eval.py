@@ -9,7 +9,8 @@ Examples::
 
 With ``run=...``, the model and data come from that run's ``config.yaml`` and
 weights from ``checkpoints/<checkpoint>``; suite and planner still come from
-the command line. Results are written to ``<results_dir>/<name>_<suite>_<time>.json``.
+the command line. Results are written to ``<results_dir>/<name>_<suite>_<time>.json``,
+and anything else a suite saves (episodes, videos) to the folder of the same name.
 
 Without ``run=...`` the model is built straight from the ``model`` config
 group, which is how DINO-WM's released checkpoint is evaluated
@@ -53,13 +54,17 @@ def evaluate(cfg: DictConfig) -> dict:
         model = build_model(OmegaConf.to_container(cfg.model, resolve=True))
     model = model.to(device).eval()                            # evaluation mode: dropout off
 
+    # E.g. results/dino_wm_pusht_plan_20261129_150000: the JSON is this + .json,
+    # and suites that save more (episodes, videos) put it in this folder.
+    stem = Path(cfg.results_dir) / f"{cfg.name}_{cfg.suite.name}_{time.strftime('%Y%m%d_%H%M%S')}"
+    with open_dict(cfg):
+        cfg.out_stem = str(stem)
     # Every suite has the signature (whole eval config, model, device) -> dict of results.
     results = get_suite(cfg.suite.name)(cfg, model, device)
     # Record what was evaluated next to the numbers.
     results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
                "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint, **results}
-    # E.g. results/dino_wm_pusht_plan_20261129_150000.json
-    out = Path(cfg.results_dir) / f"{cfg.name}_{cfg.suite.name}_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    out = stem.with_name(stem.name + ".json")                 # e.g. results/dino_wm_pusht_plan_20261129_150000.json
     out.parent.mkdir(parents=True, exist_ok=True)              # make results/ if needed
     out.write_text(json.dumps(results, indent=2))              # human-readable JSON
     print(f"results written to {out}")
