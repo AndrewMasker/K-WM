@@ -117,14 +117,24 @@ def test_windows_from_video(fake_pusht):
     assert torch.equal(item["state"], trajs.states[0, [0, 5, 10, 15]])  # frames are every 5th env step
 
 
+def test_read_video_subset_matches_full(fake_pusht):
+    """Decoding only requested frames matches slicing the full decoded video bit-for-bit."""
+    from kwm.data.datasets import read_video
+
+    video_path = fake_pusht / "train" / "obses" / "episode_000.mp4"
+    full = read_video(video_path)
+    frames = np.array([0, 5, 10, 15])
+    assert np.array_equal(read_video(video_path, frames=frames), full[frames])
+
+
 def test_cache_round_trip(fake_pusht, tmp_path):
-    """Cached tokens equal encoding the video on the fly (up to float16 rounding), and reruns skip done episodes."""
+    """Cached .npy tokens equal encoding the video on the fly (up to float16 rounding), reruns skip done episodes, and legacy .pt still loads."""
     enc = DinoV2Encoder(backbone=FakeDino())                             # the real encoder wrapper around the fake backbone
     assert build_cache(fake_pusht, tmp_path, enc, batch_size=16) == 5    # 3 train + 2 val episodes written
     assert build_cache(fake_pusht, tmp_path, enc) == 0                   # already cached
-    tokens = torch.load(tmp_path / "val" / "episode_00001.pt")           # one cached episode
+    tokens = np.load(tmp_path / "val" / "episode_00001.npy", mmap_mode="r")  # memory-mapped cached episode
     # Every env step, 196 patches, FakeDino width, half precision
-    assert tokens.shape == (40, 196, 8) and tokens.dtype == torch.float16
+    assert tokens.shape == (40, 196, 8) and tokens.dtype == np.float16
 
     # Window 3 from the cache...
     from_cache = PushTWindows(PushTTrajectories(fake_pusht / "val", cache_dir=tmp_path))[3]
@@ -132,6 +142,13 @@ def test_cache_round_trip(fake_pusht, tmp_path):
     assert from_cache["obs"]["visual"].shape == (4, 196, 8)
     # Equal up to float16 rounding
     assert torch.allclose(from_cache["obs"]["visual"], enc(from_video["obs"]["visual"]), atol=1e-2)
+
+    # Legacy .pt fallback: if only episode_00000.pt exists, visual() still reads it.
+    legacy_dir = tmp_path / "legacy_cache"
+    (legacy_dir / "val").mkdir(parents=True)
+    torch.save(torch.from_numpy(np.array(tokens)), legacy_dir / "val" / "episode_00000.pt")
+    legacy_item = PushTWindows(PushTTrajectories(fake_pusht / "val", cache_dir=legacy_dir))[0]
+    assert legacy_item["obs"]["visual"].shape == (4, 196, 8)
 
 
 # -------------------------------------------------------------- goals
@@ -298,15 +315,35 @@ def test_configs_compose_with_dino_wm_defaults():
     assert cfg.model.depth == 6 and cfg.model.fused_attention                        # defaults from DinoWMConfig
     assert "norm" not in cfg.model                                                   # the old norm group is gone
     assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
-    with pytest.raises(Exception):                                                   # a non-integer batch size must be rejected
+    from hydra.errors import HydraException
+    from omegaconf.errors import OmegaConfBaseException
+
+    with pytest.raises((HydraException, OmegaConfBaseException)):                     # a non-integer batch size must be rejected
         compose_cfg("train", ["experiment=dino_wm_pusht", "train.batch_size=lots"])  # typed by the schema
 
 
-@pytest.mark.parametrize("override", ["model.dpeth=4", "model.depth=deep", "planner.top_k=5", "planner.opt_steps=many"])
-def test_model_and_planner_settings_are_checked_against_their_dataclasses(override):
-    """DinoWMConfig and CEMConfig are the schemas: a misspelled key or a wrong type fails when composing."""
-    with pytest.raises(Exception):
+@pytest.mark.parametrize("override", [
+    "model.dpeth=4", "model.depth=deep", "planner.top_k=5", "planner.opt_steps=many",
+    "data.use_cahce=true", "data.n_episode=10", "suite.n_goal=5", "suite.max_replan=2", "suite.env.success_pos=20",
+])
+def test_config_groups_are_checked_against_their_dataclasses(override):
+    """Every config group has a dataclass schema: a misspelled key or a wrong type fails when composing."""
+    from hydra.errors import HydraException
+    from omegaconf.errors import OmegaConfBaseException
+
+    with pytest.raises((HydraException, OmegaConfBaseException)):
         compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", override])
+
+
+def test_viz_schema_rejects_typos_and_has_no_unused_n_goals():
+    """suite=viz uses VizSuiteConfig: typos fail and plan's unused n_goals is absent."""
+    from hydra.errors import HydraException
+    from omegaconf.errors import OmegaConfBaseException
+
+    cfg = compose_cfg("eval", ["suite=viz"])
+    assert "n_goals" not in cfg.suite
+    with pytest.raises((HydraException, OmegaConfBaseException)):
+        compose_cfg("eval", ["suite=viz", "suite.goal_idx=1"])
 
 
 def test_defaults_run_dino_wm_without_naming_an_experiment():
@@ -321,7 +358,8 @@ def test_run_overrides_follow_the_run_model():
     """With run=, model.* and data.* overrides are kept for load_run; swapping a group is refused."""
     from kwm.eval import run_overrides
 
-    cli = ["run=runs/x", "model.fused_attention=false", "+data.root=/mnt/pusht", "suite=viz", "planner.opt_steps=4"]
+    cli = ["run=runs/x", "model.fused_attention=false", "+data.root=/mnt/pusht", "suite=viz",
+           "planner.opt_steps=4", "dataset=ignored", "models_dir=ignored"]
     assert run_overrides("runs/x", cli) == ["model.fused_attention=false", "data.root=/mnt/pusht"]
     assert run_overrides(None, cli) == []                     # without a run, Hydra already applied them
     for bad in ("model=dino_wm", "data=pusht_dinowm", "~model.checkpoint"):
@@ -335,3 +373,118 @@ def test_make_env_rejects_keys_it_would_ignore():
     assert make_env(env, 2).n == 2
     with pytest.raises(ValueError, match="success_pos"):
         make_env({**env, "success_pos": 20.0}, 1)
+
+
+def test_val_batches_null_and_precision_resets_global_state(fake_pusht, tmp_path, monkeypatch):
+    """train.val_batches=null is accepted, and configure_precision resets TF32 state on fp32."""
+    from kwm.train import configure_precision, train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    monkeypatch.chdir(tmp_path)
+    cfg = compose_cfg("train", [f"data.root={fake_pusht}", "data.use_cache=true", f"data.cache={tmp_path / 'cache'}",
+                                "model.load_encoder=false", "train.steps=1", "train.batch_size=2",
+                                "train.num_workers=0", "train.val_batches=null", "train.device=cpu",
+                                "train.precision=tf32", *TINY_MODEL])
+    assert cfg.train.val_batches is None
+    assert np.isfinite(train(cfg)["val_z_loss"])
+    assert torch.get_float32_matmul_precision() == "high"
+    configure_precision("fp32", torch.device("cpu"))
+    assert torch.get_float32_matmul_precision() == "highest"
+    with pytest.raises(ValueError, match="precision"):
+        configure_precision("fp16", torch.device("cpu"))
+
+
+def test_train_raises_when_fewer_windows_than_batch_size(fake_pusht, tmp_path, monkeypatch):
+    """If drop_last=True would yield zero batches, train() raises instead of looping forever."""
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    monkeypatch.chdir(tmp_path)
+    cfg = compose_cfg("train", [f"data.root={fake_pusht}", "data.use_cache=true", f"data.cache={tmp_path / 'cache'}",
+                                "model.load_encoder=false", "train.steps=2", "train.batch_size=999",
+                                "train.num_workers=0", "train.device=cpu", *TINY_MODEL])
+    with pytest.raises(ValueError, match="fewer than train.batch_size"):
+        train(cfg)
+
+
+def test_train_resume_save_every_and_load_run_skips_base_checkpoint(fake_pusht, tmp_path, monkeypatch):
+    """save_every writes weights-only epoch_N.pt, resume continues from last.pt, and load_run ignores stale model.checkpoint."""
+    from kwm.runs import load_run
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    run1 = tmp_path / "run1"
+    run1.mkdir()
+    monkeypatch.chdir(run1)
+    base = [f"data.root={fake_pusht}", "data.use_cache=true", f"data.cache={tmp_path / 'cache'}",
+            "model.load_encoder=false", "train.batch_size=32", "train.num_workers=0",
+            "train.val_batches=1", "train.device=cpu", *TINY_MODEL]
+    train(compose_cfg("train", [*base, "train.epochs=1", "train.save_every=1"]))
+    last1 = torch.load(run1 / "checkpoints" / "last.pt", weights_only=True)
+    snap1 = torch.load(run1 / "checkpoints" / "epoch_1.pt", weights_only=True)
+    assert last1["epoch"] == 1 and "optimizers" in last1
+    assert snap1["epoch"] == 1 and "optimizers" not in snap1  # weights-only snapshot
+
+    # Resume into a second epoch from last.pt.
+    run2 = tmp_path / "run2"
+    run2.mkdir()
+    monkeypatch.chdir(run2)
+    train(compose_cfg("train", [*base, "train.epochs=2", "train.save_every=0",
+                                f"train.resume={run1 / 'checkpoints' / 'last.pt'}"]))
+    last2 = torch.load(run2 / "checkpoints" / "last.pt", weights_only=True)
+    assert last2["epoch"] == 2 and last2["step"] > last1["step"]
+    assert not (run2 / "checkpoints" / "epoch_2.pt").exists()
+
+    # Stale base model.checkpoint in config.yaml must not break load_run (checkpoints/last.pt owns the weights).
+    saved_cfg = OmegaConf.load(run2 / "config.yaml")
+    saved_cfg.model.checkpoint = str(tmp_path / "nonexistent_base_model.pth")
+    (run2 / "config.yaml").write_text(OmegaConf.to_yaml(saved_cfg, resolve=True))
+    _, rebuilt = load_run(run2)
+    assert rebuilt.encoder is None
+
+
+def test_plan_rejects_unknown_mode_and_viz_rejects_negative_goal(fake_pusht, fake_dino, tmp_path):
+    """Unknown suite.modes and negative suite.goal_index fail loudly instead of silently skipping."""
+    from kwm.eval import evaluate
+
+    bad_mode = compose_cfg("eval", [f"data.root={fake_pusht}", "suite=plan", "suite.n_goals=1",
+                                    "suite.modes=[openloop]", f"results_dir={tmp_path}", "device=cpu",
+                                    *TINY_MODEL, *TINY_CEM])
+    with pytest.raises(ValueError, match="unknown planning mode"):
+        evaluate(bad_mode)
+
+    bad_goal = compose_cfg("eval", [f"data.root={fake_pusht}", "suite=viz", "suite.goal_index=-1",
+                                    f"results_dir={tmp_path}", "device=cpu", *TINY_MODEL, *TINY_CEM])
+    with pytest.raises(ValueError, match="goal_index"):
+        evaluate(bad_goal)
+
+
+def test_model_obs_without_velocity():
+    """model_obs slices PUSHT_STATS to match 2-dim proprio when with_velocity is off."""
+    from kwm.suites.suites import model_obs
+
+    env_obs = {"visual": np.zeros((2, 224, 224, 3), dtype=np.uint8), "proprio": np.zeros((2, 2), dtype=np.float32)}
+    out = model_obs(env_obs, torch.device("cpu"))
+    assert out["proprio"].shape == (2, 1, 2)
+
+
+def test_cli_train_and_eval_entrypoints(fake_pusht, tmp_path):
+    """Subprocess check of Hydra CLI handling on python -m kwm.train and kwm.eval."""
+    import subprocess
+    import sys
+
+    cache_dir = tmp_path / "cache"
+    build_cache(fake_pusht, cache_dir, DinoV2Encoder(backbone=FakeDino()))
+    run_dir = tmp_path / "cli_run"
+    cmd = [sys.executable, "-m", "kwm.train", f"hydra.run.dir={run_dir}", f"data.root={fake_pusht}",
+           "data.use_cache=true", f"data.cache={cache_dir}", "model.load_encoder=false",
+           "train.steps=1", "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+           "train.device=cpu", *TINY_MODEL]
+    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+    assert (run_dir / "checkpoints" / "last.pt").exists()
+
+    # kwm.eval CLI must reject a misspelled config key at startup via Hydra.
+    bad_eval = subprocess.run([sys.executable, "-m", "kwm.eval", f"results_dir={tmp_path}", "suite.n_goal=1"],
+                              cwd=ROOT, capture_output=True, text=True, check=False)
+    assert bad_eval.returncode != 0

@@ -114,7 +114,7 @@ class DinoWM(nn.Module):
 
     Observations are dicts::
 
-        {"visual": images (b, t, 3, 224, 224) in [-1, 1]      # see encoder.preprocess_frames
+        {"visual": images (b, t, 3, 224, 224) in [-1, 1]      # see kwm.data.pusht.preprocess_frames
                    or cached tokens (b, t, n_patches, visual_dim),
          "proprio": (b, t, proprio_dim), normalized}
 
@@ -216,7 +216,8 @@ class DinoWM(nn.Module):
         visual = obs["visual"]        # images or tokens; the number of dims tells them apart
         if visual.dim() == 5:         # raw images: run the frozen encoder
             if self.encoder is None:  # built with load_encoder=False
-                raise ValueError("got images but the model has no encoder; pass cached tokens instead")
+                raise ValueError("got images but the model has no encoder (load_encoder=false); "
+                                 "pass cached tokens or re-run with model.load_encoder=true")
             b, t = visual.shape[:2]   # batch size and number of frames
             # The encoder takes a flat batch of images: (b, t, 3, H, W) -> (b * t, 3, H, W),
             # returns (b * t, P, 384), and we fold time back out: -> (b, t, P, 384).

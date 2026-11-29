@@ -91,9 +91,10 @@ def denormalize_actions(actions: torch.Tensor, frameskip: int) -> np.ndarray:
 
 
 def model_obs(env_obs: dict[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
-    """Env obs {"visual": (B, H, W, 3) uint8, "proprio": (B, 4)} -> one-frame model obs."""
-    proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)              # (B, 4) raw board units
-    proprio = (proprio - PUSHT_STATS["proprio_mean"]) / PUSHT_STATS["proprio_std"]  # same z-score as the dataset
+    """Env obs {"visual": (B, H, W, 3) uint8, "proprio": (B, D)} -> one-frame model obs."""
+    proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)              # (B, 4) or (B, 2) raw board units
+    d = proprio.shape[-1]                                                           # 4 with velocity, 2 without
+    proprio = (proprio - PUSHT_STATS["proprio_mean"][:d]) / PUSHT_STATS["proprio_std"][:d]  # same z-score as the dataset
     visual = preprocess_frames(torch.as_tensor(env_obs["visual"]))                  # (B, 3, 224, 224) in [-1, 1]
     # [:, None] adds the time axis the model expects: one frame, t = 1.
     return {"visual": visual[:, None].to(device), "proprio": proprio[:, None].to(device)}
@@ -194,7 +195,7 @@ def setup_goals(cfg, model, device: torch.device, n: int, keep: Sequence[int] | 
     tag = f"[{s.name}]"                                     # prefix of every console line
     # Step 1: pick n (start state, 25 actions) segments from the validation split.
     with stage(f"{tag} loading the validation split from {Path(cfg.data.root) / 'val'}"):
-        val = PushTTrajectories(Path(cfg.data.root) / "val")
+        val = PushTTrajectories(Path(cfg.data.root) / "val", with_velocity=s.env.with_velocity)
     # traj_len = 26: a start frame plus 25 env steps after it must fit in the episode.
     init_states, data_actions = sample_goal_segments(val, n, frameskip * goal_h + 1, frameskip, goal_h)
     seeds = [s.seed * i + 1 for i in range(n)]              # plan.py:132
@@ -251,7 +252,7 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.de
         runner.execute(mu)                                  # run all 25 env steps of it
         # Success and state distance per goal, judged on the final state
         m = g.env.eval_state(g.goal_states, runner.cur_states)
-        m["plans"] = mu.detach().cpu().numpy()[None]        # (1, B, 5, 10): the one plan, for the saved episodes
+        m["plans"] = mu.detach().float().cpu().numpy()[None]  # (1, B, 5, 10): the one plan, for the saved episodes
     else:                                                   # mpc: replan from each new observation
         out = plan_mpc(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
                        max_replans=s.max_replans, early_stop=early, progress=report)
@@ -364,15 +365,20 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     kwm/eval.py writes it to a JSON file.
     """
     s, p = cfg.suite, cfg.planner                           # configs/suite/plan.yaml and configs/planner/dino_wm_cem.yaml
+    valid = ("open_loop", "mpc")
+    bad = [m for m in s.modes if m not in valid]
+    if bad:                                                 # fail loudly on typos like suite.modes=[openloop]
+        raise ValueError(f"unknown planning mode(s) {bad}; expected a subset of {list(valid)}")
     cem = cem_config(p)                                     # checks the planner first, before the slow setup
     g = setup_goals(cfg, model, device, s.n_goals)          # steps 1 and 2: 50 goals, replayed
     model.eval()                                            # no dropout while planning
     folder = out_stem(cfg)                                  # one .npz per goal and mode goes in here
-    results: dict[str, Any] = {"n_goals": s.n_goals, "seed": s.seed, "planner": dict(p),
+    results: dict[str, Any] = {"n_goals": s.n_goals, "seed": s.seed,
+                               "planner": OmegaConf.to_container(p, resolve=True),
                                "episodes_dir": str(folder)}  # filled in per mode below
 
     # Step 3, once per mode, in a fixed order.
-    for mode in ("open_loop", "mpc"):
+    for mode in valid:
         if mode not in s.modes:
             continue
         t0 = time.time()                                    # wall-clock timing for this mode

@@ -2,6 +2,5 @@
 # DINO-WM on Push-T: the default experiment for both train and eval, so these run as is:
 #   python -m kwm.train                                                    # retrain DINO-WM
 #   python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth # evaluate the released checkpoint
-# The data, model and planner groups are the defaults in configs/train.yaml and eval.yaml.
+# The data, model, planner and train defaults already match DINO-WM's Push-T settings.
 name: dino_wm_pusht
-train: {epochs: 100, batch_size: 32}   # DINO-WM's conf/train.yaml

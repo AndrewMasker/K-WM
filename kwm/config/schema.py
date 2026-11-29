@@ -1,19 +1,17 @@
-"""Typed dataclass schemas for the top-level train and eval configs, and validation of each config group.
+"""Typed dataclass schemas for the top-level train/eval configs and every config group.
 
 Hydra merges these schemas under the YAML (``- train_schema`` / ``- eval_schema``
-at the top of configs/train.yaml and configs/eval.yaml), so a misspelled
-top-level key such as ``sede=1`` fails at startup instead of being ignored.
+at the top of configs/train.yaml and configs/eval.yaml, and each group's schema
+at the top of its YAML), so a misspelled key or wrong type fails at startup
+instead of being silently ignored.
 
-The group contents (data, model, planner, ...) are typed ``Any`` here: each
-component checks its own settings when it is built (``DinoWM.from_config``
-ignores unknown keys, and the registry rejects unknown names).
-
-How it fits together: the dataclass fields below are the allowed top-level
-keys and their types. Hydra reads ``- train_schema`` in configs/train.yaml,
-starts from ``TrainSchema()`` and merges the YAML on top, so ``seed=abc`` or
-``train.batch_size=lots`` is a type error and an unknown key is an error.
-``register_schemas()`` must run before Hydra composes, which is why
-kwm/train.py and kwm/eval.py call it at import time.
+How it fits together: the dataclass fields below (plus ``DinoWMConfig`` and
+``CEMConfig`` in kwm/models/dino_wm/config.py) are the single source of truth
+for every setting, its type and its default. Hydra starts from each dataclass
+and merges the YAML and command-line overrides on top, so ``seed=abc``,
+``train.batch_size=lots``, ``data.use_cahce=true`` or ``suite.n_goal=5`` all
+fail at startup. ``register_schemas()`` must run before Hydra composes, which
+is why kwm/train.py and kwm/eval.py call it at import time.
 """
 
 from __future__ import annotations
@@ -28,14 +26,16 @@ from hydra.core.config_store import ConfigStore
 class TrainSettings:
     """The ``train:`` block of the train config: loop settings shared by every model."""
 
-    epochs: int = 100             # DINO-WM: 100 epochs
-    steps: Optional[int] = None   # stop after this many optimizer steps (smoke tests)
-    batch_size: int = 32          # DINO-WM: 32
-    num_workers: int = 4          # DataLoader worker processes; 0 = load in the main process
-    device: str = "auto"          # auto = cuda if available
-    log_every: int = 50           # log training metrics every N optimizer steps
-    val_batches: int = 50         # validation batches per epoch; null = all
-    precision: str = "fp32"       # fp32 | tf32 (TF32 matmuls) | bf16 (autocast to bfloat16 on CUDA)
+    epochs: int = 100                  # DINO-WM: 100 epochs
+    steps: Optional[int] = None        # stop after this many optimizer steps (smoke tests)
+    batch_size: int = 32               # DINO-WM: 32
+    num_workers: int = 4               # DataLoader worker processes; 0 = load in the main process
+    device: str = "auto"               # auto = cuda if available
+    log_every: int = 50                # log training metrics every N optimizer steps
+    val_batches: Optional[int] = 50    # validation batches per epoch; null = all
+    precision: str = "fp32"            # fp32 | tf32 (TF32 matmuls) | bf16 (autocast to bfloat16 on CUDA)
+    save_every: int = 10               # write a weights-only epoch_N.pt every N epochs (0 = last.pt only)
+    resume: Optional[str] = None       # path to a run checkpoint (e.g. runs/.../checkpoints/last.pt) to continue
 
 
 @dataclass
@@ -53,27 +53,103 @@ class TrainSchema:
 class EvalSchema:
     """Top level of configs/eval.yaml after composition."""
 
-    name: str = "eval"            # prefix of the results file
-    seed: int = 0                 # passed to seed_everything
-    run: Optional[str] = None     # a run folder from kwm.train; its saved model and data configs are used
-    checkpoint: str = "last.pt"   # which file in <run>/checkpoints/ to load
-    results_dir: str = "results"  # where the results JSON goes
+    name: str = "eval"              # prefix of the results file
+    seed: int = 0                   # passed to seed_everything
+    run: Optional[str] = None       # a run folder from kwm.train; its saved model and data configs are used
+    checkpoint: str = "last.pt"     # which file in <run>/checkpoints/ to load
+    results_dir: str = "results"    # where the results JSON goes
     out_stem: Optional[str] = None  # set by kwm.eval: results/<name>_<suite>_<time>, the JSON and the suite's folder
-    device: str = "auto"          # cuda if available
-    data: Any = None              # replaced by the run's data config when run= is given
-    model: Any = None             # replaced by the run's model config when run= is given
-    planner: Any = None           # the planner the suite uses
-    suite: Any = None             # the suite group (configs/suite/)
-    train: Any = None             # set by the experiment (it serves train and eval); unused by eval
+    device: str = "auto"            # cuda if available
+    precision: str = "fp32"         # fp32 | tf32 | bf16 (autocast to bfloat16 on CUDA)
+    data: Any = None                # replaced by the run's data config when run= is given
+    model: Any = None               # replaced by the run's model config when run= is given
+    planner: Any = None             # the planner the suite uses
+    suite: Any = None               # the suite group (configs/suite/)
+
+
+@dataclass
+class ImageModalityConfig:
+    """Shape of the image observation tokens: 14 x 14 DINOv2 ViT-S/14 patches for DINO-WM."""
+
+    n_tokens: int = 196  # 14 x 14 patches: DINO-WM resizes frames to 196 px
+    dim: int = 384       # DINOv2 ViT-S/14 feature width
+
+
+@dataclass
+class ModalitiesConfig:
+    """Observation modalities available in the dataset (currently image only)."""
+
+    image: ImageModalityConfig = field(default_factory=ImageModalityConfig)
+
+
+@dataclass
+class PushTDataConfig:
+    """The ``data`` group for DINO-WM's pusht_noise dataset (configs/data/pusht_dinowm.yaml)."""
+
+    name: str = "pusht"
+    root: str = "data/pusht_noise"                                       # folder holding train/ and val/
+    use_cache: bool = False                                              # false: decode videos and run DINOv2 on the fly
+    cache: str = "data/cache/pusht_dinowm_196"                           # written by `python -m kwm.data.cache`
+    n_episodes: Optional[int] = None                                     # only the first N episodes per split (smoke tests)
+    modalities: ModalitiesConfig = field(default_factory=ModalitiesConfig)
+    action_dim: int = 2                                                  # per env step (pusher delta x, y)
+    action_chunk: int = 5                                                # frameskip: env actions per model step
+    proprio_dim: int = 4                                                 # agent x, y, vx, vy
+
+
+@dataclass
+class PushTEnvConfig:
+    """Push-T simulator settings inside ``suite.env`` (kwm/envs/pusht.py); ``goal_horizon`` is read by the suite."""
+
+    name: str = "pusht"
+    render_size: int = 224       # rendered frame side in pixels
+    with_velocity: bool = True   # include agent vx, vy in state (7) and proprio (4)
+    with_target: bool = True     # draw the fixed green goal T on the board
+    goal_horizon: int = 5        # model steps from start to goal (read by the suite, not PushTEnv)
+
+
+@dataclass
+class _BasePlanSuiteConfig:
+    """Shared planning-protocol settings inherited by both the plan and viz suites."""
+
+    seed: int = 99                                                 # DINO-WM's planning seed
+    max_replans: Optional[int] = 4                                 # proposed cap (100 env steps); null = uncapped
+    chunks_per_replan: int = 5                                     # model steps executed per MPC replan
+    sim_early_stop: bool = False                                   # true: stop CEM early using simulator ground truth
+    env: PushTEnvConfig = field(default_factory=PushTEnvConfig)    # simulator + goal horizon settings
+
+
+@dataclass
+class PlanSuiteConfig(_BasePlanSuiteConfig):
+    """The ``suite=plan`` group (configs/suite/plan.yaml): DINO-WM's 50-goal Push-T protocol."""
+
+    name: str = "plan"
+    n_goals: int = 50                                              # validation goals sampled with seed 99
+    modes: list[str] = field(default_factory=lambda: ["open_loop", "mpc"])
+
+
+@dataclass
+class VizSuiteConfig(_BasePlanSuiteConfig):
+    """The ``suite=viz`` group (configs/suite/viz.yaml): plan one Push-T goal and save it as a video."""
+
+    name: str = "viz"
+    goal_index: int = 0                                            # which goal (0-49 matches the plan suite)
+    modes: list[str] = field(default_factory=lambda: ["open_loop"])
+    fps: int = 10                                                  # Push-T control rate (10 Hz = real time)
+    scale: int = 2                                                 # enlarge the 224 px frames this many times
+    hold_seconds: float = 1.0                                      # hold the last frame so the outcome can be read
 
 
 def register_schemas() -> None:
     """Put the schemas in Hydra's ConfigStore under the names the YAML defaults lists use."""
-    cs = ConfigStore.instance()                      # Hydra's global registry of in-code configs
-    cs.store(name="train_schema", node=TrainSchema)  # referenced as `- train_schema` in configs/train.yaml
-    cs.store(name="eval_schema", node=EvalSchema)    # referenced as `- eval_schema` in configs/eval.yaml
+    cs = ConfigStore.instance()                                               # Hydra's global registry of in-code configs
+    cs.store(name="train_schema", node=TrainSchema)                           # configs/train.yaml
+    cs.store(name="eval_schema", node=EvalSchema)                             # configs/eval.yaml
     # Group schemas: each YAML lists its schema first in `defaults`, so the
     # dataclass holds every key and default, and a typo fails at startup.
-    from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig  # torch-free
-    cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)       # configs/model/dino_wm.yaml
-    cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)    # configs/planner/dino_wm_cem.yaml
+    cs.store(group="data", name="pusht_dinowm_schema", node=PushTDataConfig)  # configs/data/pusht_dinowm.yaml
+    cs.store(group="suite", name="plan_schema", node=PlanSuiteConfig)         # configs/suite/plan.yaml
+    cs.store(group="suite", name="viz_schema", node=VizSuiteConfig)           # configs/suite/viz.yaml
+    from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig             # torch-free
+    cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)         # configs/model/dino_wm.yaml
+    cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)      # configs/planner/dino_wm_cem.yaml

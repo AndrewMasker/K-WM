@@ -97,3 +97,18 @@ class CEMConfig:
     # size to bound GPU memory (None = all at once, as DINO-WM does). The
     # plans are the same either way; only peak memory and speed change.
     chunk_size: Optional[int] = 100
+
+    def __post_init__(self) -> None:
+        """Reject invalid CEM counts early (e.g. topk=1 makes unbiased std return NaN)."""
+        if self.horizon < 1:
+            raise ValueError(f"horizon must be >= 1, got {self.horizon}")
+        if self.opt_steps < 1:
+            raise ValueError(f"opt_steps must be >= 1, got {self.opt_steps}")
+        if self.topk < 2:
+            raise ValueError(f"topk must be >= 2 (unbiased std needs at least 2 elites), got {self.topk}")
+        if self.num_samples < self.topk:
+            raise ValueError(f"num_samples ({self.num_samples}) must be >= topk ({self.topk})")
+        if self.var_scale <= 0:
+            raise ValueError(f"var_scale must be > 0, got {self.var_scale}")
+        if self.chunk_size is not None and self.chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1 or None, got {self.chunk_size}")

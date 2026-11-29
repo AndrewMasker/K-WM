@@ -33,7 +33,7 @@ Consequence: **the released checkpoint only accepts 196 patches per frame**, bec
 | Actions | Divided by 100 (`action_scale`), then z-scored per dimension with fixed statistics | `datasets/pusht_dset.py:13–18` |
 | Proprio | z-scored with fixed statistics | Same file |
 
-The statistics are copied into `PUSHT_STATS` in `model.py`. Push-T proprio is 4 numbers (agent x, y, vx, vy) and the state is 7 (agent x, y, T x, T y, T angle, agent vx, vy), with `with_velocity: true`.
+The statistics are copied into `PUSHT_STATS` in `kwm/data/pusht.py`. Push-T proprio is 4 numbers (agent x, y, vx, vy) and the state is 7 (agent x, y, T x, T y, T angle, agent vx, vy), with `with_velocity: true`.
 
 ### Frameskip
 

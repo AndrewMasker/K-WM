@@ -23,7 +23,7 @@ dependencies = [
 
 # `uv sync` installs these too; `pip install -e . --group dev` with pip >= 25.1.
 [dependency-groups]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "ruff>=0.8"]
 
 [tool.setuptools.packages.find]
 include = ["kwm*"]
@@ -31,3 +31,9 @@ include = ["kwm*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff.lint]
+# Catch real bugs (pyflakes F, bugbear B) and basic style issues (pycodestyle E/W),
+# while skipping E501/E702 so long column-aligned teaching comments stay intact.
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "E702"]

@@ -43,4 +43,4 @@ configs/                 train.yaml, eval.yaml, and groups data/ model/ planner/
 tests/                   test_dino_wm.py, test_pipeline.py, test_download.py, test_progress.py
 ```
 
-Every setting is defined once: in a dataclass (DINO-WM's in `kwm/models/dino_wm/config.py`, the top level in `kwm/config/schema.py`) or in the YAML of a group that has no dataclass. Hydra checks the YAML and the command line against the dataclasses, so a misspelled key fails at startup.
+Every setting is defined once in a dataclass (DINO-WM's in `kwm/models/dino_wm/config.py`, the top level plus data and suite groups in `kwm/config/schema.py`). Hydra checks the YAML and the command line against the dataclasses, so a misspelled key or wrong type fails at startup.

@@ -16,7 +16,7 @@ Push-T sizes:
 - proprio encoder: in_chans = 4 (agent x, y and velocity x, y), emb_dim = 10.
 
 Both inputs are normalized by the dataset statistics before they get here
-(see PUSHT_STATS in model.py).
+(see PUSHT_STATS in kwm/data/pusht.py).
 
 Where this sits in DINO-WM
 --------------------------

@@ -261,3 +261,26 @@ def test_skips_macos_junk_in_both_zips(tmp_path):
     # Any macOS junk that got extracted
     junk = [p for p in tmp_path.rglob("*") if p.name.startswith("._") or p.name == ".DS_Store" or "__MACOSX" in p.parts]
     assert junk == []
+
+
+def test_resumes_already_complete_part_without_416(tmp_path):
+    """A .part file that already has all bytes is renamed without making an HTTP Range request."""
+    osf = FakeOSF({"/checkpoints/outputs/pusht/checkpoints/model_latest.pth": CKPT})
+    dest = tmp_path / "checkpoints/pusht/model_latest.pth"
+    dest.parent.mkdir(parents=True)
+    (dest.parent / "model_latest.pth.part").write_bytes(CKPT)
+    run(osf, tmp_path, "--only", "checkpoint")
+    assert dest.read_bytes() == CKPT
+    assert not any(r.startswith("/dl/") for r in osf.requests)
+
+
+def test_extract_dataset_rejects_zip_slip(tmp_path):
+    """A zip member trying to escape the target folder via '..' raises ValueError."""
+    bad_zip = tmp_path / "bad.zip"
+    bad_zip.write_bytes(make_zip({
+        "pusht_noise/train/states.pth": b"ok",
+        "pusht_noise/../../escaped.txt": b"evil",
+    }))
+    with pytest.raises(ValueError, match="refusing to extract"):
+        dl.extract_dataset(bad_zip, tmp_path / "data")
+    assert not (tmp_path / "escaped.txt").exists()

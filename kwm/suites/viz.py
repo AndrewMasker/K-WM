@@ -1,6 +1,6 @@
 """The viz suite: plan one Push-T goal and record what happened as a video.
 
-    python -m kwm.eval experiment=dino_wm_pusht suite=viz suite.goal_index=7 \
+    python -m kwm.eval suite=viz suite.goal_index=7 \
         model.checkpoint=checkpoints/pusht/model_latest.pth
 
 It runs exactly what the plan suite runs for one goal: the same DINO-WM goal
@@ -34,6 +34,7 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from kwm.progress import log, stage
 from kwm.registry import register_suite
@@ -50,6 +51,8 @@ def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     """Plan goal ``suite.goal_index`` in each of ``suite.modes`` and write a video and a summary image per mode."""
     s = cfg.suite                                            # configs/suite/viz.yaml
     i = int(s.goal_index)
+    if i < 0:
+        raise ValueError(f"suite.goal_index must be >= 0, got {i}")
     cem = cem_config(cfg.planner)                            # checks the planner before the slow setup
     # Sample goals 0..i in DINO-WM's order and keep only goal i.
     g = setup_goals(cfg, model, device, n=i + 1, keep=[i])
@@ -57,7 +60,8 @@ def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     goal = g.obs["visual"][0, -1]                            # (224, 224, 3) uint8: the goal image
     out_dir = out_stem(cfg)                                  # results/<name>_viz_<time>/, beside the JSON
     out_dir.mkdir(parents=True, exist_ok=True)
-    results: dict[str, Any] = {"goal_index": i, "seed": s.seed, "planner": dict(cfg.planner),
+    results: dict[str, Any] = {"goal_index": i, "seed": s.seed,
+                               "planner": OmegaConf.to_container(cfg.planner, resolve=True),
                                "episodes_dir": str(out_dir)}
 
     for mode in s.modes:

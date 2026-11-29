@@ -5,8 +5,8 @@ see configs/train.yaml)::
 
     config.yaml            the fully resolved config, used to rebuild the model
     metrics.jsonl          one JSON line per log step and per epoch
-    checkpoints/last.pt    {"model", "optimizers", "epoch", "step"}
-    checkpoints/epoch_N.pt the same, kept for every epoch
+    checkpoints/last.pt    {"model", "optimizers", "epoch", "step"} (resumable)
+    checkpoints/epoch_N.pt {"model", "epoch", "step"} (weights-only snapshot every save_every epochs)
     .hydra/                Hydra's own copy of the config and overrides
 
 ``load_run`` rebuilds a model from such a folder, which is what
@@ -44,7 +44,7 @@ def output_dir() -> Path:
 def save_config(run_dir: Path, cfg: DictConfig) -> None:
     """Write the fully resolved config to <run_dir>/config.yaml (interpolations filled in)."""
     run_dir.mkdir(parents=True, exist_ok=True)  # Hydra usually made it already
-    # Resolve=True writes values, not ${...} references
+    # resolve=True writes values, not ${...} references
     (run_dir / "config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
 
 
@@ -62,16 +62,52 @@ def model_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     return fn() if fn is not None else model.state_dict()
 
 
-def save_checkpoint(run_dir: Path, model, optimizers, epoch: int, step: int, keep_epoch: bool = True) -> Path:
-    """Save weights, optimizer states, epoch and step to checkpoints/last.pt (and epoch_N.pt). Returns last.pt's path."""
-    ckpt_dir = run_dir / "checkpoints"           # runs/<name>/<time>/checkpoints
-    ckpt_dir.mkdir(parents=True, exist_ok=True)  # create on the first save
-    payload = {"model": model_state(model), "optimizers": [o.state_dict() for o in optimizers], "epoch": epoch, "step": step}
-    path = ckpt_dir / "last.pt"                  # always the newest
-    torch.save(payload, path)                    # overwrite last.pt
-    if keep_epoch:                               # also keep a copy per epoch, to evaluate earlier epochs later
-        torch.save(payload, ckpt_dir / f"epoch_{epoch}.pt")
+def _atomic_save(payload: dict[str, Any], path: Path) -> None:
+    """Write ``payload`` to a temporary file and atomically replace ``path`` so crashes never leave a half-written file."""
+    tmp = path.with_name(path.name + ".tmp")  # same directory so replace() stays on one filesystem
+    torch.save(payload, tmp)
+    tmp.replace(path)                         # atomic rename over any previous file
+
+
+def load_model_state(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> None:
+    """Load saved weights into ``model``, allowing only frozen pretrained keys (excluded by ``model_state``) to be absent."""
+    # strict=False so the frozen keys may be missing; every other mismatch is checked by hand below.
+    result = model.load_state_dict(state, strict=False)
+    # The keys the model chose not to save (for DINO-WM: encoder.*).
+    frozen = set(model.state_dict()) - set(model_state(model))
+    # Missing keys that should have been saved
+    bad_missing = [k for k in result.missing_keys if k not in frozen]
+    if bad_missing or result.unexpected_keys:  # a different architecture than the run trained
+        raise RuntimeError(f"checkpoint does not match the model: missing {bad_missing}, unexpected {result.unexpected_keys}")
+
+
+def save_checkpoint(run_dir: Path, model, optimizers, epoch: int, step: int, keep_epoch: bool = False) -> Path:
+    """Atomically save ``checkpoints/last.pt`` (with optimizers) and optionally a weights-only ``epoch_N.pt``."""
+    ckpt_dir = run_dir / "checkpoints"                                 # runs/<name>/<time>/checkpoints
+    ckpt_dir.mkdir(parents=True, exist_ok=True)                        # create on the first save
+    weights = model_state(model)                                       # trainable weights only (no frozen DINOv2)
+    path = ckpt_dir / "last.pt"                                        # always the newest, resumable
+    _atomic_save({"model": weights, "optimizers": [o.state_dict() for o in optimizers],
+                  "epoch": epoch, "step": step}, path)
+    if keep_epoch:                                                     # periodic snapshot: weights only (3x smaller than with AdamW)
+        _atomic_save({"model": weights, "epoch": epoch, "step": step}, ckpt_dir / f"epoch_{epoch}.pt")
     return path
+
+
+def load_checkpoint(path: str | Path, model: torch.nn.Module, optimizers: Sequence[torch.optim.Optimizer] | None = None,
+                    map_location: str | torch.device = "cpu") -> tuple[int, int]:
+    """Load model weights (and optimizer states, if requested) from a run checkpoint. Returns ``(epoch, step)``."""
+    # Plain tensors only: safe to load
+    payload = torch.load(Path(path), map_location=map_location, weights_only=True)
+    load_model_state(model, payload["model"])
+    if optimizers is not None:
+        if "optimizers" not in payload:
+            raise KeyError(f"checkpoint {path} has no optimizer states (weights-only snapshot); resume from last.pt instead")
+        if len(payload["optimizers"]) != len(optimizers):
+            raise RuntimeError(f"checkpoint {path} has {len(payload['optimizers'])} optimizers, model has {len(optimizers)}")
+        for opt, state in zip(optimizers, payload["optimizers"], strict=True):
+            opt.load_state_dict(state)
+    return int(payload.get("epoch", 0)), int(payload.get("step", 0))
 
 
 def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str = "cpu",
@@ -96,15 +132,11 @@ def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str
     cfg = OmegaConf.load(run_dir / "config.yaml")  # the resolved config the run was trained with
     if overrides:                                  # the command line's model.* / data.* changes
         cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
-    model = build_model(OmegaConf.to_container(cfg.model, resolve=True))  # same architecture, random weights
-    # Plain tensors only: safe to load
-    payload = torch.load(run_dir / "checkpoints" / checkpoint, map_location=map_location, weights_only=True)
-    # strict=False so the frozen keys may be missing; every other mismatch is checked by hand below.
-    result = model.load_state_dict(payload["model"], strict=False)
-    # The keys the model chose not to save (for DINO-WM: encoder.*).
-    frozen = set(model.state_dict()) - set(model_state(model))
-    # Missing keys that should have been saved
-    bad_missing = [k for k in result.missing_keys if k not in frozen]
-    if bad_missing or result.unexpected_keys:      # a different architecture than the run trained
-        raise RuntimeError(f"checkpoint does not match the model: missing {bad_missing}, unexpected {result.unexpected_keys}")
+    model_cfg = OmegaConf.to_container(cfg.model, resolve=True)
+    # If the run was fine-tuned from a base checkpoint (e.g. model_latest.pth),
+    # skip reloading that old file: checkpoints/<checkpoint> overwrites all weights next.
+    if isinstance(model_cfg, dict) and model_cfg.get("checkpoint"):
+        model_cfg["checkpoint"] = None
+    model = build_model(model_cfg)                 # same architecture, random weights
+    load_checkpoint(run_dir / "checkpoints" / checkpoint, model, map_location=map_location)
     return cfg, model
