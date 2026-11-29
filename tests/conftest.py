@@ -36,13 +36,13 @@ class FakeDino(nn.Module):
     returning ``{"x_norm_patchtokens": (n, patches, num_features)}``.
     """
 
-    patch_size = 14  # read by DinoV2Encoder, like the real model's attribute
+    patch_size = 14   # read by DinoV2Encoder, like the real model's attribute
     num_features = 8  # token width (DINOv2 ViT-S has 384)
 
     def __init__(self):
         """One Linear(3 -> 8), seeded so every FakeDino is identical."""
         super().__init__()
-        torch.manual_seed(0)  # the same projection every time it is built
+        torch.manual_seed(0)                         # the same projection every time it is built
         self.proj = nn.Linear(3, self.num_features)  # RGB mean -> 8 numbers
 
     def forward_features(self, x):
@@ -65,13 +65,13 @@ def write_video(path: Path, frames: np.ndarray, fps: int = 10) -> None:
     """Write (T, H, W, 3) uint8 frames to an mp4, as pusht_noise stores episodes."""
     import av
 
-    with av.open(str(path), "w") as out:  # open an mp4 container for writing
-        stream = out.add_stream("mpeg4", rate=fps)  # one video stream, MPEG-4 codec
+    with av.open(str(path), "w") as out:                                # open an mp4 container for writing
+        stream = out.add_stream("mpeg4", rate=fps)                      # one video stream, MPEG-4 codec
         stream.width, stream.height = frames.shape[2], frames.shape[1]  # frames are (T, H, W, 3)
         stream.pix_fmt = "yuv420p"  # the usual pixel format for mp4 (lossy colour, fine for tests)
-        for f in frames:  # encode frame by frame
+        for f in frames:            # encode frame by frame
             for packet in stream.encode(av.VideoFrame.from_ndarray(f, format="rgb24")):
-                out.mux(packet)  # write encoded packets into the file
+                out.mux(packet)         # write encoded packets into the file
         for packet in stream.encode():  # flush frames still buffered in the encoder
             out.mux(packet)
 
@@ -80,15 +80,15 @@ def make_fake_pusht(root: Path, episodes: dict[str, int], length: int = 40, seed
     """Render random pushing episodes with the real simulator and save them like pusht_noise."""
     from kwm.envs.pusht import PushTEnv
 
-    rng = np.random.default_rng(seed)  # a private RNG: the fake dataset is the same every run
-    env = PushTEnv()  # the real simulator renders the frames
-    for split, n in episodes.items():  # e.g. {"train": 3, "val": 2}
-        d = root / split  # e.g. <tmp>/pusht_noise/train
-        (d / "obses").mkdir(parents=True)  # videos go in obses/
+    rng = np.random.default_rng(seed)                  # a private RNG: the fake dataset is the same every run
+    env = PushTEnv()                                   # the real simulator renders the frames
+    for split, n in episodes.items():                  # e.g. {"train": 3, "val": 2}
+        d = root / split                               # e.g. <tmp>/pusht_noise/train
+        (d / "obses").mkdir(parents=True)              # videos go in obses/
         states = np.zeros((n, length, 5), np.float32)  # agent x, y, T x, y, angle
-        vels = np.zeros((n, length, 2), np.float32)  # agent vx, vy
-        acts = np.zeros((n, length, 2), np.float32)  # rel_actions, in pixels
-        for i in range(n):  # one random pushing episode at a time
+        vels = np.zeros((n, length, 2), np.float32)    # agent vx, vy
+        acts = np.zeros((n, length, 2), np.float32)    # rel_actions, in pixels
+        for i in range(n):                             # one random pushing episode at a time
             # Agent somewhere central, T at (256, 300), random angle, at rest
             init = np.array([rng.uniform(150, 350), rng.uniform(150, 350), 256, 300, rng.uniform(0, 6.28), 0, 0])
             a = rng.normal(0, 0.2, size=(length, 2))  # dataset units (pixels / 100)

@@ -41,12 +41,12 @@ register_schemas()  # before Hydra composes configs/eval.yaml
 
 def evaluate(cfg: DictConfig) -> dict:
     """Build or load the model, run the suite named in ``cfg.suite.name``, save and return its results."""
-    seed_everything(cfg.seed)  # reproducible evaluation
+    seed_everything(cfg.seed)         # reproducible evaluation
     device = pick_device(cfg.device)  # cuda if available
-    if cfg.run is not None:  # evaluate a model trained by kwm.train
+    if cfg.run is not None:           # evaluate a model trained by kwm.train
         # The saved config and the model with that run's weights
         run_cfg, model = load_run(cfg.run, cfg.checkpoint)
-        with open_dict(cfg):  # the run decides what the model and its data are
+        with open_dict(cfg):                                   # the run decides what the model and its data are
             cfg.model, cfg.data = run_cfg.model, run_cfg.data  # record what was really evaluated
     else:
         # From the config, e.g. the released DINO-WM checkpoint

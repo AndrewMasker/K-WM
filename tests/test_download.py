@@ -39,12 +39,12 @@ class FakeOSF:
 
     def __init__(self, files: dict[str, bytes]):
         """Start serving ``files`` ({"/path": bytes}) on a free local port."""
-        self.files = files  # "/a/b/file" -> bytes
+        self.files = files             # "/a/b/file" -> bytes
         self.requests: list[str] = []  # every path requested, so tests can count downloads
         # The server builds a handler per request; partial passes it this FakeOSF
         handler = partial(self._Handler, self)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)  # port 0: the OS picks a free port
-        self.base = f"http://127.0.0.1:{self.server.server_port}"  # what --api points at
+        self.base = f"http://127.0.0.1:{self.server.server_port}"     # what --api points at
         # Serve in the background; daemon threads die with the test process
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -54,7 +54,7 @@ class FakeOSF:
         for path, data in self.files.items():
             if not path.startswith(folder):  # not inside this folder
                 continue
-            rest = path[len(folder):]  # the path below this folder
+            rest = path[len(folder):]     # the path below this folder
             head = rest.split("/", 1)[0]  # the first component: a file name or a subfolder name
             if "/" in rest:
                 # Deeper than one level: list the subfolder once, not each file in it.
@@ -84,7 +84,7 @@ class FakeOSF:
         def do_GET(self):
             """Route: /nodes/... and /folder/... are listings, /dl/<path> is a file download."""
             path, _, query = self.path.partition("?")  # split "/dl/x?view_only=key" into path and query
-            self.osf.requests.append(self.path)  # record it
+            self.osf.requests.append(self.path)        # record it
             assert "view_only=key" in query, "every request must carry the view-only key"
             if path.startswith("/nodes/") or path.startswith("/folder"):
                 # The root listing, or a subfolder

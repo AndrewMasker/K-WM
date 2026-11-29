@@ -69,9 +69,9 @@ class ProprioceptiveEmbedding(nn.Module):
             emb_dim: output numbers per step (10 on Push-T).
             tubelet_size: steps per kernel; 1 makes this a per-step linear layer.
         """
-        super().__init__()  # nn.Module setup: must run before any submodule is assigned
-        self.in_chans = in_chans  # kept only for reference / printing
-        self.emb_dim = emb_dim  # read by nobody else, but handy when debugging shapes
+        super().__init__()                # nn.Module setup: must run before any submodule is assigned
+        self.in_chans = in_chans          # kept only for reference / printing
+        self.emb_dim = emb_dim            # read by nobody else, but handy when debugging shapes
         self.tubelet_size = tubelet_size  # 1 in every DINO-WM config
         # Conv1d weight is (out_channels, in_channels, kernel) = (emb_dim, in_chans, 1).
         # The attribute is called ``patch_embed`` because that is the name in the

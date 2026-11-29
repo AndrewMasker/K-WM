@@ -72,12 +72,12 @@ def sample_goal_segments(trajs: PushTTrajectories, n_goals: int, traj_len: int, 
     # The order of random calls (episode, then offset, per goal) must match
     # DINO-WM's exactly, or a different goal set comes out of seed 99.
     for _ in range(n_goals):
-        max_offset = -1  # forces at least one draw
-        while max_offset < 0:  # resample episodes that are too short
+        max_offset = -1                                  # forces at least one draw
+        while max_offset < 0:                            # resample episodes that are too short
             traj_id = random.randint(0, len(trajs) - 1)  # a random validation episode (inclusive bounds)
             # Latest start that still fits 26 steps; negative if too short
             max_offset = trajs.seq_lengths[traj_id] - traj_len
-        offset = random.randint(0, max_offset)  # inclusive at both ends
+        offset = random.randint(0, max_offset)                # inclusive at both ends
         states.append(trajs.states[traj_id, offset].numpy())  # (7,) raw board units
         actions.append(trajs.actions[traj_id, offset : offset + frameskip * goal_h])  # (25, 2) normalized
     return np.stack(states), torch.stack(actions)
@@ -97,9 +97,9 @@ def denormalize_actions(actions: torch.Tensor, frameskip: int) -> np.ndarray:
 
 def model_obs(env_obs: dict[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
     """Env obs {"visual": (B, H, W, 3) uint8, "proprio": (B, 4)} -> one-frame model obs."""
-    proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)  # (B, 4) raw board units
+    proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)              # (B, 4) raw board units
     proprio = (proprio - PUSHT_STATS["proprio_mean"]) / PUSHT_STATS["proprio_std"]  # same z-score as the dataset
-    visual = preprocess_frames(torch.as_tensor(env_obs["visual"]))  # (B, 3, 224, 224) in [-1, 1]
+    visual = preprocess_frames(torch.as_tensor(env_obs["visual"]))                  # (B, 3, 224, 224) in [-1, 1]
     # [:, None] adds the time axis the model expects: one frame, t = 1.
     return {"visual": visual[:, None].to(device), "proprio": proprio[:, None].to(device)}
 
@@ -116,9 +116,9 @@ class ReplayFromStart:
         """Args: the batch env, per-episode seeds, start states (B, 7), goal states (B, 7), frameskip and the model's device."""
         # Fixed for the whole episode
         self.env, self.seeds, self.init_states, self.goal_states = env, seeds, init_states, goal_states
-        self.frameskip, self.device = frameskip, device  # for unit conversion and model inputs
+        self.frameskip, self.device = frameskip, device           # for unit conversion and model inputs
         self.actions = np.zeros((env.n, 0, 2), dtype=np.float32)  # nothing executed yet
-        self.cur_states = init_states  # (B, 7): where each episode is now
+        self.cur_states = init_states                             # (B, 7): where each episode is now
 
     def execute(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
         """Append (B, t, 10) normalized model actions and replay everything from the start states.
@@ -161,7 +161,7 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     kwm/eval.py writes it to a JSON file.
     """
     s, p = cfg.suite, cfg.planner  # configs/suite/plan.yaml and configs/planner/dino_wm_cem.yaml
-    if p.name != "dino_wm_cem":  # the shared planner is not wired into this suite yet
+    if p.name != "dino_wm_cem":    # the shared planner is not wired into this suite yet
         raise ValueError("the plan suite currently runs DINO-WM's own planner (planner=dino_wm_cem)")
     frameskip = model.cfg.frameskip  # 5 env steps per model step
     goal_h = s.env.goal_horizon      # 5 model steps between start and goal
@@ -169,7 +169,7 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
 
     # DINO-WM's utils.seed(99): python, numpy and torch.
     random.seed(s.seed)
-    np.random.seed(s.seed)  # NumPy
+    np.random.seed(s.seed)     # NumPy
     torch.manual_seed(s.seed)  # torch: CEM's noise
 
     # Steps 1 and 2 of the protocol: pick 50 (start state, 25 actions) segments
@@ -178,11 +178,11 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     # traj_len = 26: a start frame plus 25 env steps after it must fit in the episode.
     init_states, data_actions = sample_goal_segments(val, n, frameskip * goal_h + 1, frameskip, goal_h)
     seeds = [s.seed * i + 1 for i in range(n)]  # plan.py:132
-    env = make_env(s.env, n)  # one Push-T board per goal
+    env = make_env(s.env, n)                    # one Push-T board per goal
     # (n, 25, 2) -> (n, 5, 10) so denormalize_actions can unchunk it -> (n, 25, 2) env units.
     obs, states = env.rollout(seeds, init_states, denormalize_actions(data_actions.reshape(n, goal_h, -1), frameskip))
-    goal_states = states[:, -1]  # (n, 7): the success test compares against these
-    obs_0 = model_obs({k: v[:, 0] for k, v in obs.items()}, device)   # first frame: where planning starts
+    goal_states = states[:, -1]                                      # (n, 7): the success test compares against these
+    obs_0 = model_obs({k: v[:, 0] for k, v in obs.items()}, device)  # first frame: where planning starts
     obs_g = model_obs({k: v[:, -1] for k, v in obs.items()}, device)  # last frame: the goal image
 
     # Planner config -> CEMConfig
@@ -215,9 +215,9 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
         out = plan_mpc(model, runner, obs_0, obs_g, cem, n_taken_actions=s.chunks_per_replan,
                        max_replans=s.max_replans, early_stop=runner.early_stop if s.sim_early_stop else None)
         m = env.eval_state(goal_states, runner.cur_states)  # distances at the final state
-        m["success"] = out["success"]  # sticky: success at any replan counts
-        res = _summary(m, time.time() - t0)  # same summary as open-loop
-        res["replans"] = out["replans"]  # how many replans ran in total
+        m["success"] = out["success"]                       # sticky: success at any replan counts
+        res = _summary(m, time.time() - t0)                 # same summary as open-loop
+        res["replans"] = out["replans"]                     # how many replans ran in total
         # JSON has no inf: None = never succeeded
         res["replans_to_success"] = [None if np.isinf(r) else int(r) for r in out["replans_to_success"]]
         results["mpc"] = res  # store
@@ -228,10 +228,10 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
 def _summary(metrics: dict[str, np.ndarray], seconds: float) -> dict[str, Any]:
     """Per-goal metrics -> JSON-friendly summary (plain floats and lists, no NumPy types)."""
     return {
-        "success_rate": float(np.mean(metrics["success"])),  # the primary metric
+        "success_rate": float(np.mean(metrics["success"])),        # the primary metric
         "mean_state_dist": float(np.mean(metrics["state_dist"])),  # the secondary metric
-        "success": [bool(x) for x in metrics["success"]],  # per goal
-        "state_dist": [float(x) for x in metrics["state_dist"]],  # per goal
+        "success": [bool(x) for x in metrics["success"]],          # per goal
+        "state_dist": [float(x) for x in metrics["state_dist"]],   # per goal
         "seconds": seconds,  # wall-clock time of the mode
     }
 
