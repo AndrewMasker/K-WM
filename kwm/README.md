@@ -1,0 +1,25 @@
+# `kwm`
+
+Main Python package holding the model-agnostic training and evaluation pipeline, data loaders, simulator, evaluation suites, and world model implementations. See [`docs/general_architecture.md`](../docs/general_architecture.md) for how these modules connect.
+
+## Entry points and core modules
+
+| File | What it does |
+| --- | --- |
+| [train.py](train.py) | Training CLI (`python -m kwm.train`) and model-agnostic `train(cfg)` loop (seeding, device/precision setup, dataloaders, optimization, validation, checkpointing) |
+| [eval.py](eval.py) | Evaluation CLI (`python -m kwm.eval`) and `evaluate(cfg)` runner; loads either a trained run (`run=...`) or a model config (e.g. `model.checkpoint=...`), dispatches to a suite, and writes results JSON |
+| [registry.py](registry.py) | Name-based `MODELS` and `SUITES` registries (`@register_model`, `@register_suite`, `build_model`, `get_suite`) so `train.py` and `eval.py` never branch on component names |
+| [components.py](components.py) | Imports every module that registers a model or suite; lazy-imports heavy model modules inside builders |
+| [runs.py](runs.py) | Run directory utilities: saving resolved `config.yaml`, appending `metrics.jsonl`, atomically saving/loading `checkpoints/last.pt` and `epoch_N.pt`, and `load_run()` |
+| [progress.py](progress.py) | Lightweight console progress bars and timed `stage()` blocks without extra GPU syncs |
+| [download.py](download.py) | Stdlib-only CLI (`python -m kwm.download`) that fetches DINO-WM's Push-T dataset and released checkpoint from OSF |
+
+## Subpackages
+
+| Folder | What it holds |
+| --- | --- |
+| [config/](config/README.md) | `torch`-free Hydra config schemas and `register_schemas()` |
+| [data/](data/README.md) | Push-T normalization stats, pure-PyTorch image preprocessing, trajectory/window datasets, and offline token caching |
+| [envs/](envs/README.md) | `BatchEnv` interface, `SerialBatchEnv`, and the Push-T simulator |
+| [models/](models/README.md) | World model implementations (currently the DINO-WM baseline) |
+| [suites/](suites/README.md) | Evaluation suites (`plan`, `viz`) and saved-episode serialization/replay |
