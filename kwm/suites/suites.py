@@ -55,6 +55,7 @@ from kwm.envs.base import BatchEnv, make_env
 from kwm.models.dino_wm.encoder import preprocess_frames
 from kwm.models.dino_wm.model import PUSHT_STATS
 from kwm.models.dino_wm.planning import CEMConfig, plan_cem, plan_mpc
+from kwm.progress import Progress, fmt_time, log, stage
 from kwm.registry import register_suite
 from kwm.suites.episodes import env_settings, save_episode
 
@@ -198,8 +199,10 @@ def setup_goals(cfg, model, device: torch.device, n: int, keep: Sequence[int] | 
     np.random.seed(s.seed)                                  # NumPy
     torch.manual_seed(s.seed)                               # torch: CEM's noise
 
+    tag = f"[{s.name}]"                                     # prefix of every console line
     # Step 1: pick n (start state, 25 actions) segments from the validation split.
-    val = PushTTrajectories(Path(cfg.data.root) / "val")
+    with stage(f"{tag} loading the validation split from {Path(cfg.data.root) / 'val'}"):
+        val = PushTTrajectories(Path(cfg.data.root) / "val")
     # traj_len = 26: a start frame plus 25 env steps after it must fit in the episode.
     init_states, data_actions = sample_goal_segments(val, n, frameskip * goal_h + 1, frameskip, goal_h)
     seeds = [s.seed * i + 1 for i in range(n)]              # plan.py:132
@@ -207,12 +210,15 @@ def setup_goals(cfg, model, device: torch.device, n: int, keep: Sequence[int] | 
     init_states, data_actions = init_states[keep], data_actions[keep]
     seeds = [seeds[i] for i in keep]
     b = len(keep)                                           # B, goals kept
+    log(f"{tag} sampled {n} goal(s) with seed {s.seed} from {len(val)} validation episodes; planning "
+        + (f"goal {keep[0]}" if b == 1 else f"{b} goals"))
 
     # Step 2: replay them in the simulator.
     env = make_env(s.env, b)                                # one Push-T board per goal
     # (B, 25, 2) -> (B, 5, 10) so denormalize_actions can unchunk it -> (B, 25, 2) env units.
     goal_actions = denormalize_actions(data_actions.reshape(b, goal_h, -1), frameskip)
-    obs, states = env.rollout(seeds, init_states, goal_actions)
+    with stage(f"{tag} replaying {b} goal segment(s) of {goal_actions.shape[1]} env steps in the simulator"):
+        obs, states = env.rollout(seeds, init_states, goal_actions)
     return GoalSet(env=env, seeds=seeds, init_states=init_states, goal_states=states[:, -1],
                    goal_actions=goal_actions, obs=obs,
                    obs_0=model_obs({k: v[:, 0] for k, v in obs.items()}, device),    # first frame: where planning starts
@@ -236,25 +242,90 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.de
     "replans" and "replans_to_success" for MPC.
     """
     s = cfg.suite
+    if mode not in ("open_loop", "mpc"):
+        raise ValueError(f"unknown planning mode {mode!r}; expected open_loop or mpc")
+    b, tag = len(g.seeds), f"[{s.name}]"
     runner = ReplayFromStart(g.env, g.seeds, g.init_states, g.goal_states, model.cfg.frameskip, device)
     # Off by default: it uses the simulator's ground truth
     early = runner.early_stop if s.sim_early_stop else None
+    report = PlanReporter(f"{tag} {mode}", s.max_replans if mode == "mpc" else None)
+    rollouts = cem.opt_steps * cem.num_samples * b
+    log(f"{tag} {mode}: CEM {cem.opt_steps} iters x {cem.num_samples} samples x {b} goal(s) = {rollouts:,} "
+        f"imagined rollouts of {cem.horizon} steps" + (" per replan" if mode == "mpc" else "")
+        + (f", up to {s.max_replans} replans" if mode == "mpc" and s.max_replans else "")
+        + (", stopping early when the simulator says all goals are solved" if early else ""))
     if mode == "open_loop":
-        mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early)  # one plan, (B, 5, 10)
+        mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early, progress=report)  # one plan, (B, 5, 10)
+        report.close()
         runner.execute(mu)                                  # run all 25 env steps of it
         # Success and state distance per goal, judged on the final state
         m = g.env.eval_state(g.goal_states, runner.cur_states)
         m["plans"] = mu.detach().cpu().numpy()[None]        # (1, B, 5, 10): the one plan, for the saved episodes
-        return runner, m
-    if mode == "mpc":                                       # replan from each new observation
+    else:                                                   # mpc: replan from each new observation
         out = plan_mpc(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
-                       max_replans=s.max_replans, early_stop=early)
+                       max_replans=s.max_replans, early_stop=early, progress=report)
+        report.close()
         m = g.env.eval_state(g.goal_states, runner.cur_states)  # distances at the final state
         m["success"] = out["success"]                       # sticky: success at any replan counts
         m["replans"], m["replans_to_success"] = out["replans"], out["replans_to_success"]
         m["plans"] = out["plans"]                           # (replans, B, 5, 10)
-        return runner, m
-    raise ValueError(f"unknown planning mode {mode!r}; expected open_loop or mpc")
+    log(f"{tag} {mode}: executed {runner.actions.shape[1]} env steps; {_outcome_line(m)}")
+    return runner, m
+
+
+def _outcome_line(m: dict[str, Any]) -> str:
+    """One-line result: "SUCCESS (state dist 4.1)" for one goal, counts and a per-goal strip for several."""
+    succ, dist = np.asarray(m["success"]), np.asarray(m["state_dist"])
+    if len(succ) == 1:
+        return f"{'SUCCESS' if succ[0] else 'FAIL'} (state dist {dist[0]:.1f})"
+    strip = "".join("✓" if x else "·" for x in succ)        # goal 0 first
+    return f"{int(succ.sum())}/{len(succ)} solved ({succ.mean():.1%}), mean state dist {dist.mean():.1f}  [{strip}]"
+
+
+class PlanReporter:
+    """Turns the planner's ``progress`` updates into console lines (kwm/progress.py).
+
+    One status line per CEM plan: iteration, goal, the cost falling from the
+    first iteration's mean to the last finished one, elapsed time and ETA.
+    MPC gets a fresh line per replan and a summary line after each.
+    """
+
+    def __init__(self, prefix: str, max_replans: int | None = None):
+        """prefix: e.g. "[plan] mpc"; max_replans: shown as "replan r/max" (None: no cap, or open loop)."""
+        self.prefix, self.max_replans = prefix, max_replans
+        self.bar: Progress | None = None
+        self.replan: int | None = None   # which replan the current bar belongs to
+        self.first_cost: float | None = None
+
+    def __call__(self, d: dict) -> None:
+        """Handle one update from plan_cem / plan_mpc."""
+        if "early_stop" in d:
+            self.close(f"simulator early stop after iteration {d['early_stop']}")
+        elif "replan_done" in d:
+            self.close()
+            log(f"{self.prefix} replan {d['replan_done']}: {d['solved']}/{d['goals']} solved"
+                + (f" (+{d['newly']} this replan)" if d["newly"] else ""))
+        else:
+            r = d.get("replan")
+            if self.bar is None or r != self.replan:  # a new CEM plan starts
+                self.close()
+                where = "" if r is None else f" replan {r}" + (f"/{self.max_replans}" if self.max_replans else "")
+                self.bar = Progress(f"{self.prefix}{where} | CEM", d["iters"] * d["goals"])
+                self.replan, self.first_cost = r, None
+            prev = d["prev_cost"]
+            if prev is not None and self.first_cost is None:
+                self.first_cost = prev                 # mean best cost after iteration 1
+            text = f"iter {d['iter']}/{d['iters']}" + (f" goal {d['goal']}/{d['goals']}" if d["goals"] > 1 else "")
+            text += f" | best {d['best']:.4f}"
+            if prev is not None:                       # how the goals' mean best cost has moved so far
+                text += f" | mean cost {prev:.4f}" if prev == self.first_cost else f" | mean cost {self.first_cost:.4f} -> {prev:.4f}"
+            self.bar.update((d["iter"] - 1) * d["goals"] + d["goal"], text)
+
+    def close(self, text: str = "") -> None:
+        """End the current status line, if one is open."""
+        if self.bar is not None:
+            self.bar.finish(text)
+            self.bar = None
 
 
 def out_stem(cfg) -> Path:
@@ -316,14 +387,15 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
         t0 = time.time()                                    # wall-clock timing for this mode
         runner, m = run_mode(mode, cfg, model, g, cem, device)
         res = _summary(m, time.time() - t0)                 # success rate, mean distance, per-goal lists, time
-        save_episodes(folder, cfg, g, runner, m, mode, range(s.n_goals), model.cfg.frameskip)
+        with stage(f"[plan] saving {s.n_goals} {mode} episodes to {folder}"):
+            save_episodes(folder, cfg, g, runner, m, mode, range(s.n_goals), model.cfg.frameskip)
         if mode == "mpc":
             res["replans"] = m["replans"]                   # how many replans ran in total
             # JSON has no inf: None = never succeeded
             res["replans_to_success"] = [None if np.isinf(r) else int(r) for r in m["replans_to_success"]]
         results[mode] = res
         extra = f" after {m['replans']} replans" if mode == "mpc" else ""
-        print(f"{mode} success {res['success_rate']:.3f}{extra}")
+        log(f"[plan] {mode} success {res['success_rate']:.3f}{extra}, in {fmt_time(res['seconds'])}")
     return results
 
 

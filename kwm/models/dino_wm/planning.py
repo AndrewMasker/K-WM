@@ -144,6 +144,7 @@ def plan_cem(
     init_actions: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
     early_stop: Callable[[torch.Tensor], bool] | None = None,
+    progress: Callable[[dict], None] | None = None,
 ) -> tuple[torch.Tensor, list[float]]:
     """Plan one action sequence per start/goal pair (planning/cem.py:65-123).
 
@@ -153,6 +154,13 @@ def plan_cem(
     early_stop: called with the current means (B, horizon, A) after every
         iteration; returning True ends the search (DINO-WM's simulator check).
     generator: optional torch.Generator, so a test can make the noise repeatable.
+    progress: optional callback, not in DINO-WM. Called after each goal of
+        each iteration with {"iter", "iters", "goal", "goals", "best",
+        "prev_cost"}: 1-based counters, that goal's best cost this iteration
+        and the previous iteration's mean best cost (None in the first). Then
+        once more with {"early_stop": iter} if the simulator check ends the
+        search. Only plain Python numbers already computed are passed, so it
+        adds no GPU syncs.
 
     Returns the means (B, horizon, A), normalized actions, and the best cost
     found at each iteration, averaged over the batch.
@@ -176,7 +184,7 @@ def plan_cem(
     # Encode the goal once: {"visual": (B, 1, P, 384), "proprio": (B, 1, 10)}.
     z_goal = model.encode_obs(obs_goal)
     history: list[float] = []                  # best cost per iteration, for logging and tests
-    for _ in range(cfg.opt_steps):             # CEM iterations (30)
+    for it in range(cfg.opt_steps):            # CEM iterations (30)
         best = []                              # best cost of each goal in this iteration
         for i in range(n_evals):               # each goal is planned on its own, as in DINO-WM
             # 1. Sample candidates around the current Gaussian: (N, horizon, A).
@@ -188,6 +196,9 @@ def plan_cem(
             # 3. Keep the topk cheapest (the "elites").
             top = torch.argsort(cost)[: cfg.topk]
             best.append(cost[top[0]].item())   # top[0] is the single cheapest candidate
+            if progress is not None:           # the suites' status line (kwm/progress.py)
+                progress({"iter": it + 1, "iters": cfg.opt_steps, "goal": i + 1, "goals": n_evals,
+                          "best": best[-1], "prev_cost": history[-1] if history else None})
             # 4. Refit the Gaussian to the elites. torch.std is the unbiased
             #    (n - 1) estimate, matching DINO-WM.
             mu[i] = action[top].mean(dim=0)
@@ -196,6 +207,8 @@ def plan_cem(
         history.append(float(np.mean(best)))   # average over goals
         # optional: ask the real simulator whether the current means already succeed
         if early_stop is not None and early_stop(mu):
+            if progress is not None:
+                progress({"early_stop": it + 1})
             break                              # stop optimizing; mu is the plan
     return mu, history
 
@@ -232,6 +245,7 @@ def plan_mpc(
     max_replans: int | None = None,
     generator: torch.Generator | None = None,
     early_stop: Callable[[torch.Tensor], bool] | None = None,
+    progress: Callable[[dict], None] | None = None,
 ) -> dict[str, np.ndarray]:
     """Receding-horizon MPC around ``plan_cem`` (planning/mpc.py:73-140).
 
@@ -246,6 +260,10 @@ def plan_mpc(
 
     ``early_stop`` is passed to every ``plan_cem`` call (DINO-WM's simulator
     check; off by default).
+
+    ``progress`` (not in DINO-WM) receives ``plan_cem``'s updates with a
+    "replan" key added, and after each replan {"replan_done", "solved",
+    "newly", "goals"}: counts of episodes solved so far and just now.
 
     Returns {"success": (B,) bool, "replans_to_success": (B,) float, inf if
     never, "replans": number of replans run, "plans": (replans, B, horizon, A)
@@ -273,7 +291,10 @@ def plan_mpc(
     # stop when all succeed or the cap is reached
     while not is_success.all() and (max_replans is None or it < max_replans):
         # DINO-WM restarts from the latest single observation every time (no belief carried over).
-        actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator, early_stop=early_stop)
+        # Tag the planner's updates with this replan's number (it is bound now, via the default argument).
+        cem_progress = None if progress is None else (lambda d, r=it + 1: progress({**d, "replan": r}))
+        actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator,
+                              early_stop=early_stop, progress=cem_progress)
         plans.append(actions.detach().cpu().numpy())  # kept for the saved episodes, not used here
         taken = actions[:, :n_taken_actions].clone()  # (B, n_taken, 10)
         # Episodes that already succeeded stand still (boolean-mask indexing over the batch).
@@ -283,6 +304,9 @@ def plan_mpc(
         newly = env.success() & ~is_success           # episodes that pass the test now and had not before
         replans_to_success[newly] = it + 1            # record when they first succeeded (1-based)
         is_success |= newly                           # sticky: once solved, always solved
+        if progress is not None:
+            progress({"replan_done": it + 1, "solved": int(is_success.sum()), "newly": int(newly.sum()),
+                      "goals": n_evals})
         it += 1                                       # one more replan done
     plans = np.stack(plans) if plans else np.zeros((0, n_evals, cfg.horizon, model.cfg.model_action_dim), np.float32)
     return {"success": is_success, "replans_to_success": replans_to_success, "replans": it, "plans": plans}
