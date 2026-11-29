@@ -102,6 +102,7 @@ def objective_last(z_obs_pred: Mapping[str, torch.Tensor], z_obs_goal: Mapping[s
     not how it gets there).
     """
     def mse(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Squared error between a (n, ...) and b (n, ...), averaged per row: returns (n,)."""
         # Mean over every axis except the batch axis 0, so one number per candidate.
         return ((a - b) ** 2).mean(dim=tuple(range(1, a.dim())))
 

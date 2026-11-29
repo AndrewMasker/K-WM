@@ -35,6 +35,7 @@ SUITES: dict[str, Callable[..., dict]] = {}
 def _register(table: dict, name: str):
     """A decorator that stores the decorated function in ``table[name]``; registering a name twice is an error."""
     def wrap(fn):
+        """Store ``fn`` under ``name`` and hand it back unchanged, so the decorated name still works."""
         if name in table:  # two components claiming one name is a bug
             raise KeyError(f"{name!r} is already registered")
         table[name] = fn  # store the builder
