@@ -71,32 +71,32 @@ class SerialBatchEnv:
     def prepare(self, seeds, init_states):
         """Reset episode i to init_states[i]; see ``BatchEnv.prepare``."""
         # A list of B (obs, state) pairs
-        out = [env.prepare(int(s), st) for env, s, st in zip(self.envs, seeds, init_states)]
+        out = [env.prepare(int(s), st) for env, s, st in zip(self.envs, seeds, init_states, strict=True)]
         return self._stack([o for o, _ in out]), np.stack([s for _, s in out])
 
     def rollout(self, seeds, init_states, actions):
         """Reset and replay actions (B, T, A); see ``BatchEnv.rollout``."""
         # B (obs, states) pairs, each with T + 1 steps
-        out = [env.rollout(int(s), st, a) for env, s, st, a in zip(self.envs, seeds, init_states, actions)]
+        out = [env.rollout(int(s), st, a) for env, s, st, a in zip(self.envs, seeds, init_states, actions, strict=True)]
         return self._stack([o for o, _ in out]), np.stack([s for _, s in out])
 
     def step(self, actions):
         """Continue each episode with its own actions (B, T, A); see ``BatchEnv.step``."""
-        obs_all, states_all = [], []               # one entry per episode
-        for env, acts in zip(self.envs, actions):  # episode i with its own (T, A) actions
-            obs, states = [], []                   # this episode, one entry per step
-            for a in acts:                         # step through the T actions
-                o, s = env.step(a)                 # continue from wherever this episode currently is
-                obs.append(o)                      # frame and proprio after the step
-                states.append(s)                   # state after the step
-            obs_all.append(self._stack(obs))       # {key: (T, ...)} for this episode
-            states_all.append(np.stack(states))    # (T, D) for this episode
+        obs_all, states_all = [], []                             # one entry per episode
+        for env, acts in zip(self.envs, actions, strict=True):   # episode i with its own (T, A) actions
+            obs, states = [], []                                 # this episode, one entry per step
+            for a in acts:                                       # step through the T actions
+                o, s = env.step(a)                               # continue from wherever this episode currently is
+                obs.append(o)                                    # frame and proprio after the step
+                states.append(s)                                 # state after the step
+            obs_all.append(self._stack(obs))                     # {key: (T, ...)} for this episode
+            states_all.append(np.stack(states))                  # (T, D) for this episode
         return self._stack(obs_all), np.stack(states_all)
 
     def eval_state(self, goal_states, cur_states):
         """Success test per episode. eval_state is a staticmethod, so envs[0] can score every episode."""
         # A list of B {"success", "state_dist"} dicts
-        per = [self.envs[0].eval_state(g, c) for g, c in zip(goal_states, cur_states)]
+        per = [self.envs[0].eval_state(g, c) for g, c in zip(goal_states, cur_states, strict=True)]
         return {k: np.array([p[k] for p in per]) for k in per[0]}
 
 

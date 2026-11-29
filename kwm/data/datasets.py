@@ -47,21 +47,45 @@ from __future__ import annotations
 
 import pickle
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 from torch.utils.data import Dataset
 
+from kwm.config.schema import PushTDataConfig
 from kwm.data.pusht import PUSHT_STATS, preprocess_frames
 
 
-def read_video(path: str | Path) -> np.ndarray:
-    """Decode every frame of an mp4 to (T, H, W, 3) uint8 RGB with PyAV."""
-    import av                              # imported here so that importing this module does not need PyAV
+def read_video(path: str | Path, frames: Sequence[int] | np.ndarray | None = None) -> np.ndarray:
+    """Decode an mp4 to uint8 RGB with PyAV; if ``frames`` is given, stop after the last needed frame.
 
-    with av.open(str(path)) as container:  # closes the file when done
-        return np.stack([f.to_ndarray(format="rgb24") for f in container.decode(video=0)])
+    When ``frames`` is None, returns every frame as ``(T, H, W, 3)``. When
+    ``frames`` is given, only those frame indices are converted to RGB24 and
+    decoding stops as soon as ``max(frames)`` has been read, avoiding wasted
+    decode and colour-space conversion on the rest of the episode.
+    """
+    import av                                               # imported here so that importing this module does not need PyAV
+
+    with av.open(str(path)) as container:                   # closes the file when done
+        if frames is None:
+            return np.stack([f.to_ndarray(format="rgb24") for f in container.decode(video=0)])
+        indices = [int(i) for i in frames]
+        if not indices:
+            return np.empty((0,), dtype=np.uint8)
+        want = set(indices)                                 # O(1) membership test per decoded frame
+        last = max(want)                                    # stop decoding right after this frame
+        picked: dict[int, np.ndarray] = {}
+        for idx, frame in enumerate(container.decode(video=0)):
+            if idx in want:                                 # only convert requested frames from YUV to RGB24
+                picked[idx] = frame.to_ndarray(format="rgb24")
+            if idx >= last:
+                break
+        if len(picked) != len(want):
+            missing = sorted(want - set(picked))
+            raise IndexError(f"{path}: requested frame(s) {missing} past end of video")
+        return np.stack([picked[i] for i in indices])
 
 
 class PushTTrajectories:
@@ -87,15 +111,18 @@ class PushTTrajectories:
         """Load the split's tensors into memory and normalize them (videos are read lazily, per window)."""
         self.dir = Path(split_dir)                                       # e.g. data/pusht_noise/train
         self.cache_dir = Path(cache_dir) if cache_dir else None          # None = decode videos
-        # Small helper: read one .pth tensor file of the split as float32.
-        load = lambda name: torch.load(self.dir / name, weights_only=False).float()  # noqa: E731
+        # Small helper: read one .pth tensor file of the split as float32 (plain tensors: weights_only=True).
+        load = lambda name: torch.load(self.dir / name, weights_only=True).float()  # noqa: E731
         states = load("states.pth")                                      # (N, T_max, 5)
         actions = load("rel_actions.pth") / PUSHT_STATS["action_scale"]  # scaled back up by the env
         with open(self.dir / "seq_lengths.pkl", "rb") as f:              # a pickled list of N ints
             self.seq_lengths = [int(x) for x in pickle.load(f)]          # plain ints, whatever type was pickled
         shapes = self.dir / "shapes.pkl"                                 # which object each episode pushes
-        # All "T" for pusht_noise
-        self.shapes = pickle.load(open(shapes, "rb")) if shapes.exists() else ["T"] * len(states)
+        if shapes.exists():                                              # all "T" for pusht_noise when absent
+            with open(shapes, "rb") as f:
+                self.shapes = pickle.load(f)
+        else:
+            self.shapes = ["T"] * len(states)
 
         n = n_episodes or len(states)                                    # None (or 0) means every episode
         states, actions, self.seq_lengths, self.shapes = states[:n], actions[:n], self.seq_lengths[:n], self.shapes[:n]
@@ -125,22 +152,26 @@ class PushTTrajectories:
         return self.dir / "obses" / f"episode_{idx:03d}.mp4"
 
     def cache_path(self, idx: int) -> Path:
-        """Where kwm.data.cache writes this episode's tokens: <cache>/<split>/episode_00000.pt."""
+        """Where kwm.data.cache writes this episode's tokens: <cache>/<split>/episode_00000.npy."""
         assert self.cache_dir is not None  # only meaningful when a cache folder is set
-        return self.cache_dir / self.dir.name / f"episode_{idx:05d}.pt"
+        return self.cache_dir / self.dir.name / f"episode_{idx:05d}.npy"
 
     def visual(self, idx: int, frames: np.ndarray) -> torch.Tensor:
         """Visual input for the given env-step indices: tokens if cached, else preprocessed images."""
         if self.cache_dir is not None:  # cached tokens
-            # Cached tokens are (T, 196, 384) float16 for every env step; pick the
-            # window's frames and convert to float32: -> (len(frames), 196, 384).
-            return torch.load(self.cache_path(idx), weights_only=True)[frames].float()
-        # Decode the whole video, keep the window's frames (len(frames), H, W, 3),
-        # then DINO-WM's transform -> (len(frames), 3, 224, 224) in [-1, 1].
-        # Decoding a whole episode per window is slow but simple; it is what
-        # makes DataLoader workers (train.num_workers) worth having.
-        video = read_video(self.video_path(idx))
-        return preprocess_frames(torch.from_numpy(video[frames]))
+            path = self.cache_path(idx)
+            if path.exists():
+                # Memory-mapped .npy: pages in only the requested frames instead of the whole episode.
+                arr = np.load(path, mmap_mode="r")[frames]
+                return torch.from_numpy(np.array(arr, dtype=np.float32))
+            # Backward compatibility with older .pt caches written before the mmap .npy format.
+            legacy = path.with_suffix(".pt")
+            if legacy.exists():
+                return torch.load(legacy, weights_only=True)[frames].float()
+            raise FileNotFoundError(f"cached tokens not found at {path} (or legacy {legacy})")
+        # Decode only through frames[-1] and convert only the window's frames to RGB24 -> (len(frames), 3, 224, 224).
+        video = read_video(self.video_path(idx), frames=frames)
+        return preprocess_frames(torch.from_numpy(video))
 
 
 class PushTWindows(Dataset):
@@ -197,11 +228,13 @@ def build_datasets(data_cfg: dict, num_frames: int, frameskip: int) -> dict[str,
     """
     if data_cfg["name"] != "pusht":  # only Push-T has a loader so far
         raise ValueError(f"no loader for data {data_cfg['name']!r}")
+    # Check against PushTDataConfig so unknown keys or wrong types fail loudly even when called directly.
+    cfg = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(PushTDataConfig), dict(data_cfg)))
     out = {}                         # split name -> PushTWindows
     for split in ("train", "val"):   # pusht_noise is already split on disk
         # Cache folder only when data.use_cache is true
-        trajs = PushTTrajectories(Path(data_cfg["root"]) / split, cache_dir=data_cfg.get("cache") if data_cfg.get("use_cache") else None,
-                                  n_episodes=data_cfg.get("n_episodes"))
+        trajs = PushTTrajectories(Path(cfg.root) / split, cache_dir=cfg.cache if cfg.use_cache else None,
+                                  n_episodes=cfg.n_episodes)
         # Cut into windows the model asked for
         out[split] = PushTWindows(trajs, num_frames=num_frames, frameskip=frameskip)
     return out

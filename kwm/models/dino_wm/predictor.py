@@ -158,7 +158,7 @@ class Attention(nn.Module):
         # (b, n, h * d) -> (b, h, n, d)
         q, k, v = (t.reshape(b, n, self.heads, -1).transpose(1, 2) for t in (q, k, v))
 
-        if self.fused:                          # two equivalent implementations; the explicit one below is the default
+        if self.fused:                          # two equivalent implementations; DinoWMConfig enables this path by default
             # Same computation through PyTorch's fused kernel, which on GPU can
             # avoid materializing the (b, heads, n, n) attention matrix. Equal
             # to the path below up to float rounding (tests/test_dino_wm.py).

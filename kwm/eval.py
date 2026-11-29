@@ -37,7 +37,7 @@ from kwm.config.schema import register_schemas
 from kwm.progress import fmt_time, log, stage
 from kwm.registry import build_model, get_suite
 from kwm.runs import load_run
-from kwm.train import pick_device, seed_everything
+from kwm.train import configure_precision, pick_device, seed_everything
 
 register_schemas()          # before Hydra composes configs/eval.yaml
 
@@ -58,8 +58,8 @@ def run_overrides(run: str | None, overrides: Sequence[str]) -> list[str]:
     for o in overrides:
         key = o.split("=", 1)[0]
         bare = key.lstrip("+~")
-        if not bare.startswith(("model", "data")):  # suite, planner, results_dir, ...: Hydra applies these
-            continue
+        if not (bare in ("model", "data") or bare.startswith(("model.", "data.", "model/", "data/"))):
+            continue                                           # suite, planner, results_dir, ...: Hydra applies these
         if bare in ("model", "data") or bare.startswith(("model/", "data/")) or key.startswith("~"):
             raise ValueError(f"{o!r}: with run=..., the model and data come from the run's config; "
                              "change single settings instead, e.g. model.fused_attention=false")
@@ -76,9 +76,10 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
     t_start = time.time()
     seed_everything(cfg.seed)                                  # reproducible evaluation
     device = pick_device(cfg.device)                           # cuda if available
+    amp = configure_precision(cfg.precision, device)           # TF32 flags + autocast settings
 
     gpu = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
-    log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}")
+    log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}, precision {cfg.precision}")
     if cfg.run is not None:                                    # evaluate a model trained by kwm.train
         # The saved config and the model with that run's weights
         if overrides:
@@ -103,11 +104,12 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
     with open_dict(cfg):
         cfg.out_stem = str(stem)
     # Every suite has the signature (whole eval config, model, device) -> dict of results.
-    results = get_suite(cfg.suite.name)(cfg, model, device)
+    with torch.autocast(**amp):                                # bf16 on CUDA when enabled, no-op otherwise
+        results = get_suite(cfg.suite.name)(cfg, model, device)
     # Record what was evaluated next to the numbers.
     results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
                "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint, **results}
-    out = stem.with_name(stem.name + ".json")                 # e.g. results/dino_wm_pusht_plan_20261129_150000.json
+    out = stem.with_name(stem.name + ".json")                  # e.g. results/dino_wm_pusht_plan_20261129_150000.json
     out.parent.mkdir(parents=True, exist_ok=True)              # make results/ if needed
     out.write_text(json.dumps(results, indent=2))              # human-readable JSON
     log(f"[eval] results written to {out} ({fmt_time(time.time() - t_start)} in all)")

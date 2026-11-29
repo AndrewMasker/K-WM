@@ -1,15 +1,6 @@
 # DINO-WM's protocol: 50 goals from the validation split, seed 99 (see kwm/suites/suites.py).
-name: plan
-n_goals: 50
-seed: 99
-modes: [open_loop, mpc]  # open_loop: one plan, executed in full. mpc: replan every chunks_per_replan steps
-max_replans: 4           # proposed cap (100 env steps); null = DINO-WM's uncapped setting
-chunks_per_replan: 5
-sim_early_stop: false    # DINO-WM stops CEM early when the simulator says every episode succeeds; true to copy it
-env:                     # PushTEnv's settings (kwm/envs/pusht.py); make_env rejects any other key
-  name: pusht
-  render_size: 224
-  with_velocity: true
-  with_target: true
-  goal_horizon: 5        # model steps from start to goal (read by the suite, not the env)
+# Every setting, its type and its default is in PlanSuiteConfig / PushTEnvConfig (kwm/config/schema.py).
 # The success test (within 20 px and pi / 9) is DINO-WM's and fixed in PushTEnv.eval_state.
+defaults:
+  - plan_schema
+  - _self_

@@ -140,6 +140,11 @@ def download(f: RemoteFile, dest: Path, key: str | None = OSF_VIEW_ONLY) -> Path
         return dest
     part = dest.with_name(dest.name + ".part")                  # e.g. outputs.zip.part
     have = part.stat().st_size if part.exists() else 0          # bytes already on disk from an interrupted run
+    if f.size and have == f.size:                               # previous run finished writing .part right before rename
+        part.replace(dest)
+        return dest
+    if f.size and have > f.size:                                # stale/oversized .part: restart cleanly instead of HTTP 416
+        have = 0
     headers = {"User-Agent": USER_AGENT}                        # request headers
     if have:                                                    # resume
         # HTTP range request: "send me everything from byte `have` onwards".
@@ -163,7 +168,7 @@ def download(f: RemoteFile, dest: Path, key: str | None = OSF_VIEW_ONLY) -> Path
     print()                                                     # end the progress line
     if f.size and part.stat().st_size != f.size:                # truncated download
         raise RuntimeError(f"{f.name}: got {part.stat().st_size} bytes, OSF says {f.size}. Run again to resume.")
-    part.rename(dest)                                           # complete: give it its real name
+    part.replace(dest)                                          # complete: give it its real name
     return dest
 
 
@@ -245,6 +250,7 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
             raise SystemExit(f"{zip_path.name} has no train/states.pth; first entries: {names[:10]}")
         prefix = marker[: -len("train/states.pth")]              # e.g. "pusht_noise/" or "data/pusht_noise/"
         print(f"  extracting {zip_path.name} (prefix {prefix!r}) to {target}")
+        target_resolved = target.resolve()
         for info in z.infolist():                                # every member, with its metadata
             # Outside pusht_noise/, a folder entry, or junk
             if not info.filename.startswith(prefix) or info.is_dir() or is_mac_junk(info.filename):
@@ -252,7 +258,9 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
             rel = info.filename[len(prefix):]                    # path inside pusht_noise/, e.g. "train/obses/episode_000.mp4"
             if not rel:                                          # the prefix folder itself
                 continue                                         # nothing to write
-            out = target / rel                                   # same relative path under data/pusht_noise/
+            out = (target / rel).resolve()                       # same relative path under data/pusht_noise/
+            if not out.is_relative_to(target_resolved):          # guard against Zip Slip ("../" traversal)
+                raise ValueError(f"refusing to extract zip entry outside {target}: {info.filename!r}")
             out.parent.mkdir(parents=True, exist_ok=True)        # create train/obses/ etc. as needed
             with z.open(info) as src, open(out, "wb") as dst:
                 shutil.copyfileobj(src, dst)                     # streams, so large members never sit in memory

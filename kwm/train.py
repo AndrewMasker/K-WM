@@ -38,7 +38,7 @@ from torch.utils.data import DataLoader
 from kwm.config.schema import register_schemas
 from kwm.data.datasets import build_datasets
 from kwm.registry import build_model
-from kwm.runs import log_metrics, output_dir, save_checkpoint, save_config
+from kwm.runs import load_checkpoint, log_metrics, output_dir, save_checkpoint, save_config
 
 register_schemas()          # must happen before @hydra.main composes the config
 
@@ -57,6 +57,22 @@ def pick_device(name: str) -> torch.device:
     return torch.device(name)
 
 
+def configure_precision(precision: str, device: torch.device) -> dict[str, Any]:
+    """Validate ``precision`` (fp32 | tf32 | bf16), set CUDA TF32 flags and return ``torch.autocast`` kwargs."""
+    if precision not in ("fp32", "tf32", "bf16"):
+        raise ValueError(f"precision must be fp32, tf32, or bf16; got {precision!r}")
+    allow_tf32 = precision in ("tf32", "bf16")
+    # Reset on fp32 too so an earlier tf32/bf16 call in the same process does not leak.
+    torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
+    if torch.cuda.is_available():  # cuDNN convolutions (e.g. Conv1d embeddings, DINOv2 patch embed)
+        torch.backends.cudnn.allow_tf32 = allow_tf32
+    return {
+        "device_type": device.type,
+        "dtype": torch.bfloat16,
+        "enabled": precision == "bf16" and device.type == "cuda",
+    }
+
+
 def to_device(x: Any, device: torch.device) -> Any:
     """Move a tensor, or every tensor in a (nested) dict, to ``device``. Anything else is returned as is."""
     if torch.is_tensor(x):   # a leaf: move it
@@ -68,19 +84,19 @@ def to_device(x: Any, device: torch.device) -> Any:
 
 
 @torch.no_grad()
-def evaluate(model, loader, device , amp , max_batches: int | None) -> dict[str, float]:
+def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batches: int | None) -> dict[str, float]:
     """Average each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix."""
-    model.eval()                                          # dropout off
-    totals: dict[str, float] = {}                         # running sum of each loss part
-    n = 0                                                 # batches seen
-    for i, batch in enumerate(loader):                    # i counts batches from 0
-        if max_batches is not None and i >= max_batches:  # train.val_batches caps validation time
-            break                                         # enough batches
-        with torch.autocast(**amp):
-            _,parts = model.loss(to_device(batch, device))# the same loss as training, without backward
-        for k, v in parts.items():                        # e.g. z_loss, z_visual_loss, z_proprio_loss
-            totals[k] = totals.get(k, 0.0) + v.item()     # .item(): 0-dim tensor -> Python float
-        n += 1                                            # one more batch
+    model.eval()                                            # dropout off
+    totals: dict[str, float] = {}                           # running sum of each loss part
+    n = 0                                                   # batches seen
+    for i, batch in enumerate(loader):                      # i counts batches from 0
+        if max_batches is not None and i >= max_batches:    # train.val_batches caps validation time
+            break                                           # enough batches
+        with torch.autocast(**amp):                         # bf16 on CUDA when enabled, no-op otherwise
+            _, parts = model.loss(to_device(batch, device)) # the same loss as training, without backward
+        for k, v in parts.items():                          # e.g. z_loss, z_visual_loss, z_proprio_loss
+            totals[k] = totals.get(k, 0.0) + v.item()       # .item(): 0-dim tensor -> Python float
+        n += 1                                              # one more batch
     return {f"val_{k}": v / max(n, 1) for k, v in totals.items()}
 
 
@@ -95,16 +111,15 @@ def train(cfg: DictConfig) -> dict[str, float]:
     save_config(run_dir, cfg)                                   # first, so even a crashed run records what it was
     t = cfg.train                                               # the train: block (TrainSettings in kwm/config/schema.py)
     device = pick_device(t.device)                              # cuda or cpu
-    if t.precision not in ("fp32" , "tf32" , "bf16"):
-        raise ValueError(f"train.precision must be fp32, tf32, or bf16. Got {t.precision!r}")
-    if t.precision in ("tf32" , "bf16"):
-        torch.set_float32_matmul_precision("high")
-    amp = dict(device_type=device.type , dtype=torch.bfloat16 , enabled = (t.precision == "bf16" and device.type == "cuda"))
+    amp = configure_precision(t.precision, device)              # TF32 flags + autocast settings
 
     # to_container(resolve=True) turns the OmegaConf node into a plain dict and
     # fills in ${...} interpolations such as action_dim: ${data.action_dim}.
     model = build_model(OmegaConf.to_container(cfg.model, resolve=True)).to(device)
     optimizers = model.configure_optimizers()                   # the model decides its optimizers and learning rates
+    epoch, step = (0, 0)                                        # counted from 1 inside the loop
+    if t.resume is not None:                                    # continue from an earlier run's last.pt
+        epoch, step = load_checkpoint(t.resume, model, optimizers, map_location=device)
     frames, frameskip = model.train_window()                    # (4, 5) for DINO-WM
     # {"train": ..., "val": ...}
     data = build_datasets(OmegaConf.to_container(cfg.data, resolve=True), frames, frameskip)
@@ -115,19 +130,21 @@ def train(cfg: DictConfig) -> dict[str, float]:
                           drop_last=(split == "train"), pin_memory=device.type == "cuda")
         for split, ds in data.items()                           # one loader per split
     }
-    print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows; device {device}")
+    if len(loaders["train"]) == 0:                              # drop_last=True yields nothing -> would loop forever with train.steps
+        raise ValueError(f"train split has {len(data['train'])} windows, fewer than train.batch_size={t.batch_size}")
+    print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows; "
+          f"device {device}; precision {t.precision}")
 
-    step, last = 0, {}                                          # optimizer steps so far; latest logged metrics
+    last: dict[str, float] = {}                                 # latest logged metrics
     # train.steps (smoke tests) overrides the epoch count: run until that many steps.
     epochs = t.epochs if t.steps is None else math.inf
-    epoch = 0                                                   # counted from 1 inside the loop
     # One pass over the training windows per iteration
     while epoch < epochs and (t.steps is None or step < t.steps):
         epoch += 1                                              # this epoch's number
         model.train()                                           # dropout on (the frozen encoder ignores this, see encoder.py)
         for batch in loaders["train"]:                          # batch: the dict layout of PushTWindows with a leading batch axis
-            with torch.autocast(**amp):
-                loss,parts = model.loss(to_device(batch,device))# forward pass: scalar loss plus named parts
+            with torch.autocast(**amp):                         # bf16 on CUDA when enabled, no-op otherwise
+                loss, parts = model.loss(to_device(batch, device))  # forward pass: scalar loss plus named parts
             # The usual three steps, for every optimizer the model asked for:
             # clear old gradients, backpropagate, update the parameters.
             for o in optimizers:
@@ -142,10 +159,11 @@ def train(cfg: DictConfig) -> dict[str, float]:
                 print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in last.items()))
             if t.steps is not None and step >= t.steps:         # step budget reached mid-epoch
                 break                                           # leave the epoch early; validation and checkpoint still run below
-        val = evaluate(model, loaders["val"], device , amp , t.val_batches)  # average validation loss parts
+        val = evaluate(model, loaders["val"], device, amp, t.val_batches)  # average validation loss parts
         log_metrics(run_dir, {"epoch": epoch, "step": step, **val})  # one line per epoch
         print(f"epoch {epoch} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
-        save_checkpoint(run_dir, model, optimizers, epoch, step)  # last.pt and epoch_N.pt
+        keep = t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
+        save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep)  # last.pt, plus periodic epoch_N.pt
         last.update(val)                                        # return value: last train metrics plus this epoch's validation
     return last
 

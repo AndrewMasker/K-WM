@@ -6,9 +6,11 @@ Usage::
 
 For every episode of ``train/`` and ``val/`` this decodes the video, applies
 DINO-WM's image pipeline, runs the frozen DINOv2 ViT-S/14 and saves the patch
-tokens of **every env step** as ``<out>/<split>/episode_00000.pt`` with shape
+tokens of **every env step** as ``<out>/<split>/episode_00000.npy`` with shape
 (T, 196, 384) in float16. Every step is kept because training windows can
-start at any offset. ``PushTTrajectories(cache_dir=out)`` reads them back.
+start at any offset, and ``.npy`` lets ``PushTTrajectories(cache_dir=out)``
+memory-map the file and read only the window's frames instead of loading the
+whole episode.
 
 Size: one frame is 196 x 384 x 2 bytes = 150 KB. pusht_noise has 18,500
 episodes of 100-300 steps, so the full cache is several hundred GB. That is
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from kwm.data.datasets import PushTTrajectories, read_video
@@ -39,7 +42,7 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
 
     Args:
         root: dataset folder holding train/ and val/.
-        out: cache folder; tokens go to <out>/<split>/episode_00000.pt.
+        out: cache folder; tokens go to <out>/<split>/episode_00000.npy.
         encoder: maps (n, 3, 224, 224) images to (n, P, dim) tokens, e.g. DinoV2Encoder.
         episodes: only the first N episodes of each split.
         batch_size: frames per encoder call (bounds GPU memory).
@@ -54,7 +57,7 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
         trajs.cache_dir = Path(out)                             # only so trajs.cache_path() gives the output path
         (Path(out) / split).mkdir(parents=True, exist_ok=True)  # e.g. data/cache/pusht_dinowm_196/train
         for idx in range(len(trajs)):                           # every episode in the split
-            path = trajs.cache_path(idx)                        # <out>/<split>/episode_00000.pt
+            path = trajs.cache_path(idx)                        # <out>/<split>/episode_00000.npy
             if path.exists():                                   # this episode is already done
                 continue                                        # resumable: a rerun only encodes what is missing
             # Every frame of the episode: (T, H, W, 3) uint8 -> (T, 3, 224, 224) in [-1, 1].
@@ -63,8 +66,10 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
             # size, and join the batches back into (T, P, dim).
             tokens = torch.cat([encoder(images[i : i + batch_size].to(device)).half().cpu()
                                 for i in range(0, len(images), batch_size)])
-            torch.save(tokens, path.with_suffix(".tmp"))        # write to a temporary name first...
-            path.with_suffix(".tmp").rename(path)               # never leave a half-written file behind
+            # np.save requires a .npy suffix (otherwise it appends one); replace() is atomic.
+            tmp = path.with_name(path.stem + ".tmp.npy")
+            np.save(tmp, tokens.numpy())
+            tmp.replace(path)                                   # never leave a half-written file behind
             written += 1                                        # count it
     return written
 

@@ -37,7 +37,7 @@ Units, which trip people up
   from where it is. The dataset's ``rel_actions.pth`` stores pixels; the
   loader divides by 100 (kwm/data/datasets.py).
 - The model never sees these units directly: it sees z-scored actions and
-  proprio (PUSHT_STATS in kwm/models/dino_wm/model.py). The plan suite
+  proprio (PUSHT_STATS in kwm/data/pusht.py). The plan suite
   converts between the two (kwm/suites/suites.py: denormalize_actions,
   model_obs).
 - Rendered frames are 224 x 224 x 3 uint8, drawn at 512 px and resized.
@@ -353,7 +353,9 @@ class PushTEnv:
         """Build a fresh physics world: four walls, the agent disc, the T block and the goal pose."""
         self.space = pymunk.Space()                       # a new, empty 2-D physics world
         self.space.gravity = 0, 0                         # top-down view: no gravity
-        self.space.damping = 0                            # no air drag; the T slows down only through friction and contacts
+        # In pymunk, damping is the fraction of velocity retained after 1 s (1 = no drag, 0 = total damping);
+        # 0 stops the T immediately once released, which acts as tabletop friction since shape friction is 0.
+        self.space.damping = 0
         self.space.add(                                   # the four walls around the board
             self._add_segment((5, 506), (5, 5), 2),
             self._add_segment((5, 5), (506, 5), 2),

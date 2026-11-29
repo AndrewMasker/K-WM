@@ -195,25 +195,7 @@ def test_rejects_wrong_patch_count():
 # ---------------------------------------------------------------- encoder
 
 
-class FakeDino(nn.Module):
-    """Stands in for DINOv2: 14 px patches, mean colour per patch -> num_features dims.
-
-    Same idea as conftest.FakeDino (without the fixed seed).
-    """
-
-    patch_size = 14
-    num_features = 8
-
-    def __init__(self):
-        """One Linear(3 -> 8): each patch token is a projection of the patch's mean colour."""
-        super().__init__()
-        self.proj = nn.Linear(3, self.num_features)
-
-    def forward_features(self, x):
-        """(n, 3, 196, 196) -> {"x_norm_patchtokens": (n, 196, 8)}, like DINOv2's output dict."""
-        # Mean colour of each 14 x 14 patch: (n, 196, 3)
-        p = nn.functional.avg_pool2d(x, self.patch_size).flatten(2).transpose(1, 2)
-        return {"x_norm_patchtokens": self.proj(p)}
+from .conftest import FakeDino  # noqa: E402
 
 
 def test_encoder_uses_dino_wm_resize_and_stays_frozen():
@@ -375,7 +357,7 @@ def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
     # Different before loading
     assert not torch.equal(dst.predictor.pos_embedding, src.predictor.pos_embedding)
     assert load_released_checkpoint(dst, path) == 7  # returns the saved epoch
-    for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
+    for a, b in zip(src.state_dict().values(), dst.state_dict().values(), strict=True):
         assert torch.equal(a, b)
 
 
@@ -461,7 +443,7 @@ def test_checkpoint_with_objects_built_from_arguments(tmp_path):
 
     dst = tiny_model(seed=2)
     assert load_released_checkpoint(dst, path) == 3
-    for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
+    for a, b in zip(src.state_dict().values(), dst.state_dict().values(), strict=True):
         assert torch.equal(a, b)
 
 
@@ -501,12 +483,10 @@ def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
     """Only DINOv2's "xFormers is not available" warning is hidden; other warnings still show."""
     import warnings
 
-    from .conftest import FakeDino
-
     def fake_load(repo, name):
         """Stand-in for torch.hub.load that emits one xFormers warning and one other warning."""
-        warnings.warn("xFormers is not available (SwiGLU)", UserWarning)
-        warnings.warn("something else", UserWarning)
+        warnings.warn("xFormers is not available (SwiGLU)", UserWarning, stacklevel=2)
+        warnings.warn("something else", UserWarning, stacklevel=2)
         return FakeDino()
 
     monkeypatch.setattr(torch.hub, "load", fake_load)  # no download
@@ -514,3 +494,57 @@ def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
         warnings.simplefilter("always")                # record every warning, even repeats
         DinoV2Encoder()                                # calls the fake torch.hub.load
     assert [str(w.message) for w in caught] == ["something else"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"topk": 1},
+    {"num_samples": 4, "topk": 8},
+    {"horizon": 0},
+    {"opt_steps": 0},
+    {"var_scale": 0.0},
+    {"chunk_size": 0},
+])
+def test_cem_config_rejects_invalid_settings(bad):
+    """Invalid CEM counts (e.g. topk=1 which makes unbiased std NaN) fail at construction."""
+    with pytest.raises(ValueError):
+        CEMConfig(**bad)
+
+
+def test_cem_does_not_mutate_init_actions_and_rejects_overlong():
+    """Full-horizon warm starts are copied rather than mutated in place; longer ones raise."""
+    model = tiny_model()
+    obs = random_obs(model, 2, 1)
+    cfg = CEMConfig(num_samples=8, topk=2, opt_steps=2)
+    warm = torch.ones(2, 5, 10)
+    before = warm.clone()
+    plan_cem(model, obs, obs, cfg, init_actions=warm, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(warm, before)
+    with pytest.raises(ValueError, match="more than horizon"):
+        plan_cem(model, obs, obs, cfg, init_actions=torch.ones(2, 6, 10))
+
+
+def test_cem_encodes_start_image_once():
+    """With raw images, plan_cem runs the frozen encoder once for obs_0 and once for obs_goal, not per chunk/iter."""
+    torch.manual_seed(0)
+    base_enc = DinoV2Encoder(backbone=FakeDino())
+    calls = 0
+
+    class CountingEncoder(nn.Module):
+        def forward(self, images):
+            nonlocal calls
+            calls += 1
+            return base_enc(images)
+
+    cfg_m = DinoWMConfig(**{**TINY, "n_patches": 196})
+    model = DinoWM(cfg_m, encoder=CountingEncoder()).eval()
+    obs_0 = {"visual": torch.rand(2, 1, 3, 224, 224) * 2 - 1, "proprio": torch.randn(2, 1, 4)}
+    obs_g = {"visual": torch.rand(2, 1, 3, 224, 224) * 2 - 1, "proprio": torch.randn(2, 1, 4)}
+    cem = CEMConfig(num_samples=12, topk=3, opt_steps=3, chunk_size=4)  # 3 iters x 2 goals x 3 chunks = 18 chunks
+    mu_img, hist_img = plan_cem(model, obs_0, obs_g, cem, generator=torch.Generator().manual_seed(0))
+    assert calls == 2  # once for obs_0, once for obs_goal
+
+    # Matches planning directly from pre-encoded tokens.
+    tok_0 = {"visual": base_enc(obs_0["visual"][:, 0])[:, None], "proprio": obs_0["proprio"]}
+    tok_g = {"visual": base_enc(obs_g["visual"][:, 0])[:, None], "proprio": obs_g["proprio"]}
+    mu_tok, hist_tok = plan_cem(model, tok_0, tok_g, cem, generator=torch.Generator().manual_seed(0))
+    assert torch.allclose(mu_img, mu_tok, atol=1e-6) and np.allclose(hist_img, hist_tok, atol=1e-6)

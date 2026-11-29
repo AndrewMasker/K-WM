@@ -147,7 +147,12 @@ def plan_cem(
 
     # init_mu_sigma: mean is the warm start padded with zeros, std var_scale.
     # mu, sigma: (B, horizon, A). Zero is the dataset's average action, since actions are z-scored.
-    mu = torch.zeros(n_evals, 0, a_dim, device=device) if init_actions is None else init_actions.to(device)
+    if init_actions is None:
+        mu = torch.zeros(n_evals, 0, a_dim, device=device)
+    else:
+        if init_actions.shape[1] > cfg.horizon:
+            raise ValueError(f"init_actions has {init_actions.shape[1]} steps, more than horizon={cfg.horizon}")
+        mu = init_actions.to(device).clone()   # never mutate the caller's warm-start tensor in place
     # a warm start is shorter than the horizon (MPC executed part of the old plan)
     if mu.shape[1] < cfg.horizon:
         # pad the missing steps with the average action, 0
@@ -155,6 +160,12 @@ def plan_cem(
     # the std is always reset to var_scale, even with a warm start
     sigma = cfg.var_scale * torch.ones(n_evals, cfg.horizon, a_dim, device=device)
 
+    # Encode obs_0's images and obs_goal once up front. Without pre-encoding obs_0,
+    # rollout() would re-run the frozen DINOv2 encoder on every chunk of every CEM
+    # iteration (hundreds of thousands of identical encodes per eval). Proprio stays
+    # raw so rollout()'s encode_obs() skips DINOv2 on 4-D tokens and runs proprio_encoder.
+    if obs_0["visual"].dim() == 5:
+        obs_0 = {"visual": model.encode_obs(obs_0)["visual"], "proprio": obs_0["proprio"]}
     # Encode the goal once: {"visual": (B, 1, P, 384), "proprio": (B, 1, 10)}.
     z_goal = model.encode_obs(obs_goal)
     history: list[float] = []                  # best cost per iteration, for logging and tests
@@ -263,7 +274,7 @@ def plan_mpc(
         cem_progress = None if progress is None else (lambda d, r=it + 1: progress({**d, "replan": r}))
         actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator,
                               early_stop=early_stop, progress=cem_progress)
-        plans.append(actions.detach().cpu().numpy())  # kept for the saved episodes, not used here
+        plans.append(actions.detach().float().cpu().numpy())  # kept for the saved episodes, not used here
         taken = actions[:, :n_taken_actions].clone()  # (B, n_taken, 10)
         # Episodes that already succeeded stand still (boolean-mask indexing over the batch).
         taken[torch.as_tensor(is_success, device=taken.device)] = zero_action.to(taken.device)
