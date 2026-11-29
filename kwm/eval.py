@@ -47,6 +47,7 @@ def evaluate(cfg: DictConfig) -> dict:
     t_start = time.time()
     seed_everything(cfg.seed)                                  # reproducible evaluation
     device = pick_device(cfg.device)                           # cuda if available
+
     gpu = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
     log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}")
     if cfg.run is not None:                                    # evaluate a model trained by kwm.train

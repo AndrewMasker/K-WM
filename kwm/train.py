@@ -82,7 +82,7 @@ def to_device(x: Any, device: torch.device) -> Any:
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, max_batches: int | None) -> dict[str, float]:
+def evaluate(model, loader, device , amp , max_batches: int | None) -> dict[str, float]:
     """Average each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix."""
     model.eval()                                          # dropout off
     totals: dict[str, float] = {}                         # running sum of each loss part
@@ -90,7 +90,8 @@ def evaluate(model, loader, device, max_batches: int | None) -> dict[str, float]
     for i, batch in enumerate(loader):                    # i counts batches from 0
         if max_batches is not None and i >= max_batches:  # train.val_batches caps validation time
             break                                         # enough batches
-        _, parts = model.loss(to_device(batch, device))   # the same loss as training, without backward
+        with torch.autocast(**amp):
+            _,parts = model.loss(to_device(batch, device))# the same loss as training, without backward
         for k, v in parts.items():                        # e.g. z_loss, z_visual_loss, z_proprio_loss
             totals[k] = totals.get(k, 0.0) + v.item()     # .item(): 0-dim tensor -> Python float
         n += 1                                            # one more batch
@@ -108,6 +109,11 @@ def train(cfg: DictConfig) -> dict[str, float]:
     save_config(run_dir, cfg)                                   # first, so even a crashed run records what it was
     t = cfg.train                                               # the train: block (TrainSettings in kwm/config/schema.py)
     device = pick_device(t.device)                              # cuda or cpu
+    if t.precision not in ("fp32" , "tf32" , "bf16"):
+        raise ValueError(f"train.precision must be fp32, tf32, or bf16. Got {t.precision!r}")
+    if t.precision in ("tf32" , "bf16"):
+        torch.set_float32_matmul_precision("high")
+    amp = dict(device_type=device.type , dtype=torch.bfloat16 , enabled = (t.precision == "bf16" and device.type == "cuda"))
 
     # to_container(resolve=True) turns the OmegaConf node into a plain dict and
     # fills in ${...} interpolations such as action_dim: ${data.action_dim}.
@@ -134,7 +140,8 @@ def train(cfg: DictConfig) -> dict[str, float]:
         epoch += 1                                              # this epoch's number
         model.train()                                           # dropout on (the frozen encoder ignores this, see encoder.py)
         for batch in loaders["train"]:                          # batch: the dict layout of PushTWindows with a leading batch axis
-            loss, parts = model.loss(to_device(batch, device))  # forward pass: scalar loss plus named parts
+            with torch.autocast(**amp):
+                loss,parts = model.loss(to_device(batch,device))# forward pass: scalar loss plus named parts
             # The usual three steps, for every optimizer the model asked for:
             # clear old gradients, backpropagate, update the parameters.
             for o in optimizers:
@@ -149,7 +156,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
                 print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in last.items()))
             if t.steps is not None and step >= t.steps:         # step budget reached mid-epoch
                 break                                           # leave the epoch early; validation and checkpoint still run below
-        val = evaluate(model, loaders["val"], device, t.val_batches)  # average validation loss parts
+        val = evaluate(model, loaders["val"], device , amp , t.val_batches)  # average validation loss parts
         log_metrics(run_dir, {"epoch": epoch, "step": step, **val})  # one line per epoch
         print(f"epoch {epoch} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
         save_checkpoint(run_dir, model, optimizers, epoch, step)  # last.pt and epoch_N.pt

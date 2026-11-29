@@ -36,6 +36,7 @@ class TrainSettings:
     log_every: int = 50           # log training metrics every N optimizer steps
     val_batches: int = 50         # validation batches per epoch; null = all
     window: Optional[int] = None  # K-WM's training window (unused by DINO-WM)
+    precision: str = "fp32"
 
 
 @dataclass

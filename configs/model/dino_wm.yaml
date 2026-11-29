@@ -26,7 +26,7 @@ dim_head: 64
 mlp_dim: 2048
 dropout: 0.1
 emb_dropout: 0.0
-fused_attention: false          # true: PyTorch's fused attention kernel, less GPU memory, same weights
+fused_attention: true          # true: PyTorch's fused attention kernel, less GPU memory, same weights
 # Training (DINO-WM: AdamW, batch 32, 100 epochs, encoder frozen).
 predictor_lr: 5.0e-4
 action_encoder_lr: 5.0e-4
