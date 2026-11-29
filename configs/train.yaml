@@ -1,10 +1,9 @@
 # Entry config for `python -m kwm.train`. Pick an experiment, then override anything:
-#   python -m kwm.train experiment=kwm_pusht norm=layernorm model.n_k=256
+#   python -m kwm.train experiment=kwm_pusht model/norm=layernorm model.n_k=256
 defaults:
   - train_schema          # typed top level (kwm/config/schema.py)
   - data: synthetic
   - model: kwm
-  - norm: simnorm         # lands at model.norm
   - loss: kwm_default
   - planner: cem
   - _self_

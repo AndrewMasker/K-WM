@@ -383,16 +383,29 @@ def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
 
 
 def test_config_builds_the_push_t_model():
-    """The YAML configs produce DINO-WM's Push-T sizes (196 patches, 404-wide tokens, depth 6, ...)."""
-    data = OmegaConf.load(ROOT / "configs/data/pusht_dinov2.yaml")
-    # Its ${data.*} references are resolved against data
-    model_cfg = OmegaConf.load(ROOT / "configs/model/dino_wm.yaml")
-    # The resolved model group
-    cfg = OmegaConf.to_container(OmegaConf.merge({"data": data, "model": model_cfg}), resolve=True)["model"]
-    model = DinoWM.from_config(cfg, load_encoder=False)
+    """The composed configs produce DINO-WM's Push-T sizes (196 patches, 404-wide tokens, depth 6, ...)."""
+    from hydra import compose, initialize_config_dir
+
+    from kwm.config.schema import register_schemas
+
+    register_schemas()                                           # the dataclass schemas must be registered first
+    with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None):
+        composed = compose(config_name="train", overrides=["experiment=dino_wm_pusht", "model.load_encoder=false"])
+    model = DinoWM.from_config(OmegaConf.to_container(composed.model, resolve=True))
     c = model.cfg
+    assert model.encoder is None                                 # load_encoder=false now comes from the config itself
     assert (c.n_patches, c.history, c.frameskip, c.model_action_dim, c.proprio_dim, c.token_dim) == (196, 3, 5, 10, 4, 404)
     assert (c.depth, c.heads, c.mlp_dim, c.dropout) == (6, 16, 2048, 0.1)
+
+
+def test_from_config_rejects_unknown_keys_but_loads_old_run_configs():
+    """from_config checks keys against DinoWMConfig, except the few that old run folders carry."""
+    with pytest.raises(Exception, match="dpeth"):                # a typo is an error, not silently dropped
+        DinoWM.from_config({**TINY, "load_encoder": False, "dpeth": 4})
+    # A run folder saved before the schema: extra keys the model never read, frameskip only as action_chunk.
+    old = {**{k: v for k, v in TINY.items() if k != "frameskip"}, "load_encoder": False,
+           "modalities": {"image": {"n_tokens": 4, "dim": 8}}, "action_chunk": 5, "norm": {"name": "identity"}}
+    assert DinoWM.from_config(old).cfg.frameskip == 5
 
 
 def test_checkpoint_with_objects_built_from_arguments(tmp_path):
@@ -474,7 +487,7 @@ def test_chunked_cem_gives_the_same_plan(chunk):
 
 def test_fused_attention_matches_and_loads_the_same_weights():
     """fused_attention=True gives the same outputs from the same state dict, also on partial histories."""
-    plain = tiny_model(seed=3)
+    plain = tiny_model(seed=3, fused_attention=False)      # the explicit softmax path
     fused = tiny_model(seed=4, fused_attention=True)
     fused.load_state_dict(plain.state_dict(), strict=True)  # no new parameters or buffers
     obs, act = random_obs(plain, 3, 1), random_act(plain, 3, 5)

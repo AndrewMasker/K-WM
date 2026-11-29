@@ -1,0 +1,4 @@
+# Knowledge-token normalization for K-WM (docs/subsystems/knowledge_state.md); lands at model.norm.
+name: sphere
+radius: 1.0
+eps: 1.0e-6

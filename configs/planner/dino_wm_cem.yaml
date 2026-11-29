@@ -1,9 +1,6 @@
-# DINO-WM's own CEM (kwm/models/dino_wm/planning.py), settings from its conf/plan_pusht.yaml.
-name: dino_wm_cem
-horizon: 5        # model steps = 25 env steps
-num_samples: 300
-topk: 30
-opt_steps: 30
-var_scale: 1.0
-alpha: 1.0        # weight of the proprio-embedding term in the cost
-chunk_size: 100   # not DINO-WM: score candidates 100 at a time to fit a 16 GB GPU; null = all at once
+# DINO-WM's own CEM (kwm/models/dino_wm/planning.py). Every setting and its
+# default (DINO-WM's conf/plan_pusht.yaml) is in CEMConfig, kwm/models/dino_wm/config.py.
+# Override from the command line, e.g. planner.opt_steps=4 planner.chunk_size=50.
+defaults:
+  - dino_wm_cem_schema
+  - _self_

@@ -86,7 +86,7 @@ Two points matter for K-WM's design:
 
 Observations are dicts with `"visual"` and `"proprio"`. `"visual"` can be raw images (B, t, 3, 224, 224) in [-1, 1], which runs the encoder, or cached tokens (B, t, 196, 384). `rollout(obs_0, actions)` is DINO-WM's own open-loop rollout and gives the same result as calling `predict` step by step.
 
-`DinoWM.from_config` builds the model from `configs/model/dino_wm.yaml`, which holds every setting above.
+Every model setting and its default is in `DinoWMConfig` (`kwm/models/dino_wm/config.py`), and the planner's in `CEMConfig` in the same file. `configs/model/dino_wm.yaml` only links the model to the data config (frameskip, patch count, widths), and Hydra checks every key and type against the dataclass, so `model.dpeth=4` fails at startup instead of being ignored. `DinoWM.from_config` runs the same check when called directly.
 
 ## Planner
 
@@ -156,7 +156,7 @@ It uses the plan suite's seed, goal sampling, planner and success test, so `goal
 
 **Watching it run.** The plan and viz suites report as they go: each setup stage with its duration, one status line per CEM plan (iteration, goal, best cost, the goals' mean cost so far, elapsed time and ETA), a line after each MPC replan with how many goals are solved, and the outcome with a per-goal strip (`✓` solved, `·` not). In a terminal the CEM line updates in place; redirected to a file it prints a line every 10 seconds instead.
 
-**GPU memory.** DINO-WM scores all 300 candidates at once, and the predictor's attention over 3 × 196 tokens then needs about 22 MB per candidate per layer for the attention matrix alone, more than a 16 GB GPU holds. The planner therefore scores candidates `planner.chunk_size=100` at a time (the plans are the same, only speed and peak memory change; `null` is DINO-WM's all-at-once). If it still runs out of memory, lower it, e.g. `planner.chunk_size=50`. `model.fused_attention=true` switches the predictor to PyTorch's fused attention kernel, which uses less memory and loads the same checkpoint; its outputs match the default path up to float rounding.
+**GPU memory.** DINO-WM scores all 300 candidates at once, and the predictor's attention over 3 × 196 tokens then needs about 22 MB per candidate per layer for the attention matrix alone, more than a 16 GB GPU holds. The planner therefore scores candidates `planner.chunk_size=100` at a time (the plans are the same, only speed and peak memory change; `null` is DINO-WM's all-at-once). If it still runs out of memory, lower it, e.g. `planner.chunk_size=50`. The predictor uses PyTorch's fused attention kernel by default (`model.fused_attention=true`), which uses far less memory and loads the same checkpoint; its outputs match the explicit softmax path (`model.fused_attention=false`, the code checked line by line against DINO-WM's) up to float rounding.
 
 **4. Retrain DINO-WM** (optional), from video as DINO-WM does:
 
@@ -205,7 +205,7 @@ DINO-WM's Push-T checkpoint is on [OSF](https://osf.io/bmw48/?view_only=a56a296c
 
 Unpickling runs arbitrary code, so only load checkpoint files from a source you trust.
 
-DINOv2 is loaded from `torch.hub` (`facebookresearch/dinov2`, `dinov2_vits14`) on first use. Pass `load_encoder=False` when only cached tokens are used.
+DINOv2 is loaded from `torch.hub` (`facebookresearch/dinov2`, `dinov2_vits14`) on first use. Set `model.load_encoder=false` when only cached tokens are used.
 
 ## How the port was checked
 

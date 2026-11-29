@@ -29,7 +29,7 @@ kwm/models/kwm/model.py needs ``loss``, ``configure_optimizers`` and
 kwm/components.py (configs/model/kwm.yaml has ``name: kwm``). Return the
 individual loss terms as ``parts`` so they are logged. One thing to decide
 when writing it: ``build_model`` is given only ``cfg.model`` (the ``norm``
-group already lands inside it, at ``model.norm``), while the loss weights
+choice is already inside it, at ``model.norm``, from configs/model/norm/), while the loss weights
 live in the separate ``cfg.loss`` group (configs/loss/kwm_default.yaml), so
 they have to reach the model some other way, for example by passing
 ``cfg.loss`` to the builder too. Note that ``loss(batch)`` sees a whole window at once, so K-WM's

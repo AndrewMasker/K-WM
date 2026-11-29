@@ -84,8 +84,10 @@ from typing import Any, Mapping
 
 import torch
 import torch.nn.functional as F
+from omegaconf import OmegaConf
 from torch import nn
 
+from .config import DinoWMConfig
 from .embeddings import ProprioceptiveEmbedding
 from .encoder import DinoV2Encoder
 from .predictor import ViTPredictor
@@ -109,54 +111,9 @@ PUSHT_STATS = {
     "action_scale": 100.0,
 }
 
-
-@dataclass
-class DinoWMConfig:
-    """Every architecture setting, with DINO-WM's Push-T values as defaults.
-
-    Sources: conf/train.yaml (history, frameskip, embedding sizes, LRs),
-    conf/predictor/vit.yaml (depth, heads, mlp_dim, dropout), train.py:243-265
-    (n_patches, predictor width) and datasets/pusht_dset.py (proprio_dim).
-
-    The same keys appear in configs/model/dino_wm.yaml; ``DinoWM.from_config``
-    copies the YAML values into this dataclass.
-    """
-
-    n_patches: int = 196   # 14 x 14: see encoder.py for why not 256
-    visual_dim: int = 384  # DINOv2 ViT-S/14 width
-    action_dim: int = 2    # one env action (pusher delta)
-    frameskip: int = 5     # env actions per model step
-    proprio_dim: int = 4   # agent position and velocity
-    action_emb_dim: int = 10
-    proprio_emb_dim: int = 10
-    history: int = 3       # num_hist
-    depth: int = 6
-    heads: int = 16
-    dim_head: int = 64     # vit.py default, not dim // heads
-    mlp_dim: int = 2048
-    dropout: float = 0.1
-    emb_dropout: float = 0.0
-    # Use F.scaled_dot_product_attention in the predictor. Same weights and,
-    # up to float rounding, the same outputs; less GPU memory. Off by default
-    # so the default path is the one checked against the original code.
-    fused_attention: bool = False
-    img_size: int = 224
-    encoder: str = "dinov2_vits14"
-    # Optimizers (conf/train.yaml training.*). DINO-WM uses AdamW for the
-    # predictor and for the action+proprio encoders together, batch size 32,
-    # 100 epochs.
-    predictor_lr: float = 5e-4
-    action_encoder_lr: float = 5e-4
-
-    @property
-    def model_action_dim(self) -> int:
-        """Width of one model-step action: frameskip actions concatenated (10)."""
-        return self.action_dim * self.frameskip
-
-    @property
-    def token_dim(self) -> int:
-        """Width of one predictor token: visual + proprio emb + action emb = 384 + 10 + 10 = 404."""
-        return self.visual_dim + self.proprio_emb_dim + self.action_emb_dim
+# Model-config keys that run folders saved before kwm/models/dino_wm/config.py
+# existed carry but DINO-WM never read; DinoWM.from_config drops them.
+LEGACY_KEYS = ("modalities", "action_chunk", "norm")
 
 
 @dataclass
@@ -217,7 +174,7 @@ class DinoWM(nn.Module):
         predictor        the ViT in predictor.py
     """
 
-    def __init__(self, cfg: DinoWMConfig | None = None, encoder: nn.Module | None = None, load_encoder: bool = True):
+    def __init__(self, cfg: DinoWMConfig | None = None, encoder: nn.Module | None = None, load_encoder: bool | None = None):
         """Build the four submodules from ``cfg`` (see the class docstring for the arguments)."""
         super().__init__()
         # `cfg or DinoWMConfig()`: use the defaults when no config is given. Stored
@@ -225,6 +182,8 @@ class DinoWM(nn.Module):
         self.cfg = cfg = cfg or DinoWMConfig()
         # The encoder is optional: with cached tokens it is never needed, and
         # loading it pulls DINOv2 from torch.hub.
+        if load_encoder is None:                                         # not given: the config decides
+            load_encoder = cfg.load_encoder
         if encoder is None and load_encoder:
             encoder = DinoV2Encoder(cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
         self.encoder = encoder                                           # may be None: then only cached tokens are accepted
@@ -248,25 +207,23 @@ class DinoWM(nn.Module):
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "DinoWM":
-        """Build from configs/model/dino_wm.yaml (unknown keys such as name are ignored).
+        """Build from the resolved ``model`` config (DinoWMConfig's fields) and load ``checkpoint`` if set.
 
-        This is what the registry calls (kwm/components.py). ``cfg`` is the
-        resolved ``model`` config group as a plain dict. If it has a
-        ``checkpoint`` path, DINO-WM's released weights are loaded into the
-        new model. ``kwargs`` go to ``__init__`` (e.g. ``load_encoder=False``).
+        This is what the registry calls (kwm/components.py). ``cfg`` is a
+        plain dict. It is checked against ``DinoWMConfig``, so a key the model
+        does not have or a value of the wrong type is an error here, not
+        silently ignored. ``kwargs`` go to ``__init__`` (e.g. a ready-made ``encoder``).
         """
-        # Keep only the keys DinoWMConfig knows; the YAML also has keys for
-        # other code (name, checkpoint, modalities, load_encoder, ...).
-        known = DinoWMConfig.__dataclass_fields__.keys()
-        # e.g. {"n_patches": 196, "depth": 6, ...}
-        values = {k: v for k, v in dict(cfg).items() if k in known}
-        # `action_chunk` is the K-WM configs' name for frameskip.
-        if "frameskip" not in values and "action_chunk" in cfg:
-            # the data config sets action_chunk; DINO-WM calls it frameskip
+        # Run folders saved before DinoWMConfig became the schema also hold
+        # these keys, which the model never used; drop them so old runs still load.
+        values = {k: v for k, v in dict(cfg).items() if k not in LEGACY_KEYS}
+        if "frameskip" not in values and "action_chunk" in cfg:  # very old configs named it only action_chunk
             values["frameskip"] = cfg["action_chunk"]
-        model = cls(DinoWMConfig(**values), **kwargs)           # cls is DinoWM (or a subclass)
-        if cfg.get("checkpoint"):                               # null / missing / "" all mean "random init"
-            load_released_checkpoint(model, cfg["checkpoint"])  # overwrite the random weights with DINO-WM's
+        # Merge onto the dataclass schema: unknown keys raise ConfigKeyError, bad types ValidationError.
+        config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(DinoWMConfig), values))
+        model = cls(config, **kwargs)                    # cls is DinoWM (or a subclass)
+        if config.checkpoint:                            # None or "" mean random weights
+            load_released_checkpoint(model, config.checkpoint)  # overwrite the random weights with DINO-WM's
         return model
 
     # ------------------------------------------------------------------ slices

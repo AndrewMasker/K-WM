@@ -49,6 +49,7 @@ from typing import Any, Sequence
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from kwm.data.datasets import PushTTrajectories
 from kwm.envs.base import BatchEnv, make_env
@@ -226,11 +227,10 @@ def setup_goals(cfg, model, device: torch.device, n: int, keep: Sequence[int] | 
 
 
 def cem_config(p) -> CEMConfig:
-    """configs/planner/dino_wm_cem.yaml -> CEMConfig. Rejects any other planner."""
+    """The ``planner`` group (already checked against CEMConfig by Hydra) -> CEMConfig. Rejects any other planner."""
     if p.name != "dino_wm_cem":                             # the shared planner is not wired into these suites yet
         raise ValueError("the plan and viz suites currently run DINO-WM's own planner (planner=dino_wm_cem)")
-    return CEMConfig(horizon=p.horizon, topk=p.topk, num_samples=p.num_samples, var_scale=p.var_scale,
-                     opt_steps=p.opt_steps, alpha=p.alpha, chunk_size=p.get("chunk_size", 100))
+    return CEMConfig(**OmegaConf.to_container(p, resolve=True))
 
 
 def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.device) -> tuple[ReplayFromStart, dict[str, Any]]:

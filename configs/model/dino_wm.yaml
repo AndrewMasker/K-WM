@@ -1,32 +1,14 @@
-# DINO-WM baseline (kwm/models/dino_wm). Defaults are DINO-WM's Push-T settings,
-# checked against gaoyuezhou/dino_wm@0a9492f conf/train.yaml, conf/predictor/vit.yaml
-# and train.py. Set `checkpoint` to the released model_latest.pth to evaluate it.
-name: dino_wm
-checkpoint: null                # DINO-WM's released model_latest.pth, or null for random init
-load_encoder: true              # false: no DINOv2, only cached tokens are accepted
-history: 3                      # num_hist
-frameskip: 5
-modalities: ${data.modalities}
-action_dim: ${data.action_dim}  # per env step; the model sees frameskip * action_dim = 10
-action_chunk: ${data.action_chunk}
+# DINO-WM baseline (kwm/models/dino_wm). Every setting, its type and its default
+# (DINO-WM's Push-T values) is in DinoWMConfig, kwm/models/dino_wm/config.py.
+# This file only links the model to the data config. Override any setting from
+# the command line, e.g. model.depth=4 or model.checkpoint=<path>/model_latest.pth.
+defaults:
+  - dino_wm_schema    # DinoWMConfig: unknown keys and wrong types fail at startup
+  - _self_
+
+# Taken from the data config, so the model and its data cannot disagree.
+action_dim: ${data.action_dim}               # per env step; the model sees frameskip * action_dim = 10
+frameskip: ${data.action_chunk}              # env actions per model step
 proprio_dim: ${data.proprio_dim}
-# DINO-WM resizes 224 px frames to 196 px before DINOv2, so each frame is 14 x 14 = 196
-# patches, not 256. The released checkpoint only accepts 196 (its positional embedding
-# has 3 x 196 positions). See kwm/models/dino_wm/encoder.py.
-n_patches: 196
-visual_dim: 384
-img_size: 224
-encoder: dinov2_vits14
-action_emb_dim: 10
-proprio_emb_dim: 10
-# Predictor: ViT with a frame-causal mask, about 19M parameters.
-depth: 6
-heads: 16
-dim_head: 64
-mlp_dim: 2048
-dropout: 0.1
-emb_dropout: 0.0
-fused_attention: true          # true: PyTorch's fused attention kernel, less GPU memory, same weights
-# Training (DINO-WM: AdamW, batch 32, 100 epochs, encoder frozen).
-predictor_lr: 5.0e-4
-action_encoder_lr: 5.0e-4
+n_patches: ${data.modalities.image.n_tokens} # 196 for DINO-WM's tokens, see configs/data/pusht_dinowm.yaml
+visual_dim: ${data.modalities.image.dim}

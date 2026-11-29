@@ -6,7 +6,6 @@
 defaults:
   - override /data: pusht_dinowm
   - override /model: dino_wm
-  - override /norm: identity
   - override /loss: none
   - override /planner: dino_wm_cem
 
