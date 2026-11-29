@@ -76,3 +76,8 @@ def register_schemas() -> None:
     cs = ConfigStore.instance()                      # Hydra's global registry of in-code configs
     cs.store(name="train_schema", node=TrainSchema)  # referenced as `- train_schema` in configs/train.yaml
     cs.store(name="eval_schema", node=EvalSchema)    # referenced as `- eval_schema` in configs/eval.yaml
+    # Group schemas: each YAML lists its schema first in `defaults`, so the
+    # dataclass holds every key and default, and a typo fails at startup.
+    from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig  # torch-free
+    cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)       # configs/model/dino_wm.yaml
+    cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)    # configs/planner/dino_wm_cem.yaml

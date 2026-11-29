@@ -8,7 +8,6 @@ defaults:
   - eval_schema
   - data: synthetic
   - model: kwm
-  - norm: simnorm
   - loss: kwm_default
   - planner: cem
   - suite: diagnostics

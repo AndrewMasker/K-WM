@@ -3,7 +3,6 @@
 defaults:
   - override /data: pusht_dinov2
   - override /model: kwm
-  - override /norm: simnorm
   - override /loss: kwm_default
   - override /planner: cem
 

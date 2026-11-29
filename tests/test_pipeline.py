@@ -288,7 +288,22 @@ def test_configs_compose_with_dino_wm_defaults():
     assert OmegaConf.to_container(cfg.planner) == {"name": "dino_wm_cem", "horizon": 5, "num_samples": 300, "topk": 30,
                                                      "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0,
                                                      "chunk_size": 100}
-    assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.action_chunk == 5
+    assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.frameskip == 5
+    assert cfg.model.depth == 6 and cfg.model.fused_attention                        # defaults from DinoWMConfig
+    assert "norm" not in cfg.model                                                   # only K-WM's config has a norm
     assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
     with pytest.raises(Exception):                                                   # a non-integer batch size must be rejected
         compose_cfg("train", ["experiment=dino_wm_pusht", "train.batch_size=lots"])  # typed by the schema
+
+
+@pytest.mark.parametrize("override", ["model.dpeth=4", "model.depth=deep", "planner.top_k=5", "planner.opt_steps=many"])
+def test_model_and_planner_settings_are_checked_against_their_dataclasses(override):
+    """DinoWMConfig and CEMConfig are the schemas: a misspelled key or a wrong type fails when composing."""
+    with pytest.raises(Exception):
+        compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", override])
+
+
+def test_kwm_experiment_puts_its_norm_inside_the_model_config():
+    """The norm choice lives under configs/model/norm/ and lands at model.norm; model/norm= swaps it."""
+    assert compose_cfg("train", ["experiment=kwm_pusht"]).model.norm.name == "simnorm"
+    assert compose_cfg("train", ["experiment=kwm_pusht", "model/norm=layernorm"]).model.norm.name == "layernorm"

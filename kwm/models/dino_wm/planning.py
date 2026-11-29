@@ -62,32 +62,13 @@ for that file.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol
 
 import numpy as np
 import torch
 
+from .config import CEMConfig
 from .model import PUSHT_STATS, DinoWM
-
-
-@dataclass
-class CEMConfig:
-    """conf/plan_pusht.yaml, planner.sub_planner and objective.
-
-    Filled from configs/planner/dino_wm_cem.yaml by the plan suite.
-    """
-
-    horizon: int = 5        # model steps per plan (5 x 5 = 25 env steps)
-    topk: int = 30          # elites kept to refit the Gaussian
-    num_samples: int = 300  # candidate sequences per iteration
-    var_scale: float = 1.0  # starting std, in normalized action units
-    opt_steps: int = 30     # CEM iterations
-    alpha: float = 1.0      # proprio weight in the cost
-    # Not in DINO-WM: score the num_samples candidates in batches of this
-    # size to bound GPU memory (None = all at once, as DINO-WM does). The
-    # plans are the same either way; only peak memory and speed change.
-    chunk_size: int | None = 100
 
 
 def objective_last(z_obs_pred: Mapping[str, torch.Tensor], z_obs_goal: Mapping[str, torch.Tensor], alpha: float = 1.0) -> torch.Tensor:

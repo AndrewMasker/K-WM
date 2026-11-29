@@ -3,7 +3,6 @@
 defaults:
   - override /data: synthetic
   - override /model: kwm
-  - override /norm: simnorm
   - override /loss: kwm_default
   - override /planner: cem
 
