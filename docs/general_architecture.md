@@ -58,7 +58,7 @@ configs/eval.yaml + dataclass schemas + CLI overrides    (Hydra composes cfg)
 
 ## 3. How configs work (Hydra + typed schemas)
 
-The configuration system enforces one rule: **every setting, its type, and its default are defined once in a Python dataclass**, never duplicated in YAML files.
+The configuration system enforces one rule: **every setting, its type, and its default are defined once in a Python dataclass**, never duplicated in YAML files. See [configs.md](configs.md) for a step-by-step walkthrough with examples (`ConfigStore`, `_self_`, `# @package _global_`, and `--cfg`).
 
 1. **Dataclasses are the single source of truth** (kept `torch`-free so Hydra schemas load without importing PyTorch or model code):
    - Top-level train/eval, data, env, and suite schemas live in [`kwm/config/schema.py`](../kwm/config/schema.py): `TrainSchema`, `TrainSettings`, `EvalSchema`, `PushTDataConfig`, `PushTEnvConfig`, `PlanSuiteConfig`, and `VizSuiteConfig`.
