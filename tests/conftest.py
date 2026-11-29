@@ -5,6 +5,14 @@ episodes rendered by the real Push-T simulator, so the loader, cache, train
 and plan code all run on CPU without downloading anything. ``fake_dino``
 replaces torch.hub's DINOv2 with a tiny stand-in that still returns 14 px
 patch tokens.
+
+pytest loads this file automatically before the tests in this folder, and
+any test can ask for a fixture just by naming it as an argument, e.g.
+``def test_x(fake_pusht, fake_dino): ...``.
+
+For K-WM: the same fixtures let K-WM's tests run its model on real Push-T
+frames on CPU. ``FakeDino`` has 8-dim tokens, so a test model built from it
+uses ``visual_dim=8`` (see TINY_MODEL in tests/test_pipeline.py).
 """
 
 from __future__ import annotations
@@ -17,32 +25,42 @@ import pytest
 import torch
 from torch import nn
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]  # the repository root (tests/ is one level down)
 
 
 class FakeDino(nn.Module):
-    """Stands in for DINOv2: 14 px patches, mean colour per patch -> num_features dims."""
+    """Stands in for DINOv2: 14 px patches, mean colour per patch -> num_features dims.
+
+    Has the two things ``DinoV2Encoder`` uses from the real backbone: the
+    attributes ``patch_size`` / ``num_features`` and ``forward_features``
+    returning ``{"x_norm_patchtokens": (n, patches, num_features)}``.
+    """
 
     patch_size = 14
     num_features = 8
 
     def __init__(self):
         super().__init__()
-        torch.manual_seed(0)
+        torch.manual_seed(0)  # the same projection every time it is built
         self.proj = nn.Linear(3, self.num_features)
 
     def forward_features(self, x):
+        # (n, 3, 196, 196) -> average each 14 x 14 block -> (n, 3, 14, 14)
+        # -> flatten the grid (n, 3, 196) -> one token per patch (n, 196, 3).
         p = nn.functional.avg_pool2d(x, self.patch_size).flatten(2).transpose(1, 2)
         return {"x_norm_patchtokens": self.proj(p)}
 
 
 @pytest.fixture
 def fake_dino(monkeypatch):
+    """Make ``torch.hub.load`` return a FakeDino for the duration of one test (no download)."""
+    # monkeypatch undoes the change automatically when the test ends.
     monkeypatch.setattr(torch.hub, "load", lambda *a, **k: FakeDino())
     return FakeDino
 
 
 def write_video(path: Path, frames: np.ndarray, fps: int = 10) -> None:
+    """Write (T, H, W, 3) uint8 frames to an mp4, as pusht_noise stores episodes."""
     import av
 
     with av.open(str(path), "w") as out:
@@ -52,7 +70,7 @@ def write_video(path: Path, frames: np.ndarray, fps: int = 10) -> None:
         for f in frames:
             for packet in stream.encode(av.VideoFrame.from_ndarray(f, format="rgb24")):
                 out.mux(packet)
-        for packet in stream.encode():
+        for packet in stream.encode():  # flush frames still buffered in the encoder
             out.mux(packet)
 
 
@@ -71,6 +89,7 @@ def make_fake_pusht(root: Path, episodes: dict[str, int], length: int = 40, seed
         for i in range(n):
             init = np.array([rng.uniform(150, 350), rng.uniform(150, 350), 256, 300, rng.uniform(0, 6.28), 0, 0])
             a = rng.normal(0, 0.2, size=(length, 2))  # dataset units (pixels / 100)
+            # length - 1 actions give `length` frames; the last action is stored but never executed.
             obs, st = env.rollout(i, init, a[:-1])
             states[i], vels[i], acts[i] = st[:, :5], st[:, 5:], a * 100  # rel_actions are in pixels
             write_video(d / "obses" / f"episode_{i:03d}.mp4", obs["visual"])
@@ -84,4 +103,5 @@ def make_fake_pusht(root: Path, episodes: dict[str, int], length: int = 40, seed
 
 @pytest.fixture(scope="session")
 def fake_pusht(tmp_path_factory) -> Path:
+    """A fake pusht_noise with 3 train and 2 val episodes of 40 steps, made once per test session."""
     return make_fake_pusht(tmp_path_factory.mktemp("pusht_noise"), {"train": 3, "val": 2})

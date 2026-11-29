@@ -2,6 +2,12 @@
 
 Everything runs on CPU with a tiny model and a stand-in for DINOv2, so no
 weights are downloaded.
+
+These tests double as worked examples of the model's shapes and contracts.
+For K-WM, tests/test_kwm_components.py is the matching (still empty) file:
+the same kinds of checks apply there, such as shapes, that permuting a
+set's tokens permutes the outputs the same way, and that information only flows
+where the method says it may (here: frame-causality; there: F never sees O).
 """
 
 from __future__ import annotations
@@ -31,21 +37,27 @@ from kwm.models.dino_wm.predictor import ViTPredictor, frame_causal_mask
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# A DINO-WM small enough to run in milliseconds: 4 patches of 8 dims, 3-dim
+# embeddings, so tokens are 8 + 3 + 3 = 14 wide. history and frameskip stay at
+# their Push-T values so the shapes of time and actions are realistic.
 TINY = dict(n_patches=4, visual_dim=8, action_dim=2, frameskip=5, proprio_dim=4, action_emb_dim=3,
             proprio_emb_dim=3, history=3, depth=2, heads=2, dim_head=4, mlp_dim=16, dropout=0.0)
 
 
 def tiny_model(seed: int = 0, **overrides) -> DinoWM:
+    """A TINY DinoWM in eval mode, with seeded random weights and no encoder."""
     torch.manual_seed(seed)
     return DinoWM(DinoWMConfig(**{**TINY, **overrides}), load_encoder=False).eval()
 
 
 def random_obs(model: DinoWM, b: int, t: int) -> dict[str, torch.Tensor]:
+    """Random *cached-token* observations: visual (b, t, P, visual_dim), proprio (b, t, proprio_dim)."""
     c = model.cfg
     return {"visual": torch.randn(b, t, c.n_patches, c.visual_dim), "proprio": torch.randn(b, t, c.proprio_dim)}
 
 
 def random_act(model: DinoWM, b: int, t: int) -> torch.Tensor:
+    """Random normalized model actions (b, t, frameskip * action_dim)."""
     return torch.randn(b, t, model.cfg.model_action_dim)
 
 
@@ -53,6 +65,7 @@ def random_act(model: DinoWM, b: int, t: int) -> torch.Tensor:
 
 
 def test_mask_is_block_lower_triangular():
+    """Each frame sees itself and earlier frames, never later ones."""
     m = frame_causal_mask(n_patches=2, n_frames=3)
     expected = torch.tensor(
         [[1, 1, 0, 0, 0, 0],
@@ -67,9 +80,10 @@ def test_mask_is_block_lower_triangular():
 
 
 def test_predictor_is_causal_over_frames():
+    """Changing frame 2 must leave the outputs of frames 0 and 1 untouched."""
     torch.manual_seed(0)
     pred = ViTPredictor(num_patches=4, num_frames=3, dim=12, depth=2, heads=2, mlp_dim=16, dim_head=4).eval()
-    x = torch.randn(2, 12, 12)
+    x = torch.randn(2, 12, 12)  # (b, 3 frames x 4 patches, dim 12)
     y = pred(x)
     x2 = x.clone()
     x2[:, 8:] += torch.randn(2, 4, 12)  # change only frame 2 (a constant shift would vanish in LayerNorm)
@@ -89,6 +103,7 @@ def test_full_size_predictor_matches_paper_parameter_count():
 
 
 def test_embedding_is_per_step_linear():
+    """With tubelet_size 1 the Conv1d embedding is x @ W.T + b at every step."""
     emb = ProprioceptiveEmbedding(in_chans=10, emb_dim=10)
     x = torch.randn(3, 4, 10)
     y = emb(x)
@@ -100,6 +115,7 @@ def test_embedding_is_per_step_linear():
 
 
 def test_encode_layout():
+    """Tokens are [visual | proprio emb | action emb], with the embeddings copied onto every patch."""
     model = tiny_model()
     obs, act = random_obs(model, 2, 3), random_act(model, 2, 3)
     z = model.encode(obs, act)
@@ -113,6 +129,7 @@ def test_encode_layout():
 
 
 def test_loss_ignores_action_dims_and_trains_the_right_parts():
+    """z_loss equals a hand-computed MSE without the action dims, and reaches all three trained modules."""
     model = tiny_model().train()
     batch = {"obs": random_obs(model, 2, 4), "action": random_act(model, 2, 4)}
     loss, parts = model.loss(batch)
@@ -131,6 +148,7 @@ def test_loss_ignores_action_dims_and_trains_the_right_parts():
 
 
 def test_loss_does_not_depend_on_last_action():
+    """The last frame is only a target, so its action cannot affect the loss."""
     model = tiny_model()
     batch = {"obs": random_obs(model, 2, 4), "action": random_act(model, 2, 4)}
     a2 = batch["action"].clone()
@@ -139,6 +157,7 @@ def test_loss_does_not_depend_on_last_action():
 
 
 def test_rollout_matches_interface_steps():
+    """DINO-WM's own rollout and init_belief + 5 x predict + decode give the same final frame."""
     model = tiny_model()
     obs_0, act = random_obs(model, 2, 1), random_act(model, 2, 5)
     z_obs, z = model.rollout(obs_0, act)
@@ -154,6 +173,7 @@ def test_rollout_matches_interface_steps():
 
 
 def test_correct_replaces_last_frame():
+    """correct keeps earlier frames and swaps in the real observation for the last one."""
     model = tiny_model()
     belief = model.predict(model.init_belief(random_obs(model, 2, 2)), random_act(model, 2, 1)[:, 0])
     obs = random_obs(model, 2, 1)
@@ -163,6 +183,7 @@ def test_correct_replaces_last_frame():
 
 
 def test_rejects_wrong_patch_count():
+    """Tokens with the wrong number of patches (e.g. 256-patch K-WM features) are refused."""
     model = tiny_model()
     obs = random_obs(model, 1, 1)
     obs["visual"] = torch.randn(1, 1, 5, 8)
@@ -174,7 +195,10 @@ def test_rejects_wrong_patch_count():
 
 
 class FakeDino(nn.Module):
-    """Stands in for DINOv2: 14 px patches, mean colour per patch -> num_features dims."""
+    """Stands in for DINOv2: 14 px patches, mean colour per patch -> num_features dims.
+
+    Same idea as conftest.FakeDino (without the fixed seed).
+    """
 
     patch_size = 14
     num_features = 8
@@ -189,6 +213,7 @@ class FakeDino(nn.Module):
 
 
 def test_encoder_uses_dino_wm_resize_and_stays_frozen():
+    """224 px frames become 196 px (196 patches), pixels lie in [-1, 1], and train() cannot unfreeze it."""
     enc = DinoV2Encoder(backbone=FakeDino())
     assert enc.encoder_image_size == 196 and enc.n_patches == 196
     frames = torch.randint(0, 256, (2, 240, 320, 3), dtype=torch.uint8)
@@ -202,6 +227,7 @@ def test_encoder_uses_dino_wm_resize_and_stays_frozen():
 
 
 def test_model_encodes_images_with_encoder():
+    """Raw images go through the encoder, and the encoder is left out of what gets saved."""
     torch.manual_seed(0)
     cfg = DinoWMConfig(**{**TINY, "n_patches": 196})
     model = DinoWM(cfg, encoder=DinoV2Encoder(backbone=FakeDino())).eval()
@@ -214,6 +240,7 @@ def test_model_encodes_images_with_encoder():
 
 
 def test_objective_last_is_mse_plus_alpha_proprio():
+    """Cost = visual MSE (here 1) + alpha * proprio MSE (here 4), on the last frame only."""
     pred = {"visual": torch.zeros(3, 6, 4, 8), "proprio": torch.zeros(3, 6, 3)}
     goal = {"visual": torch.ones(3, 1, 4, 8), "proprio": 2 * torch.ones(3, 1, 3)}
     assert torch.allclose(objective_last(pred, goal, alpha=1.0), torch.full((3,), 1.0 + 4.0))
@@ -221,6 +248,7 @@ def test_objective_last_is_mse_plus_alpha_proprio():
 
 
 def test_cem_finds_actions_that_reach_an_imagined_goal():
+    """Make a goal the model can reach, then check CEM lowers the cost and is reproducible with a seed."""
     model = tiny_model()
     obs_0 = random_obs(model, 2, 1)
     true_act = random_act(model, 2, 5)
@@ -247,6 +275,7 @@ def test_cem_finds_actions_that_reach_an_imagined_goal():
 
 
 def test_cem_early_stop_and_warm_start():
+    """A warm start shorter than the horizon is accepted, and early_stop returning True ends after one iteration."""
     model = tiny_model()
     obs = random_obs(model, 1, 1)
     calls = []
@@ -274,6 +303,7 @@ class ToyEnv:
 
 
 def test_mpc_stops_on_success_and_respects_cap():
+    """MPC stops as soon as everything succeeds, and stops at max_replans otherwise."""
     model = tiny_model()
     cfg = CEMConfig(num_samples=8, topk=2, opt_steps=1)
     obs = random_obs(model, 2, 1)
@@ -306,8 +336,11 @@ def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
     }
     for mod, cls in classes.items():
         setattr(fake[mod], cls.__name__, cls)
+    # Register the fake package so pickle can record "models.vit.ViTPredictor" etc.
     sys.modules.update(fake)
     try:
+        # Swap each module's class for the fake-package class, the way a
+        # module built inside DINO-WM's repo would look when pickled.
         def recast(module, cls):
             module.__class__ = cls
             return module
@@ -322,10 +355,11 @@ def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
         path = tmp_path / "model_latest.pth"
         torch.save(payload, path)
     finally:
+        # Remove the package again: loading must now work without DINO-WM's code.
         for name in fake:
             sys.modules.pop(name, None)
 
-    dst = tiny_model(seed=2)
+    dst = tiny_model(seed=2)  # different random weights, so a successful copy is visible
     assert not torch.equal(dst.predictor.pos_embedding, src.predictor.pos_embedding)
     assert load_released_checkpoint(dst, path) == 7
     for a, b in zip(src.state_dict().values(), dst.state_dict().values()):
@@ -333,6 +367,7 @@ def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
 
 
 def test_config_builds_the_push_t_model():
+    """The YAML configs produce DINO-WM's Push-T sizes (196 patches, 404-wide tokens, depth 6, ...)."""
     data = OmegaConf.load(ROOT / "configs/data/pusht_dinov2.yaml")
     model_cfg = OmegaConf.load(ROOT / "configs/model/dino_wm.yaml")
     cfg = OmegaConf.to_container(OmegaConf.merge({"data": data, "model": model_cfg}), resolve=True)["model"]
@@ -412,6 +447,7 @@ def test_chunked_cem_gives_the_same_plan(chunk):
 
 
 def test_fused_attention_matches_and_loads_the_same_weights():
+    """fused_attention=True gives the same outputs from the same state dict, also on partial histories."""
     plain = tiny_model(seed=3)
     fused = tiny_model(seed=4, fused_attention=True)
     fused.load_state_dict(plain.state_dict(), strict=True)  # no new parameters or buffers
@@ -426,6 +462,7 @@ def test_fused_attention_matches_and_loads_the_same_weights():
 
 
 def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
+    """Only DINOv2's "xFormers is not available" warning is hidden; other warnings still show."""
     import warnings
 
     from .conftest import FakeDino
