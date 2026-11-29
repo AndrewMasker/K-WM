@@ -222,6 +222,37 @@ def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
     assert "open_loop" in res and "mpc" not in res  # only the requested mode ran
 
 
+def test_viz_suite_writes_video_for_one_goal(fake_pusht, fake_dino, tmp_path):
+    """suite=viz plans one goal in both modes and writes a readable mp4 and a PNG for each."""
+    import av
+    import cv2
+
+    from kwm.eval import evaluate
+    from kwm.suites.suites import setup_goals
+
+    cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=viz", f"data.root={fake_pusht}", "suite.goal_index=1",
+                               "suite.modes=[open_loop,mpc]", "suite.max_replans=2", "suite.hold_seconds=0.5",
+                               f"results_dir={tmp_path}", "device=cpu", *TINY_MODEL, *TINY_CEM])
+    assert cfg.suite.name == "viz" and cfg.suite.env.goal_horizon == 5  # plan.yaml's settings are inherited
+    res = evaluate(cfg)
+    assert res["goal_index"] == 1
+    for mode in ("open_loop", "mpc"):
+        r = res[mode]
+        with av.open(r["video"]) as f:                     # the video decodes, at the expected size and length
+            frames = list(f.decode(video=0))
+        assert (frames[0].width, frames[0].height) == (2 * 2 * 224, 2 * 224 + 40)  # two panels, scale 2, header
+        assert len(frames) == r["env_steps"] + 1 + 5       # start + every env step + 0.5 s held at 10 fps
+        assert cv2.imread(r["image"]).shape == (2 * 224 + 40, 3 * 2 * 224, 3)    # start | final | goal
+    assert res["open_loop"]["env_steps"] == 25             # one 5-chunk plan of 5 env steps each
+    assert res["mpc"]["env_steps"] == 25 * res["mpc"]["replans"]
+
+    # goal_index=1 is goal 1 of the plan suite's set: same start state as sampling all of them.
+    model_cfg = OmegaConf.create({"frameskip": 5})
+    one = setup_goals(cfg, type("M", (), {"cfg": model_cfg})(), torch.device("cpu"), n=2, keep=[1])
+    both = setup_goals(cfg, type("M", (), {"cfg": model_cfg})(), torch.device("cpu"), n=3)
+    assert np.allclose(one.init_states[0], both.init_states[1]) and one.seeds[0] == both.seeds[1]
+
+
 def test_configs_compose_with_dino_wm_defaults():
     """experiment=dino_wm_pusht yields DINO-WM's planner, model and suite settings; the schema rejects bad types."""
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan"])            # no overrides: the real defaults

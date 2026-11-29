@@ -14,6 +14,7 @@ not (see the note in kwm/train.py).
 from kwm.registry import register_model
 
 import kwm.suites.suites  # noqa: F401,E402  (registers the eval suites)
+import kwm.suites.viz  # noqa: F401,E402  (registers the viz suite)
 
 
 @register_model("dino_wm")

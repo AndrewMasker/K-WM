@@ -145,6 +145,15 @@ uv run python -m kwm.eval experiment=dino_wm_pusht suite=plan \
 
 This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`. The paper reports 0.86 open-loop and 0.90 MPC (Table 8). To match DINO-WM's own setup exactly, add `suite.max_replans=null suite.sim_early_stop=true`. That removes the replan cap and turns on DINO-WM's simulator early stop, which is off by default because it uses ground truth. Use `suite.modes=[open_loop]` to run open-loop only.
 
+**Watching one goal.** `suite=viz` plans a single goal and saves it as a video, instead of scoring all 50:
+
+```bash
+uv run python -m kwm.eval experiment=dino_wm_pusht suite=viz suite.goal_index=7 \
+    model.checkpoint=checkpoints/pusht/model_latest.pth
+```
+
+It uses the plan suite's seed, goal sampling, planner and success test, so `goal_index=i` is goal i of the 50. For each mode in `suite.modes` (open-loop by default; `suite.modes=[open_loop,mpc]` for both) it writes an mp4 of the executed episode beside the goal image, with the step, replan and outcome in a header, and a PNG of the start, final and goal frames. Both go in `results/` next to the JSON. One goal is a fiftieth of the plan suite's planning, so it is quick on a GPU.
+
 **GPU memory.** DINO-WM scores all 300 candidates at once, and the predictor's attention over 3 Ã— 196 tokens then needs about 22 MB per candidate per layer for the attention matrix alone, more than a 16 GB GPU holds. The planner therefore scores candidates `planner.chunk_size=100` at a time (the plans are the same, only speed and peak memory change; `null` is DINO-WM's all-at-once). If it still runs out of memory, lower it, e.g. `planner.chunk_size=50`. `model.fused_attention=true` switches the predictor to PyTorch's fused attention kernel, which uses less memory and loads the same checkpoint; its outputs match the default path up to float rounding.
 
 **4. Retrain DINO-WM** (optional), from video as DINO-WM does:
@@ -175,6 +184,7 @@ Each frame costs 150 KB at float16. The full dataset is 18,500 episodes of 100â€
 | Token cache | `kwm/data/cache.py` | new |
 | Train loop | `kwm/train.py` | `train.py` (optimizers and loss only) |
 | Plan suite: goals, open-loop, MPC | `kwm/suites/suites.py` | `plan.py`, `planning/evaluator.py`, `planning/mpc.py` |
+| Viz suite: one goal as a video | `kwm/suites/viz.py` | new |
 | Eval entry point and run folders | `kwm/eval.py`, `kwm/runs.py` | new |
 | Model and planner registry | `kwm/registry.py`, `kwm/components.py` | new |
 
