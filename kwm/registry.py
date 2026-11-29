@@ -35,9 +35,9 @@ SUITES: dict[str, Callable[..., dict]] = {}
 def _register(table: dict, name: str):
     """A decorator that stores the decorated function in ``table[name]``; registering a name twice is an error."""
     def wrap(fn):
-        if name in table:
+        if name in table:  # two components claiming one name is a bug
             raise KeyError(f"{name!r} is already registered")
-        table[name] = fn
+        table[name] = fn  # store the builder
         return fn
 
     return wrap
@@ -57,7 +57,7 @@ def _lookup(table: dict, kind: str, name: str):
     """``table[name]``, after making sure every registering module has been imported."""
     import kwm.components  # noqa: F401  (fills the tables)
 
-    if name not in table:
+    if name not in table:  # unknown name: list the valid ones in the error
         raise KeyError(f"no {kind} named {name!r}; registered: {sorted(table)}")
     return table[name]
 
