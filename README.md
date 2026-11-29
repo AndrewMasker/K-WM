@@ -24,7 +24,7 @@ The K-WM model files are still scaffolding: each holds only a one-line docstring
 
 ```
 kwm/
-  registry.py  types.py  components.py  runs.py
+  registry.py  types.py  components.py  runs.py  progress.py (console status lines)
   train.py  eval.py  compare.py
   config/        schema.py: typed top-level config schemas and validation
   data/          datasets.py, spec.py, targets.py, pca.py, cache.py

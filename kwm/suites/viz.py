@@ -39,6 +39,7 @@ import cv2
 import numpy as np
 import torch
 
+from kwm.progress import log, stage
 from kwm.registry import register_suite
 from kwm.suites.suites import cem_config, out_stem, run_mode, save_episodes, setup_goals
 
@@ -72,15 +73,17 @@ def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
 
         episode = save_episodes(out_dir, cfg, g, runner, m, mode, [i], model.cfg.frameskip)[0]
         stem = out_dir / f"goal{i:02d}_{mode}"
-        video = write_video(stem.with_suffix(".mp4"), frames, goal, mode, success, dist, per_replan,
-                            fps=s.fps, scale=s.scale, hold_seconds=s.hold_seconds)
-        image = write_summary(stem.with_suffix(".png"), frames[0], frames[-1], goal, success, dist, scale=s.scale)
+        with stage(f"[viz] {mode}: writing a {len(frames)}-frame video and summary image"):
+            video = write_video(stem.with_suffix(".mp4"), frames, goal, mode, success, dist, per_replan,
+                                fps=s.fps, scale=s.scale, hold_seconds=s.hold_seconds)
+            image = write_summary(stem.with_suffix(".png"), frames[0], frames[-1], goal, success, dist, scale=s.scale)
         res = {"success": success, "state_dist": dist, "env_steps": len(frames) - 1,
                "video": str(video), "image": str(image), "episode": episode}
         if mode == "mpc":
             res["replans"] = int(m["replans"])
         results[mode] = res
-        print(f"goal {i} {mode}: {'success' if success else 'fail'} (state dist {dist:.1f}) -> {video}")
+        log(f"[viz] goal {i} {mode}: {'SUCCESS' if success else 'FAIL'} (state dist {dist:.1f})")
+        log(f"[viz]   video   {video}\n[viz]   image   {image}\n[viz]   episode {episode}")
     return results
 
 
