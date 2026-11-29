@@ -68,7 +68,7 @@ def to_device(x: Any, device: torch.device) -> Any:
     return x
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batches: int | None) -> dict[str, float]:
     """Average each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix."""
     model.eval()                                            # dropout off

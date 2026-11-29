@@ -18,6 +18,7 @@ Why separate from ``cfg.model``:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any
 
 import torch
@@ -33,14 +34,15 @@ COMPILE_MODES = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-
 class ResolvedPerf:
     """Concrete, device-resolved performance settings active for a run (no ``"auto"`` left)."""
 
-    precision: str                    # "bf16" | "tf32" | "fp32"
-    attention: str                    # "flex" | "sdpa" | "explicit"
-    compile: bool                     # whether torch.compile is enabled
-    compile_mode: str                 # passed to Module.compile(mode=...)
-    fused_optimizer: bool             # whether AdamW uses fused=True
-    amp: dict[str, Any]               # kwargs for torch.autocast(**perf.amp)
+    precision: str                         # "bf16" | "tf32" | "fp32"
+    attention: str                         # "flex" | "sdpa" | "explicit"
+    compile: bool                          # whether torch.compile is enabled
+    compile_mode: str                      # passed to Module.compile(mode=...)
+    fused_optimizer: bool                  # whether AdamW uses fused=True
+    amp: dict[str, Any]                    # kwargs for torch.autocast(**perf.amp)
     rollout_batch_size: int | None = None  # eval only: max candidates per rollout forward pass
     batch_goals: bool = True               # eval only: pack multiple goals into one rollout batch
+    kv_cache: bool = True                  # eval only: reuse prefix K/V in rollout and trim final layer
 
 
 def flex_attention_available() -> bool:
@@ -117,6 +119,10 @@ def resolve_perf(perf_cfg: Any, device: torch.device) -> ResolvedPerf:
 
     # Compile on CUDA by default; leave off on CPU so tests and laptop runs skip C++ Inductor startup.
     use_compile = _resolve_toggle(compile_raw, "compile", auto_value=(device.type == "cuda"))
+    if use_compile:
+        # Triton 3.9 warns when TRITON_DEFAULT_FP_FUSION is unset (default changes in 3.10).
+        # Keep FMA fusion enabled for speed unless the user explicitly set the env var.
+        os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
     # FlexAttention fuses block-causal masks into a Triton kernel when compiled on CUDA;
     # without compilation (or on CPU) SDPA is faster and avoids unfused fallback overhead.
@@ -129,7 +135,7 @@ def resolve_perf(perf_cfg: Any, device: torch.device) -> ResolvedPerf:
     else:
         attention = attention_raw
 
-    # TrainPerfSettings has fused_optimizer; EvalPerfSettings has rollout_batch_size and batch_goals.
+    # TrainPerfSettings has fused_optimizer; EvalPerfSettings has rollout_batch_size, batch_goals and kv_cache.
     fused_raw = perf_cfg["fused_optimizer"] if "fused_optimizer" in perf_cfg else "off"
     fused_optimizer = _resolve_toggle(fused_raw, "fused_optimizer", auto_value=(device.type == "cuda"))
 
@@ -137,6 +143,7 @@ def resolve_perf(perf_cfg: Any, device: torch.device) -> ResolvedPerf:
     if rollout_batch_size is not None and rollout_batch_size < 1:
         raise ValueError(f"perf.rollout_batch_size must be >= 1 or null, got {rollout_batch_size}")
     batch_goals = bool(perf_cfg["batch_goals"]) if "batch_goals" in perf_cfg else True
+    kv_cache = bool(perf_cfg["kv_cache"]) if "kv_cache" in perf_cfg else True
 
     return ResolvedPerf(
         precision=precision,
@@ -147,6 +154,7 @@ def resolve_perf(perf_cfg: Any, device: torch.device) -> ResolvedPerf:
         amp=amp,
         rollout_batch_size=rollout_batch_size,
         batch_goals=batch_goals,
+        kv_cache=kv_cache,
     )
 
 
@@ -154,9 +162,10 @@ def apply_perf(model: nn.Module, perf: ResolvedPerf) -> None:
     """Apply resolved runtime settings to ``model`` via its optional ``configure_perf`` hook.
 
     Models that implement ``configure_perf(perf)`` (e.g. ``DinoWM``) switch
-    their attention backend, record ``fused_optimizer``, and compile only their
-    hot dynamics modules in-place so checkpoint ``state_dict`` keys stay clean.
-    Models without the hook still get in-place ``model.compile(...)`` when asked.
+    their attention backend, record ``fused_optimizer`` / ``kv_cache``, and
+    compile only their hot dynamics modules in-place so checkpoint
+    ``state_dict`` keys stay clean. Models without the hook still get in-place
+    ``model.compile(...)`` when asked.
     """
     hook = getattr(model, "configure_perf", None)
     if hook is not None:
@@ -178,6 +187,7 @@ def format_perf(perf: ResolvedPerf, include_train: bool = False, include_eval: b
         rbs = "all" if perf.rollout_batch_size is None else str(perf.rollout_batch_size)
         parts.append(f"rollout_batch_size={rbs}")
         parts.append(f"batch_goals={'on' if perf.batch_goals else 'off'}")
+        parts.append(f"kv_cache={'on' if perf.kv_cache else 'off'}")
     return ", ".join(parts)
 
 
@@ -190,4 +200,5 @@ def perf_summary_dict(perf: ResolvedPerf) -> dict[str, Any]:
         "compile_mode": perf.compile_mode,
         "rollout_batch_size": perf.rollout_batch_size,
         "batch_goals": perf.batch_goals,
+        "kv_cache": perf.kv_cache,
     }

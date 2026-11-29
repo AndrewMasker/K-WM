@@ -35,7 +35,7 @@ from kwm.data.pusht import preprocess_frames
 from kwm.models.dino_wm.encoder import DinoV2Encoder
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, episodes: int | None = None,
                 batch_size: int = 256, device: str = "cpu", splits=("train", "val")) -> int:
     """Encode every frame of every episode. Skips episodes already cached. Returns the number written.

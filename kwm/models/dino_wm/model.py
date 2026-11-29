@@ -137,13 +137,14 @@ class DinoWM(nn.Module):
     """
 
     def __init__(self, cfg: DinoWMConfig | None = None, encoder: nn.Module | None = None,
-                 load_encoder: bool | None = None, attention: str = "sdpa"):
+                 load_encoder: bool | None = None, attention: str = "sdpa", kv_cache: bool = True):
         """Build the four submodules from ``cfg`` (see the class docstring for the arguments)."""
         super().__init__()
         # `cfg or DinoWMConfig()`: use the defaults when no config is given. Stored
         # on self so every method can read the sizes.
         self.cfg = cfg = cfg or DinoWMConfig()
         self._fused_optimizer = False                                    # toggled by configure_perf()
+        self._kv_cache = kv_cache                                        # prefix KV cache + last-layer trim in rollout()
         # The encoder is optional: with cached tokens it is never needed, and
         # loading it pulls DINOv2 from torch.hub.
         if load_encoder is None:                                         # not given: the config decides
@@ -170,9 +171,10 @@ class DinoWM(nn.Module):
         )
 
     def configure_perf(self, perf: Any) -> None:
-        """Apply resolved runtime perf settings (attention backend, fused AdamW, predictor compile)."""
+        """Apply resolved runtime perf settings (attention backend, fused AdamW, KV cache, predictor compile)."""
         self.predictor.set_attention(perf.attention)
         self._fused_optimizer = bool(perf.fused_optimizer)
+        self._kv_cache = bool(getattr(perf, "kv_cache", True))
         if perf.compile:
             # Compile only the hot transformer stack in-place (leaves state_dict keys clean and
             # avoids compiling the frozen DINOv2 encoder or rollout's Python loop).
@@ -291,6 +293,13 @@ class DinoWM(nn.Module):
         # (b, t, P, D) -> (b, t * P, D), frame 0's patches first. Then back.
         return self.predictor(z.reshape(b, t * p, d)).reshape(b, t, p, d)
 
+    def _predict_next(self, z: torch.Tensor) -> torch.Tensor:
+        """Predict the single next frame ``(b, 1, P, D)`` from ``z`` ``(b, t, P, D)``, trimming the final layer when enabled."""
+        b, t, p, d = z.shape
+        if self._kv_cache:
+            return self.predictor.forward_last(z.reshape(b, t * p, d)).reshape(b, 1, p, d)
+        return self.predict_z(z)[:, -1:]
+
     def rollout(self, obs_0: Mapping[str, torch.Tensor], act: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """Open-loop imagination, exactly as visual_world_model.py:289-314.
 
@@ -305,11 +314,11 @@ class DinoWM(nn.Module):
         Walk-through for n = 1, 5 actions a0..a4 (planning)::
 
             z = [f0 + a0]                                  encode the start frame with a0
-            t=1: predict from [f0+a0]          -> f1;  z = [f0+a0, f1+a1]
-            t=2: predict from [f0+a0, f1+a1]   -> f2;  z = [..., f2+a2]
-            t=3: predict from last 3 frames    -> f3;  z = [..., f3+a3]
-            t=4: predict from last 3 frames    -> f4;  z = [..., f4+a4]
-            final: predict from last 3 frames  -> f5;  z = [..., f5]       f5 has no action yet
+            t=1: predict from [f0+a0]          -> f1;  z = [f0+a0, f1+a1]   (KV cache: f0)
+            t=2: predict from [f0+a0, f1+a1]   -> f2;  z = [..., f2+a2]     (KV cache: f0..f1)
+            t=3: predict from last 3 frames    -> f3;  z = [..., f3+a3]     (KV cache: f0..f2, then freed)
+            t=4: predict from last 3 frames    -> f4;  z = [..., f4+a4]     (last-layer query trim)
+            final: predict from last 3 frames  -> f5;  z = [..., f5]        (last-layer query trim)
             returns features of f0..f5 (6 frames); the planner's cost uses f5
 
         Returns:
@@ -318,17 +327,37 @@ class DinoWM(nn.Module):
         """
         n = obs_0["visual"].shape[1]          # how many real frames the rollout starts from (1 when planning)
         z = self.encode(obs_0, act[:, :n])    # (b, n, P, 404): the real frames with their actions
-        for t in range(n, act.shape[1]):      # one imagined frame per remaining action
-            # Predict from at most the last `history` frames, keep only the
-            # newest output frame ([:, -1:] keeps the time axis, size 1).
-            z_new = self.predict_z(z[:, -self.cfg.history :])[:, -1:]
-            # The predicted action slot is junk; overwrite it with the action
-            # that will be taken from this imagined frame.
-            z_new = self.replace_actions_from_z(z_new, act[:, t : t + 1])
+        b, _, p, d = z.shape
+        h = self.cfg.history
+        total_steps = act.shape[1] - n + 1    # number of next-frame predictions to make
+        # Prefix KV caching only pays off when starting below `history` frames (and at least 2 steps run),
+        # since earlier frames stay in the exact same pos_embedding slots until the sliding window shifts.
+        use_kv = self._kv_cache and n < h and total_steps > 1
+        kv_cache = None                       # per-layer (k, v) cache while cur_len <= history
+        cached_len = 0                        # how many prefix frames are currently in kv_cache
+
+        for step in range(total_steps):       # step 0..total_steps-2 also attach the next action
+            cur_len = z.shape[1]
+            if use_kv and cur_len <= h:
+                # Feed only the new frame(s) beyond cached_len; drop the cache once cur_len reaches h
+                # (the next step slides the window, shifting pos_embedding slots).
+                x_new = z[:, cached_len:].reshape(b, (cur_len - cached_len) * p, d)
+                keep_kv = cur_len < h and step < total_steps - 1
+                out = self.predictor.forward_cached(x_new, frame_offset=cached_len, kv_cache=kv_cache,
+                                                    return_kv=keep_kv)
+                if keep_kv:
+                    out, kv_cache = out
+                else:
+                    kv_cache = None           # free KV cache VRAM before sliding-window steps
+                cached_len = cur_len
+                z_new = out.reshape(b, 1, p, d)
+            else:
+                # Window has reached full history and shifted: predict from the last `history` frames.
+                z_new = self._predict_next(z[:, -h:])
+            if step < total_steps - 1:        # attach the action that will be taken from this imagined frame
+                t = n + step
+                z_new = self.replace_actions_from_z(z_new, act[:, t : t + 1])
             z = torch.cat([z, z_new], dim=1)  # grow along time; z keeps every frame, not just 3
-        # One more prediction: the frame that follows the last action.
-        z_new = self.predict_z(z[:, -self.cfg.history :])[:, -1:]
-        z = torch.cat([z, z_new], dim=1)      # (b, n + h + 1, P, 404)
         z_obs, _ = self.separate_emb(z)       # drop the action dims, keep visual and proprio
         return z_obs, z
 

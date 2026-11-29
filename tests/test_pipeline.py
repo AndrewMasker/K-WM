@@ -313,7 +313,7 @@ def test_configs_compose_with_dino_wm_defaults():
                                                    "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0}
     assert OmegaConf.to_container(cfg.perf) == {"precision": "auto", "attention": "auto", "compile": "auto",
                                                 "compile_mode": "default", "rollout_batch_size": 300,
-                                                "batch_goals": True}
+                                                "batch_goals": True, "kv_cache": True}
     assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.frameskip == 5
     assert cfg.model.depth == 6 and "fused_attention" not in cfg.model               # moved to cfg.perf.attention
     assert "norm" not in cfg.model                                                   # the old norm group is gone
@@ -323,9 +323,10 @@ def test_configs_compose_with_dino_wm_defaults():
 
     with pytest.raises((HydraException, OmegaConfBaseException)):                     # a non-integer batch size must be rejected
         compose_cfg("train", ["experiment=dino_wm_pusht", "train.batch_size=lots"])  # typed by the schema
-    # Train perf has fused_optimizer and no eval-only rollout_batch_size; eval perf is the reverse.
-    with pytest.raises((HydraException, OmegaConfBaseException)):
-        compose_cfg("train", ["perf.rollout_batch_size=100"])
+    # Train perf has fused_optimizer and no eval-only keys; eval perf is the reverse.
+    for eval_only in ("perf.rollout_batch_size=100", "perf.kv_cache=false"):
+        with pytest.raises((HydraException, OmegaConfBaseException)):
+            compose_cfg("train", [eval_only])
     with pytest.raises((HydraException, OmegaConfBaseException)):
         compose_cfg("eval", ["perf.fused_optimizer=on"])
 
@@ -386,6 +387,8 @@ def test_make_env_rejects_keys_it_would_ignore():
 
 def test_val_batches_null_and_perf_resolution(fake_pusht, tmp_path, monkeypatch):
     """train.val_batches=null is accepted, perf resolves cleanly on CPU, and TF32 resets on fp32."""
+    import os
+
     from kwm.models.dino_wm import DinoWM
     from kwm.perf import apply_perf, configure_precision, resolve_perf
     from kwm.train import train
@@ -412,6 +415,14 @@ def test_val_batches_null_and_perf_resolution(fake_pusht, tmp_path, monkeypatch)
                             "dim_head": 4, "mlp_dim": 16, "fused_attention": True})  # legacy key still accepted
     apply_perf(m, p_on)
     assert all(opt.defaults["fused"] is True for opt in m.configure_optimizers())
+
+    # Compiling defaults TRITON_DEFAULT_FP_FUSION=1 without clobbering an explicit user setting.
+    monkeypatch.delenv("TRITON_DEFAULT_FP_FUSION", raising=False)
+    resolve_perf(compose_cfg("eval", ["perf.compile=on"]).perf, cpu)
+    assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "1"
+    monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "0")
+    resolve_perf(compose_cfg("eval", ["perf.compile=on"]).perf, cpu)
+    assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "0"
 
     # Invalid perf enum values fail loudly.
     for bad in ("perf.precision=fp16", "perf.attention=flash", "perf.compile=yes", "perf.compile_mode=fast"):

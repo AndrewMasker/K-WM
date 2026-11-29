@@ -107,7 +107,8 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
     with open_dict(cfg):
         cfg.out_stem = str(stem)
     # Every suite has the signature (whole eval config, model, device) -> dict of results.
-    with torch.autocast(**perf.amp):                           # bf16 on CUDA when enabled, no-op otherwise
+    # inference_mode disables both autograd and tensor version/view tracking for lower CPU overhead.
+    with torch.inference_mode(), torch.autocast(**perf.amp):   # bf16 on CUDA when enabled, no-op otherwise
         results = get_suite(cfg.suite.name)(cfg, model, device)
     # Record what was evaluated (and which perf settings ran) next to the numbers.
     results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
