@@ -28,14 +28,14 @@ from hydra.core.config_store import ConfigStore
 class TrainSettings:
     """The ``train:`` block of the train config: loop settings shared by every model."""
 
-    epochs: int = 100                 # DINO-WM: 100 epochs
-    steps: Optional[int] = None       # stop after this many optimizer steps (smoke tests)
-    batch_size: int = 32              # DINO-WM: 32
-    num_workers: int = 4  # DataLoader worker processes; 0 = load in the main process
-    device: str = "auto"              # auto = cuda if available
-    log_every: int = 50  # log training metrics every N optimizer steps
-    val_batches: int = 50             # validation batches per epoch; null = all
-    window: Optional[int] = None      # K-WM's training window (unused by DINO-WM)
+    epochs: int = 100             # DINO-WM: 100 epochs
+    steps: Optional[int] = None   # stop after this many optimizer steps (smoke tests)
+    batch_size: int = 32          # DINO-WM: 32
+    num_workers: int = 4          # DataLoader worker processes; 0 = load in the main process
+    device: str = "auto"          # auto = cuda if available
+    log_every: int = 50           # log training metrics every N optimizer steps
+    val_batches: int = 50         # validation batches per epoch; null = all
+    window: Optional[int] = None  # K-WM's training window (unused by DINO-WM)
 
 
 @dataclass
@@ -43,11 +43,11 @@ class TrainSchema:
     """Top level of configs/train.yaml after composition."""
 
     name: str = "default"  # run name: runs/<name>/<time>/
-    seed: int = 0  # passed to seed_everything
-    data: Any = None  # the data group (configs/data/)
-    model: Any = None  # the model group (configs/model/), with norm inside it
-    loss: Any = None  # the loss group (configs/loss/)
-    planner: Any = None  # the planner group (configs/planner/)
+    seed: int = 0          # passed to seed_everything
+    data: Any = None       # the data group (configs/data/)
+    model: Any = None      # the model group (configs/model/), with norm inside it
+    loss: Any = None       # the loss group (configs/loss/)
+    planner: Any = None    # the planner group (configs/planner/)
     train: TrainSettings = field(default_factory=TrainSettings)  # a fresh TrainSettings per config
 
 
@@ -55,22 +55,22 @@ class TrainSchema:
 class EvalSchema:
     """Top level of configs/eval.yaml after composition."""
 
-    name: str = "eval"  # prefix of the results file
-    seed: int = 0  # passed to seed_everything
-    run: Optional[str] = None         # a run folder from kwm.train; its saved config wins
-    checkpoint: str = "last.pt"  # which file in <run>/checkpoints/ to load
+    name: str = "eval"            # prefix of the results file
+    seed: int = 0                 # passed to seed_everything
+    run: Optional[str] = None     # a run folder from kwm.train; its saved config wins
+    checkpoint: str = "last.pt"   # which file in <run>/checkpoints/ to load
     results_dir: str = "results"  # where the results JSON goes
-    device: str = "auto"  # cuda if available
-    data: Any = None  # replaced by the run's data config when run= is given
-    model: Any = None  # replaced by the run's model config when run= is given
-    loss: Any = None  # unused by eval today; present so configs compose
-    planner: Any = None  # the planner the suite uses
-    suite: Any = None  # the suite group (configs/suite/)
-    train: Any = None                 # present in saved run configs
+    device: str = "auto"          # cuda if available
+    data: Any = None              # replaced by the run's data config when run= is given
+    model: Any = None             # replaced by the run's model config when run= is given
+    loss: Any = None              # unused by eval today; present so configs compose
+    planner: Any = None           # the planner the suite uses
+    suite: Any = None             # the suite group (configs/suite/)
+    train: Any = None             # present in saved run configs
 
 
 def register_schemas() -> None:
     """Put the schemas in Hydra's ConfigStore under the names the YAML defaults lists use."""
-    cs = ConfigStore.instance()  # Hydra's global registry of in-code configs
+    cs = ConfigStore.instance()                      # Hydra's global registry of in-code configs
     cs.store(name="train_schema", node=TrainSchema)  # referenced as `- train_schema` in configs/train.yaml
-    cs.store(name="eval_schema", node=EvalSchema)  # referenced as `- eval_schema` in configs/eval.yaml
+    cs.store(name="eval_schema", node=EvalSchema)    # referenced as `- eval_schema` in configs/eval.yaml

@@ -84,11 +84,11 @@ def test_predictor_is_causal_over_frames():
     torch.manual_seed(0)
     # Eval: no dropout, so outputs are deterministic
     pred = ViTPredictor(num_patches=4, num_frames=3, dim=12, depth=2, heads=2, mlp_dim=16, dim_head=4).eval()
-    x = torch.randn(2, 12, 12)  # (b, 3 frames x 4 patches, dim 12)
-    y = pred(x)  # reference outputs
-    x2 = x.clone()  # a copy to perturb
+    x = torch.randn(2, 12, 12)          # (b, 3 frames x 4 patches, dim 12)
+    y = pred(x)                         # reference outputs
+    x2 = x.clone()                      # a copy to perturb
     x2[:, 8:] += torch.randn(2, 4, 12)  # change only frame 2 (a constant shift would vanish in LayerNorm)
-    y2 = pred(x2)  # outputs after changing frame 2 only
+    y2 = pred(x2)                       # outputs after changing frame 2 only
     assert torch.allclose(y[:, :8], y2[:, :8], atol=1e-6), "frames 0 and 1 must not see frame 2"
     assert not torch.allclose(y[:, 8:], y2[:, 8:])  # ...but frame 2's own outputs must change
 
@@ -107,10 +107,10 @@ def test_full_size_predictor_matches_paper_parameter_count():
 def test_embedding_is_per_step_linear():
     """With tubelet_size 1 the Conv1d embedding is x @ W.T + b at every step."""
     emb = ProprioceptiveEmbedding(in_chans=10, emb_dim=10)  # the action-encoder shape
-    x = torch.randn(3, 4, 10)  # (b, t, in_chans)
+    x = torch.randn(3, 4, 10)                               # (b, t, in_chans)
     y = emb(x)
     w, b = emb.patch_embed.weight[:, :, 0], emb.patch_embed.bias  # conv weight (10, 10, 1) -> matrix (10, 10)
-    assert torch.allclose(y, x @ w.T + b, atol=1e-6)  # the conv is exactly a linear layer per step
+    assert torch.allclose(y, x @ w.T + b, atol=1e-6)              # the conv is exactly a linear layer per step
 
 
 # ------------------------------------------------------------------ model
@@ -120,8 +120,8 @@ def test_encode_layout():
     """Tokens are [visual | proprio emb | action emb], with the embeddings copied onto every patch."""
     model = tiny_model()
     obs, act = random_obs(model, 2, 3), random_act(model, 2, 3)
-    z = model.encode(obs, act)  # (b, t, P, 14)
-    assert z.shape == (2, 3, 4, 8 + 3 + 3)  # visual 8 + proprio emb 3 + action emb 3
+    z = model.encode(obs, act)                     # (b, t, P, 14)
+    assert z.shape == (2, 3, 4, 8 + 3 + 3)         # visual 8 + proprio emb 3 + action emb 3
     assert torch.equal(z[..., :8], obs["visual"])  # the visual part is the input tokens, untouched
     # proprio and action embeddings are copied onto every patch
     assert torch.allclose(z[:, :, 0, 8:], z[:, :, 3, 8:])
@@ -164,13 +164,13 @@ def test_rollout_matches_interface_steps():
     model = tiny_model()
     obs_0, act = random_obs(model, 2, 1), random_act(model, 2, 5)
     z_obs, z = model.rollout(obs_0, act)  # DINO-WM's own rollout
-    assert z.shape[1] == 6  # 1 start frame + 4 + 1 final prediction
+    assert z.shape[1] == 6                # 1 start frame + 4 + 1 final prediction
 
     belief = model.init_belief(obs_0)  # the same thing through the interface
     for t in range(5):
         belief = model.predict(belief, act[:, t])  # one imagined step per action
-    assert belief.n_frames == 3  # history is capped
-    out = model.decode(belief)  # features of the last imagined frame
+    assert belief.n_frames == 3                    # history is capped
+    out = model.decode(belief)                     # features of the last imagined frame
     assert torch.allclose(out["visual"], z_obs["visual"][:, -1], atol=1e-5)
     assert torch.allclose(out["proprio"], z_obs["proprio"][:, -1], atol=1e-5)
 
@@ -228,7 +228,7 @@ def test_encoder_uses_dino_wm_resize_and_stays_frozen():
     images = preprocess_frames(frames)
     assert images.shape == (2, 3, 224, 224)
     assert images.min() >= -1 and images.max() <= 1
-    enc.train()  # try to switch it to training mode...
+    enc.train()                       # try to switch it to training mode...
     assert not enc.backbone.training  # ...it must stay in eval mode
     assert all(not p.requires_grad for p in enc.parameters())
     assert enc(images).shape == (2, 196, 8)
@@ -260,7 +260,7 @@ def test_cem_finds_actions_that_reach_an_imagined_goal():
     """Make a goal the model can reach, then check CEM lowers the cost and is reproducible with a seed."""
     model = tiny_model()
     obs_0 = random_obs(model, 2, 1)
-    true_act = random_act(model, 2, 5)  # some actions...
+    true_act = random_act(model, 2, 5)          # some actions...
     goal_z, _ = model.rollout(obs_0, true_act)  # ...and the frame they lead to, which becomes the goal
     # A goal "observation" whose encoding equals the imagined final frame.
     # Proprio goes through the (linear) proprio encoder, so invert it.
@@ -323,7 +323,7 @@ def test_mpc_stops_on_success_and_respects_cap():
     obs = random_obs(model, 2, 1)
 
     env = ToyEnv(model, 2, succeed_after=2)
-    out = plan_mpc(model, env, obs, obs, cfg)  # no cap: runs until success
+    out = plan_mpc(model, env, obs, obs, cfg)       # no cap: runs until success
     assert out["success"].all() and env.calls == 2  # stopped right after the second execution
     assert (out["replans_to_success"] == 2).all()
 
@@ -502,5 +502,5 @@ def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
     monkeypatch.setattr(torch.hub, "load", fake_load)  # no download
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")  # record every warning, even repeats
-        DinoV2Encoder()  # calls the fake torch.hub.load
+        DinoV2Encoder()                  # calls the fake torch.hub.load
     assert [str(w.message) for w in caught] == ["something else"]

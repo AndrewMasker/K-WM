@@ -122,17 +122,17 @@ class DinoWMConfig:
     copies the YAML values into this dataclass.
     """
 
-    n_patches: int = 196          # 14 x 14: see encoder.py for why not 256
-    visual_dim: int = 384         # DINOv2 ViT-S/14 width
-    action_dim: int = 2           # one env action (pusher delta)
-    frameskip: int = 5            # env actions per model step
-    proprio_dim: int = 4          # agent position and velocity
+    n_patches: int = 196   # 14 x 14: see encoder.py for why not 256
+    visual_dim: int = 384  # DINOv2 ViT-S/14 width
+    action_dim: int = 2    # one env action (pusher delta)
+    frameskip: int = 5     # env actions per model step
+    proprio_dim: int = 4   # agent position and velocity
     action_emb_dim: int = 10
     proprio_emb_dim: int = 10
-    history: int = 3              # num_hist
+    history: int = 3  # num_hist
     depth: int = 6
     heads: int = 16
-    dim_head: int = 64            # vit.py default, not dim // heads
+    dim_head: int = 64  # vit.py default, not dim // heads
     mlp_dim: int = 2048
     dropout: float = 0.1
     emb_dropout: float = 0.0
@@ -264,8 +264,8 @@ class DinoWM(nn.Module):
         if "frameskip" not in values and "action_chunk" in cfg:
             # the data config sets action_chunk; DINO-WM calls it frameskip
             values["frameskip"] = cfg["action_chunk"]
-        model = cls(DinoWMConfig(**values), **kwargs)  # cls is DinoWM (or a subclass)
-        if cfg.get("checkpoint"):  # null / missing / "" all mean "random init"
+        model = cls(DinoWMConfig(**values), **kwargs)           # cls is DinoWM (or a subclass)
+        if cfg.get("checkpoint"):                               # null / missing / "" all mean "random init"
             load_released_checkpoint(model, cfg["checkpoint"])  # overwrite the random weights with DINO-WM's
         return model
 
@@ -296,8 +296,8 @@ class DinoWM(nn.Module):
         b, t, P, 384), which are used as they are. Either way the result has
         exactly ``n_patches`` tokens per frame, or this raises.
         """
-        visual = obs["visual"]  # images or tokens; the number of dims tells them apart
-        if visual.dim() == 5:  # raw images: run the frozen encoder
+        visual = obs["visual"]        # images or tokens; the number of dims tells them apart
+        if visual.dim() == 5:         # raw images: run the frozen encoder
             if self.encoder is None:  # built with load_encoder=False
                 raise ValueError("got images but the model has no encoder; pass cached tokens instead")
             b, t = visual.shape[:2]  # batch size and number of frames
@@ -385,9 +385,9 @@ class DinoWM(nn.Module):
             z_obs: {"visual": (b, n + h + 1, P, 384), "proprio": (b, n + h + 1, 10)}
             z:     (b, n + h + 1, P, 404), the raw tokens including action slots
         """
-        n = obs_0["visual"].shape[1]  # how many real frames the rollout starts from (1 when planning)
+        n = obs_0["visual"].shape[1]        # how many real frames the rollout starts from (1 when planning)
         z = self.encode(obs_0, act[:, :n])  # (b, n, P, 404): the real frames with their actions
-        for t in range(n, act.shape[1]):  # one imagined frame per remaining action
+        for t in range(n, act.shape[1]):    # one imagined frame per remaining action
             # Predict from at most the last `history` frames, keep only the
             # newest output frame ([:, -1:] keeps the time axis, size 1).
             z_new = self.predict_z(z[:, -self.cfg.history :])[:, -1:]
@@ -398,7 +398,7 @@ class DinoWM(nn.Module):
         # One more prediction: the frame that follows the last action.
         z_new = self.predict_z(z[:, -self.cfg.history :])[:, -1:]
         z = torch.cat([z, z_new], dim=1)  # (b, n + h + 1, P, 404)
-        z_obs, _ = self.separate_emb(z)  # drop the action dims, keep visual and proprio
+        z_obs, _ = self.separate_emb(z)   # drop the action dims, keep visual and proprio
         return z_obs, z
 
     # ------------------------------------------------- WorldModel interface
@@ -414,7 +414,7 @@ class DinoWM(nn.Module):
         """
         z_obs = self.encode_obs(obs)  # {"visual": (b, t, P, 384), "proprio": (b, t, 10)}
         z_obs = {k: v[:, -self.cfg.history :] for k, v in z_obs.items()}  # keep at most 3 frames
-        b, t = z_obs["visual"].shape[:2]  # t is now between 1 and history
+        b, t = z_obs["visual"].shape[:2]                                  # t is now between 1 and history
         # No action has been chosen yet, so the action slot is zeros; predict() fills it.
         empty_act = z_obs["visual"].new_zeros(b, t, self.cfg.n_patches, self.cfg.action_emb_dim)
         # Same [visual | proprio | action] layout as encode(), with a blank action slot: (b, t, P, 404).
@@ -460,7 +460,7 @@ class DinoWM(nn.Module):
         through the priced samples.
         """
         z_obs = self.encode_obs(obs)  # the one real frame: (b, 1, P, 384) and (b, 1, 10)
-        z = belief.z.clone()  # keep the caller's belief unchanged
+        z = belief.z.clone()          # keep the caller's belief unchanged
         # Overwrite the visual and proprio parts of the last frame with the real thing.
         z[:, -1, :, self._visual] = z_obs["visual"][:, -1]
         # proprio emb (b, 1, 10) -> (b, 1, P, 10) -> last frame (b, P, 10)
@@ -504,7 +504,7 @@ class DinoWM(nn.Module):
         # Encode all four frames with their actions. With images this runs DINOv2
         # (no gradient); with cached tokens it is just the concatenation.
         z = self.encode(batch["obs"], batch["action"])  # (b, 4, P, 404)
-        if z.shape[1] != h + 1:  # the dataset window must match train_window()
+        if z.shape[1] != h + 1:                         # the dataset window must match train_window()
             raise ValueError(f"loss needs history + 1 = {h + 1} frames, got {z.shape[1]}")
         # Inputs: frames 0..2. Targets: frames 1..3, detached so no gradient
         # flows into the target side (the proprio encoder would otherwise be
@@ -625,7 +625,7 @@ class _StandIn(nn.Module):
         # Pickle can hand state over in a few shapes; normalize to one dict.
         if isinstance(state, tuple) and len(state) == 2 and (state[0] is None or isinstance(state[0], dict)):
             state = {**(state[0] or {}), **(state[1] or {})}  # (dict, slots) from __reduce_ex__
-        if not isinstance(state, dict):  # e.g. an enum or a plain value
+        if not isinstance(state, dict):                       # e.g. an enum or a plain value
             # Not a dict at all (e.g. an enum value): keep it aside, carry no module state.
             self.__dict__["_standin_state"] = state
             state = {}
@@ -710,7 +710,7 @@ def load_released_checkpoint(model: DinoWM, path: str | Path, map_location: str 
     missing = [k for k in CHECKPOINT_MODULES if k not in payload]
     if missing:  # not a DINO-WM checkpoint, or a different format
         raise KeyError(f"checkpoint {path} has no {missing}; keys are {sorted(payload)}")
-    for key in CHECKPOINT_MODULES:  # "predictor", "action_encoder", "proprio_encoder"
-        state = payload[key].state_dict()  # the stand-in's tensors, under the original names
+    for key in CHECKPOINT_MODULES:                               # "predictor", "action_encoder", "proprio_encoder"
+        state = payload[key].state_dict()                        # the stand-in's tensors, under the original names
         getattr(model, key).load_state_dict(state, strict=True)  # e.g. model.predictor.load_state_dict(...)
-    return payload.get("epoch")  # None if the checkpoint has no epoch
+    return payload.get("epoch")                                  # None if the checkpoint has no epoch

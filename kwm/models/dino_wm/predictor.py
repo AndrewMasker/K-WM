@@ -100,12 +100,12 @@ class FeedForward(nn.Module):
         # The order of layers matters: the checkpoint names weights by index,
         # e.g. "net.1.weight" and "net.4.weight". GELU and Dropout have no weights.
         self.net = nn.Sequential(
-            nn.LayerNorm(dim),               # net.0: "pre-norm", normalize before the sublayer
-            nn.Linear(dim, hidden_dim),      # net.1: 404 -> 2048 on Push-T
-            nn.GELU(),                       # net.2
-            nn.Dropout(dropout),             # net.3
-            nn.Linear(hidden_dim, dim),      # net.4: 2048 -> 404
-            nn.Dropout(dropout),             # net.5
+            nn.LayerNorm(dim),           # net.0: "pre-norm", normalize before the sublayer
+            nn.Linear(dim, hidden_dim),  # net.1: 404 -> 2048 on Push-T
+            nn.GELU(),                   # net.2
+            nn.Dropout(dropout),         # net.3
+            nn.Linear(hidden_dim, dim),  # net.4: 2048 -> 404
+            nn.Dropout(dropout),         # net.5
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -136,16 +136,16 @@ class Attention(nn.Module):
                  fused: bool = False):
         """Create the q/k/v projection, the output projection and store the mask (see the class docstring)."""
         super().__init__()
-        self.fused = fused  # which of the two forward paths to take
+        self.fused = fused            # which of the two forward paths to take
         inner_dim = dim_head * heads  # 1024 on Push-T
         # lucidrains skips the output projection only when it would be a no-op
         # (one head of exactly the token width). Never the case here.
         project_out = not (heads == 1 and dim_head == dim)
 
-        self.heads = heads  # needed in forward to split the inner width into heads
-        self.scale = dim_head**-0.5  # 1 / sqrt(d_head): keeps the dot products from growing with width
-        self.norm = nn.LayerNorm(dim)  # pre-norm: normalize each token before attending
-        self.attend = nn.Softmax(dim=-1)  # softmax over keys (the last axis)
+        self.heads = heads                  # needed in forward to split the inner width into heads
+        self.scale = dim_head**-0.5         # 1 / sqrt(d_head): keeps the dot products from growing with width
+        self.norm = nn.LayerNorm(dim)       # pre-norm: normalize each token before attending
+        self.attend = nn.Softmax(dim=-1)    # softmax over keys (the last axis)
         self.dropout = nn.Dropout(dropout)  # randomly zeroes attention weights while training
         # One Linear produces queries, keys and values together: dim -> 3 * inner_dim.
         # No bias, as in the original (the checkpoint has no to_qkv.bias).
@@ -169,7 +169,7 @@ class Attention(nn.Module):
             tokens it is allowed to see. The caller adds this to x (residual).
         """
         b, n, _ = x.shape  # n = (frames given) * n_patches; can be fewer than `history` frames
-        x = self.norm(x)  # pre-norm
+        x = self.norm(x)   # pre-norm
         # (b, n, 3 * h * d) split into three (b, n, h * d) tensors.
         q, k, v = self.to_qkv(x).chunk(3, dim=-1)
         # (b, n, h * d) -> (b, h, n, d)
@@ -232,7 +232,7 @@ class Transformer(nn.Module):
             # instead of replacing it. K-WM's P uses the same idea at the level
             # of the whole step ("nothing changes" is the default update).
             x = attn(x) + x
-            x = ff(x) + x  # then the per-token MLP, also residual
+            x = ff(x) + x    # then the per-token MLP, also residual
         return self.norm(x)  # final LayerNorm, as in lucidrains' ViT (its weights are "transformer.norm.*")
 
 
@@ -279,7 +279,7 @@ class ViTPredictor(nn.Module):
         """Build the mask, the positional embedding table and the transformer (see the class docstring for the arguments)."""
         super().__init__()
         self.num_patches = num_patches  # 196
-        self.num_frames = num_frames  # 3: also the size of the positional table in frames
+        self.num_frames = num_frames    # 3: also the size of the positional table in frames
         # Built once at full size (3 * 196 square); Attention slices it when fewer frames are given.
         mask = frame_causal_mask(num_patches, num_frames)
         # torch.randn init, as in the original (no truncated-normal scaling).
@@ -291,11 +291,11 @@ class ViTPredictor(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (b, t * num_patches, dim) with t <= num_frames. Returns the same shape."""
-        n = x.shape[1]  # total tokens = frames given * patches
+        n = x.shape[1]                       # total tokens = frames given * patches
         if n > self.pos_embedding.shape[1]:  # more than history frames: no position vectors left for them
             raise ValueError(f"got {n} tokens, predictor holds at most {self.pos_embedding.shape[1]}")
         # With t < num_frames frames, the first t frames' position vectors are used.
         # So a one-frame rollout start is "history slot 0", the second step slots 0-1, etc.
         x = x + self.pos_embedding[:, :n]
-        x = self.dropout(x)  # emb_dropout (0 on Push-T)
+        x = self.dropout(x)         # emb_dropout (0 on Push-T)
         return self.transformer(x)  # (b, n, dim)

@@ -52,15 +52,15 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
         splits: which split folders to encode.
     """
     encoder = encoder.to(device).eval()  # onto the GPU if asked; eval mode (no dropout)
-    written = 0  # episodes encoded in this call
-    for split in splits:  # train, then val
+    written = 0                          # episodes encoded in this call
+    for split in splits:                 # train, then val
         # Reads states etc., used here for paths and the episode count
         trajs = PushTTrajectories(Path(root) / split, n_episodes=episodes)
-        trajs.cache_dir = Path(out)  # only so trajs.cache_path() gives the output path
+        trajs.cache_dir = Path(out)                             # only so trajs.cache_path() gives the output path
         (Path(out) / split).mkdir(parents=True, exist_ok=True)  # e.g. data/cache/pusht_dinowm_196/train
-        for idx in range(len(trajs)):  # every episode in the split
-            path = trajs.cache_path(idx)  # <out>/<split>/episode_00000.pt
-            if path.exists():  # this episode is already done
+        for idx in range(len(trajs)):                           # every episode in the split
+            path = trajs.cache_path(idx)                        # <out>/<split>/episode_00000.pt
+            if path.exists():                                   # this episode is already done
                 continue  # resumable: a rerun only encodes what is missing
             # Every frame of the episode: (T, H, W, 3) uint8 -> (T, 3, 224, 224) in [-1, 1].
             images = preprocess_frames(torch.from_numpy(read_video(trajs.video_path(idx))))
@@ -69,8 +69,8 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
             tokens = torch.cat([encoder(images[i : i + batch_size].to(device)).half().cpu()
                                 for i in range(0, len(images), batch_size)])
             torch.save(tokens, path.with_suffix(".tmp"))  # write to a temporary name first...
-            path.with_suffix(".tmp").rename(path)  # never leave a half-written file behind
-            written += 1  # count it
+            path.with_suffix(".tmp").rename(path)         # never leave a half-written file behind
+            written += 1                                  # count it
     return written
 
 
@@ -82,7 +82,7 @@ def main() -> None:
     # Matches configs/data/pusht_dinowm.yaml: cache
     p.add_argument("--out", default="data/cache/pusht_dinowm_196")
     p.add_argument("--episodes", type=int, default=None, help="only the first N episodes of each split")
-    p.add_argument("--batch-size", type=int, default=256)  # frames per DINOv2 call
+    p.add_argument("--batch-size", type=int, default=256)                               # frames per DINOv2 call
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")  # GPU if there is one
     args = p.parse_args()  # reads sys.argv
     n = build_cache(args.root, args.out, DinoV2Encoder("dinov2_vits14"), args.episodes, args.batch_size, args.device)

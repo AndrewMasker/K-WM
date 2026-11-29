@@ -157,11 +157,11 @@ def plan_cem(
     Returns the means (B, horizon, A), normalized actions, and the best cost
     found at each iteration, averaged over the batch.
     """
-    cfg = cfg or CEMConfig()  # DINO-WM's Push-T settings unless the caller passes others
-    model.eval()  # dropout off, so rollouts are deterministic
+    cfg = cfg or CEMConfig()                  # DINO-WM's Push-T settings unless the caller passes others
+    model.eval()                              # dropout off, so rollouts are deterministic
     device = next(model.parameters()).device  # run the search wherever the model lives (CPU or GPU)
-    a_dim = model.cfg.model_action_dim  # 10
-    n_evals = obs_0["proprio"].shape[0]  # B, the number of start/goal pairs
+    a_dim = model.cfg.model_action_dim        # 10
+    n_evals = obs_0["proprio"].shape[0]       # B, the number of start/goal pairs
 
     # init_mu_sigma: mean is the warm start padded with zeros, std var_scale.
     # mu, sigma: (B, horizon, A). Zero is the dataset's average action, since actions are z-scored.
@@ -175,14 +175,14 @@ def plan_cem(
 
     # Encode the goal once: {"visual": (B, 1, P, 384), "proprio": (B, 1, 10)}.
     z_goal = model.encode_obs(obs_goal)
-    history: list[float] = []  # best cost per iteration, for logging and tests
+    history: list[float] = []       # best cost per iteration, for logging and tests
     for _ in range(cfg.opt_steps):  # CEM iterations (30)
-        best = []  # best cost of each goal in this iteration
-        for i in range(n_evals):  # each goal is planned on its own, as in DINO-WM
+        best = []                   # best cost of each goal in this iteration
+        for i in range(n_evals):    # each goal is planned on its own, as in DINO-WM
             # 1. Sample candidates around the current Gaussian: (N, horizon, A).
             noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
             action = noise * sigma[i] + mu[i]  # reparameterize: N(0, 1) -> N(mu, sigma^2); (N, horizon, A)
-            action[0] = mu[i]  # keep the current mean among the candidates
+            action[0] = mu[i]                  # keep the current mean among the candidates
             # 2. Score every candidate by imagining it with the world model.
             cost = _score(model, obs_0, z_goal, i, action, cfg)
             # 3. Keep the topk cheapest (the "elites").
@@ -256,8 +256,8 @@ def plan_mpc(
     one frame, so what K-WM has inferred so far (e.g. an occluded object or
     friction) carries over between replans.
     """
-    cfg = cfg or CEMConfig()  # same defaults as plan_cem
-    n_evals = obs_0["proprio"].shape[0]  # B, the number of episodes
+    cfg = cfg or CEMConfig()                    # same defaults as plan_cem
+    n_evals = obs_0["proprio"].shape[0]         # B, the number of episodes
     is_success = np.zeros(n_evals, dtype=bool)  # nobody has succeeded yet
     # inf = "has not succeeded"; replaced by the replan count when it does
     replans_to_success = np.full(n_evals, np.inf)
@@ -274,11 +274,11 @@ def plan_mpc(
         # Episodes that already succeeded stand still (boolean-mask indexing over the batch).
         taken[torch.as_tensor(is_success, device=taken.device)] = zero_action.to(taken.device)
         memo = actions[:, n_taken_actions:]  # empty when the whole plan is executed (Push-T)
-        cur_obs = env.execute(taken)  # act in the real simulator; get the new one-frame observation
+        cur_obs = env.execute(taken)         # act in the real simulator; get the new one-frame observation
         newly = env.success() & ~is_success  # episodes that pass the test now and had not before
-        replans_to_success[newly] = it + 1  # record when they first succeeded (1-based)
-        is_success |= newly  # sticky: once solved, always solved
-        it += 1  # one more replan done
+        replans_to_success[newly] = it + 1   # record when they first succeeded (1-based)
+        is_success |= newly                  # sticky: once solved, always solved
+        it += 1                              # one more replan done
     return {"success": is_success, "replans_to_success": replans_to_success, "replans": it}
 
 

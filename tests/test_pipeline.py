@@ -53,7 +53,7 @@ def test_env_is_deterministic_and_renders_224():
     """Same start state and actions give identical states and frames, whatever the seed, and the T moves."""
     env = PushTEnv()
     init = np.array([256.0, 230.0, 256.0, 300.0, 0.3, 0.0, 0.0])  # pusher just above the T
-    acts = np.tile([[0.05, 0.3]], (20, 1))  # 20 steps of pushing down (5 px right, 30 px down each)
+    acts = np.tile([[0.05, 0.3]], (20, 1))      # 20 steps of pushing down (5 px right, 30 px down each)
     obs1, states1 = env.rollout(1, init, acts)  # seed 1...
     # ...and seed 5 on a new env: the physics must not depend on either
     obs2, states2 = PushTEnv().rollout(5, init, acts)
@@ -67,10 +67,10 @@ def test_env_is_deterministic_and_renders_224():
 def test_success_test_matches_dino_wm():
     """eval_state: position norm < 20 and angle < pi / 9, with angles wrapping around 2 pi."""
     g = np.array([100.0, 100.0, 200.0, 200.0, 0.1, 0.0, 0.0])  # a goal state
-    ok = g + np.array([5, 5, 5, 5, 0.3, 50, 50])  # pos norm 10, angle 0.3 < pi/9, velocity ignored
-    far = g + np.array([15, 15, 0, 0, 0, 0, 0])   # pos norm 21.2
-    turned = g.copy(); turned[4] = 0.1 + 0.4      # angle > pi/9
-    wrapped = g.copy(); wrapped[4] = 0.1 + 2 * np.pi - 0.05  # angle wraps around
+    ok = g + np.array([5, 5, 5, 5, 0.3, 50, 50])               # pos norm 10, angle 0.3 < pi/9, velocity ignored
+    far = g + np.array([15, 15, 0, 0, 0, 0, 0])                # pos norm 21.2
+    turned = g.copy(); turned[4] = 0.1 + 0.4                   # angle > pi/9
+    wrapped = g.copy(); wrapped[4] = 0.1 + 2 * np.pi - 0.05    # angle wraps around
     assert PushTEnv.eval_state(g, ok)["success"]
     assert not PushTEnv.eval_state(g, far)["success"]
     assert not PushTEnv.eval_state(g, turned)["success"]
@@ -84,7 +84,7 @@ def test_batch_env_rollout_matches_single():
     acts = np.random.default_rng(0).normal(0, 0.2, (2, 5, 2))  # (B, T, A) random pushes
     obs, states = env.rollout([1, 2], init, acts)
     _, single = PushTEnv().rollout(2, init[1], acts[1])  # episode 1 on its own, for comparison
-    assert obs["visual"].shape == (2, 6, 224, 224, 3)  # (B, T + 1, H, W, 3)
+    assert obs["visual"].shape == (2, 6, 224, 224, 3)    # (B, T + 1, H, W, 3)
     assert np.array_equal(states[1], single)
 
 
@@ -108,7 +108,7 @@ def test_windows_from_video(fake_pusht):
     """Window count, shapes, and that frame i's action is env actions 5i..5i+4 concatenated."""
     trajs = PushTTrajectories(fake_pusht / "train")
     windows = PushTWindows(trajs, num_frames=4, frameskip=5)  # DINO-WM's window: 4 frames, 5 steps apart
-    assert len(windows) == 3 * (40 - 20 + 1)  # 3 episodes x (length - span + 1) start offsets
+    assert len(windows) == 3 * (40 - 20 + 1)                  # 3 episodes x (length - span + 1) start offsets
     item = windows[0]  # episode 0, starting at env step 0
     assert item["obs"]["visual"].shape == (4, 3, 224, 224)  # images, since there is no cache
     assert item["action"].shape == (4, 10)
@@ -121,8 +121,8 @@ def test_cache_round_trip(fake_pusht, tmp_path):
     """Cached tokens equal encoding the video on the fly (up to float16 rounding), and reruns skip done episodes."""
     enc = DinoV2Encoder(backbone=FakeDino())  # the real encoder wrapper around the fake backbone
     assert build_cache(fake_pusht, tmp_path, enc, batch_size=16) == 5  # 3 train + 2 val episodes written
-    assert build_cache(fake_pusht, tmp_path, enc) == 0  # already cached
-    tokens = torch.load(tmp_path / "val" / "episode_00001.pt")  # one cached episode
+    assert build_cache(fake_pusht, tmp_path, enc) == 0                 # already cached
+    tokens = torch.load(tmp_path / "val" / "episode_00001.pt")         # one cached episode
     # Every env step, 196 patches, FakeDino width, half precision
     assert tokens.shape == (40, 196, 8) and tokens.dtype == torch.float16
 
@@ -146,7 +146,7 @@ def test_goal_sampling_follows_dino_wm_random_order(fake_pusht):
     random.seed(99)  # replay the same random stream by hand
     expected = []
     for _ in range(3):
-        tid = random.randint(0, 1)  # episode (the fake val split has 2)
+        tid = random.randint(0, 1)        # episode (the fake val split has 2)
         off = random.randint(0, 40 - 26)  # offset, so 26 steps fit in a 40-step episode
         expected.append(trajs.states[tid, off].numpy())
     assert np.allclose(states, np.stack(expected)) and actions.shape == (3, 25, 2)
@@ -185,16 +185,16 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
     assert (tmp_path / "config.yaml").exists() and (tmp_path / "checkpoints" / "last.pt").exists()
     lines = (tmp_path / "metrics.jsonl").read_text().splitlines()  # one JSON object per line
     assert json.loads(lines[0])["step"] == 1
-    saved = torch.load(tmp_path / "checkpoints" / "last.pt")  # the run checkpoint
+    saved = torch.load(tmp_path / "checkpoints" / "last.pt")          # the run checkpoint
     assert not any(k.startswith("encoder.") for k in saved["model"])  # frozen DINOv2 is not saved
 
     ecfg = compose_cfg("eval", [f"run={tmp_path}", "suite=plan", "planner=dino_wm_cem", "suite.n_goals=2",
                                 "suite.max_replans=2", f"results_dir={tmp_path / 'results'}", "device=cpu", *TINY_CEM])
-    res = evaluate(ecfg)  # rebuilds the model from the run folder, then runs the plan suite
+    res = evaluate(ecfg)               # rebuilds the model from the run folder, then runs the plan suite
     for mode in ("open_loop", "mpc"):  # both modes ran and gave sane numbers
         assert 0.0 <= res[mode]["success_rate"] <= 1.0
         assert len(res[mode]["success"]) == 2
-    assert 1 <= res["mpc"]["replans"] <= 2  # the cap of 2 was respected
+    assert 1 <= res["mpc"]["replans"] <= 2              # the cap of 2 was respected
     assert list((tmp_path / "results").glob("*.json"))  # a results file was written
 
 
@@ -218,7 +218,7 @@ def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", f"data.root={fake_pusht}", "suite.n_goals=2",
                                "suite.modes=[open_loop]", "suite.sim_early_stop=true", f"results_dir={tmp_path}",
                                "device=cpu", *TINY_MODEL, *TINY_CEM])
-    res = evaluate(cfg)  # model from the config, no run folder
+    res = evaluate(cfg)                             # model from the config, no run folder
     assert "open_loop" in res and "mpc" not in res  # only the requested mode ran
 
 

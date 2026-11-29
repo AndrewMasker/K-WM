@@ -67,7 +67,7 @@ class SerialBatchEnv:
     def __init__(self, make_one, n: int):
         """Build ``n`` independent envs with ``make_one()``; see the class docstring."""
         self.envs = [make_one() for _ in range(n)]  # one simulator per episode
-        self.n = n  # B
+        self.n = n                                  # B
 
     @staticmethod
     def _stack(items: list[Mapping[str, np.ndarray]]) -> dict[str, np.ndarray]:
@@ -88,15 +88,15 @@ class SerialBatchEnv:
 
     def step(self, actions):
         """Continue each episode with its own actions (B, T, A); see ``BatchEnv.step``."""
-        obs_all, states_all = [], []  # one entry per episode
+        obs_all, states_all = [], []               # one entry per episode
         for env, acts in zip(self.envs, actions):  # episode i with its own (T, A) actions
-            obs, states = [], []  # this episode, one entry per step
-            for a in acts:  # step through the T actions
-                o, s = env.step(a)  # continue from wherever this episode currently is
-                obs.append(o)  # frame and proprio after the step
-                states.append(s)  # state after the step
-            obs_all.append(self._stack(obs))  # {key: (T, ...)} for this episode
-            states_all.append(np.stack(states))  # (T, D) for this episode
+            obs, states = [], []                   # this episode, one entry per step
+            for a in acts:                         # step through the T actions
+                o, s = env.step(a)                 # continue from wherever this episode currently is
+                obs.append(o)                      # frame and proprio after the step
+                states.append(s)                   # state after the step
+            obs_all.append(self._stack(obs))       # {key: (T, ...)} for this episode
+            states_all.append(np.stack(states))    # (T, D) for this episode
         return self._stack(obs_all), np.stack(states_all)
 
     def eval_state(self, goal_states, cur_states):
@@ -108,7 +108,7 @@ class SerialBatchEnv:
 
 def make_env(cfg: Mapping[str, Any], n: int) -> BatchEnv:
     """Build a batch of n episodes from a suite's ``env`` config (configs/suite/plan.yaml)."""
-    name = cfg["name"]  # e.g. "pusht"
+    name = cfg["name"]   # e.g. "pusht"
     if name == "pusht":  # the only env so far
         from .pusht import PushTEnv
 

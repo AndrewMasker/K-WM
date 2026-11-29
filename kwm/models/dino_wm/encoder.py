@@ -51,7 +51,7 @@ import torch.nn.functional as F
 from torch import nn
 
 DINOV2_PATCH_SIZE = 14  # DINOv2 ViT-S/14 cuts images into 14 x 14 pixel patches
-DECODER_SCALE = 16  # DINO-WM's VQ-VAE upsampling factor, which fixes the patch grid
+DECODER_SCALE = 16      # DINO-WM's VQ-VAE upsampling factor, which fixes the patch grid
 
 
 def _resize_short_side(x: torch.Tensor, size: int) -> torch.Tensor:
@@ -107,7 +107,7 @@ def preprocess_frames(frames: torch.Tensor, img_size: int = 224) -> torch.Tensor
     # ((n, H, W, 3) -> (n, 3, H, W)) and scale 0..255 to 0..1.
     x = frames.reshape(-1, *frames.shape[-3:]).permute(0, 3, 1, 2).float() / 255.0
     x = _resize_short_side(x, img_size)  # Push-T frames are already 224 x 224, so this is usually a no-op
-    x = _center_crop(x, img_size)  # cut the central 224 x 224 (no-op for square frames)
+    x = _center_crop(x, img_size)        # cut the central 224 x 224 (no-op for square frames)
     # Mean 0.5, std 0.5 per channel: [0, 1] -> [-1, 1]. Not ImageNet statistics (see above).
     x = (x - 0.5) / 0.5
     # Restore the leading dims: (n, 3, S, S) -> (..., 3, S, S).
@@ -144,9 +144,9 @@ class DinoV2Encoder(nn.Module):
             img_size: the size frames arrive at (224); the encoder's own input size is derived from it.
             backbone: skip torch.hub and use this module instead.
         """
-        super().__init__()  # nn.Module setup
-        self.name = name  # remembered for reference; not used after loading
-        if backbone is None:  # the normal path: download (first time) and build DINOv2
+        super().__init__()                   # nn.Module setup
+        self.name = name                     # remembered for reference; not used after loading
+        if backbone is None:                 # the normal path: download (first time) and build DINOv2
             with warnings.catch_warnings():  # the filter below is undone when this block ends
                 # DINOv2 warns three times that the optional xFormers package is
                 # missing; it then uses plain PyTorch layers, which is fine here.
@@ -165,8 +165,8 @@ class DinoV2Encoder(nn.Module):
         # Freeze: no parameter of DINOv2 will ever receive a gradient, so the
         # optimizers built in DinoWM.configure_optimizers never touch it.
         for p in self.backbone.parameters():  # every weight tensor inside DINOv2
-            p.requires_grad_(False)  # autograd will never compute a gradient for it
-        self.backbone.eval()  # eval mode: no dropout / stochastic depth inside DINOv2
+            p.requires_grad_(False)           # autograd will never compute a gradient for it
+        self.backbone.eval()                  # eval mode: no dropout / stochastic depth inside DINOv2
 
     def train(self, mode: bool = True) -> "DinoV2Encoder":
         """Ignore ``mode``: the encoder stays in eval mode even when the world model trains.

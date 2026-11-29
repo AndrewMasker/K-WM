@@ -63,19 +63,19 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-OSF_NODE = "bmw48"  # DINO-WM's OSF project id
+OSF_NODE = "bmw48"                                  # DINO-WM's OSF project id
 OSF_VIEW_ONLY = "a56a296ce3b24cceaf408383a175ce28"  # the key in DINO-WM's README links
-OSF_API = "https://api.osf.io/v2"  # OSF's public JSON:API
-USER_AGENT = "kwm-download/0.1 (python urllib)"  # a generic client name for the requests
+OSF_API = "https://api.osf.io/v2"                   # OSF's public JSON:API
+USER_AGENT = "kwm-download/0.1 (python urllib)"     # a generic client name for the requests
 
 
 @dataclass
 class RemoteFile:
     """One file in the OSF project, as listed by its API."""
 
-    path: str   # e.g. "/checkpoints/outputs/pusht/checkpoints/model_latest.pth"
+    path: str  # e.g. "/checkpoints/outputs/pusht/checkpoints/model_latest.pth"
     size: int  # bytes, as OSF reports it (0 if unknown)
-    url: str    # download link
+    url: str   # download link
 
     @property
     def name(self) -> str:
@@ -94,9 +94,9 @@ def _with_key(url: str, key: str | None) -> str:
     """
     if not key:  # no key: leave the URL alone
         return url
-    parts = urllib.parse.urlsplit(url)  # scheme, host, path, query, fragment
+    parts = urllib.parse.urlsplit(url)                 # scheme, host, path, query, fragment
     query = dict(urllib.parse.parse_qsl(parts.query))  # existing ?a=1&b=2 as a dict
-    query.setdefault("view_only", key)  # add the key unless one is already there
+    query.setdefault("view_only", key)                 # add the key unless one is already there
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
@@ -112,12 +112,12 @@ def list_files(api: str = OSF_API, node: str = OSF_NODE, key: str | None = OSF_V
     files: list[RemoteFile] = []  # everything found so far
     # Breadth-first search over folders: a queue of (folder listing URL, depth).
     queue = [(f"{api}/nodes/{node}/files/osfstorage/", 0)]
-    while queue:  # until every folder has been listed
-        url, depth = queue.pop(0)  # take the oldest queued folder (FIFO = breadth-first)
-        while url:  # follow pagination
+    while queue:                                   # until every folder has been listed
+        url, depth = queue.pop(0)                  # take the oldest queued folder (FIFO = breadth-first)
+        while url:                                 # follow pagination
             page = _get_json(_with_key(url, key))  # one page of the folder listing
-            for item in page.get("data", []):  # files and subfolders on this page
-                a = item["attributes"]  # name, kind, size, path
+            for item in page.get("data", []):      # files and subfolders on this page
+                a = item["attributes"]             # name, kind, size, path
                 if a.get("kind") == "folder":
                     # A folder: queue its own listing URL to visit later.
                     if depth < max_depth:
@@ -141,29 +141,29 @@ def download(f: RemoteFile, dest: Path, key: str | None = OSF_VIEW_ONLY) -> Path
     if dest.exists() and (not f.size or dest.stat().st_size == f.size):
         print(f"  already have {dest}")
         return dest
-    part = dest.with_name(dest.name + ".part")  # e.g. outputs.zip.part
+    part = dest.with_name(dest.name + ".part")          # e.g. outputs.zip.part
     have = part.stat().st_size if part.exists() else 0  # bytes already on disk from an interrupted run
-    headers = {"User-Agent": USER_AGENT}  # request headers
+    headers = {"User-Agent": USER_AGENT}                # request headers
     if have:  # resume
         # HTTP range request: "send me everything from byte `have` onwards".
         headers["Range"] = f"bytes={have}-"
     # The download request, with the view-only key
     req = urllib.request.Request(_with_key(f.url, key), headers=headers)
     with urllib.request.urlopen(req, timeout=60) as r:  # r streams the response body
-        if have and r.status != 206:  # server ignored the range: start over (206 = Partial Content)
-            have = 0  # so the file is rewritten from byte 0 below
+        if have and r.status != 206:                    # server ignored the range: start over (206 = Partial Content)
+            have = 0                                    # so the file is rewritten from byte 0 below
         # Expected final size, for the progress line
         total = f.size or (have + int(r.headers.get("Content-Length") or 0))
-        with open(part, "ab" if have else "wb") as out:  # append when resuming, else start a new file
-            done, last = have, -1  # bytes written so far; last printed percentage
-            while chunk := r.read(1 << 20):  # 1 MiB at a time
-                out.write(chunk)  # save this MiB
-                done += len(chunk)  # progress
+        with open(part, "ab" if have else "wb") as out:         # append when resuming, else start a new file
+            done, last = have, -1                               # bytes written so far; last printed percentage
+            while chunk := r.read(1 << 20):                     # 1 MiB at a time
+                out.write(chunk)                                # save this MiB
+                done += len(chunk)                              # progress
                 pct = int(100 * done / total) if total else -1  # percent done, or -1 if the size is unknown
-                if pct != last and pct % 5 == 0:  # print progress every 5%; \r rewrites the same line
+                if pct != last and pct % 5 == 0:                # print progress every 5%; \r rewrites the same line
                     print(f"\r  {f.name}: {done / 1e9:.2f} / {total / 1e9:.2f} GB ({pct}%)", end="", flush=True)
                     last = pct  # so each 5% step prints once
-    print()  # end the progress line
+    print()                     # end the progress line
     if f.size and part.stat().st_size != f.size:  # truncated download
         raise RuntimeError(f"{f.name}: got {part.stat().st_size} bytes, OSF says {f.size}. Run again to resume.")
     part.rename(dest)  # complete: give it its real name
@@ -217,7 +217,7 @@ def pick_pusht_member(names: list[str]) -> str:
         if len(group) == 1:  # exactly one candidate: that is the one
             return group[0]
     pths = [n for n in names if n.endswith(".pth")]  # for the error message
-    raise SystemExit(  # stop with a message instead of guessing
+    raise SystemExit(                                # stop with a message instead of guessing
         ("Several Push-T checkpoints in the zip; pick one by hand:\n  " + "\n  ".join(hits)) if hits else
         ("No Push-T model_latest.pth in the zip. Its .pth files:\n  " + "\n  ".join(pths[:50] or ["(none)"]))
     )
@@ -239,8 +239,8 @@ def _layout_error(what: str, files: list[RemoteFile]) -> SystemExit:
 
 def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
     """Unzip so that <data_dir>/pusht_noise/{train,val} exist, whatever folder prefix the zip uses."""
-    target = data_dir / "pusht_noise"  # where train/ and val/ must end up
-    with zipfile.ZipFile(zip_path) as z:  # open the zip for reading
+    target = data_dir / "pusht_noise"                            # where train/ and val/ must end up
+    with zipfile.ZipFile(zip_path) as z:                         # open the zip for reading
         names = [n for n in z.namelist() if not is_mac_junk(n)]  # every real member path
         # Find the folder prefix by locating train/states.pth, whatever folders the zip wraps it in.
         marker = next((n for n in names if n.endswith("train/states.pth")), None)
@@ -251,11 +251,11 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
         for info in z.infolist():  # every member, with its metadata
             # Outside pusht_noise/, a folder entry, or junk
             if not info.filename.startswith(prefix) or info.is_dir() or is_mac_junk(info.filename):
-                continue  # skip it
+                continue                       # skip it
             rel = info.filename[len(prefix):]  # path inside pusht_noise/, e.g. "train/obses/episode_000.mp4"
-            if not rel:  # the prefix folder itself
-                continue  # nothing to write
-            out = target / rel  # same relative path under data/pusht_noise/
+            if not rel:                        # the prefix folder itself
+                continue                       # nothing to write
+            out = target / rel                 # same relative path under data/pusht_noise/
             out.parent.mkdir(parents=True, exist_ok=True)  # create train/obses/ etc. as needed
             with z.open(info) as src, open(out, "wb") as dst:
                 shutil.copyfileobj(src, dst)  # streams, so large members never sit in memory
@@ -264,8 +264,8 @@ def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
 
 def extract_checkpoint(zip_path: Path, dest: Path) -> Path:
     """Pull the Push-T model_latest.pth (and its hydra.yaml, if any) out of a checkpoints zip."""
-    with zipfile.ZipFile(zip_path) as z:  # the checkpoints zip
-        member = pick_pusht_member(z.namelist())  # e.g. outputs/pusht/checkpoints/model_latest.pth
+    with zipfile.ZipFile(zip_path) as z:                # the checkpoints zip
+        member = pick_pusht_member(z.namelist())        # e.g. outputs/pusht/checkpoints/model_latest.pth
         dest.parent.mkdir(parents=True, exist_ok=True)  # e.g. checkpoints/pusht/
         with z.open(member) as src, open(dest, "wb") as dst:
             shutil.copyfileobj(src, dst)  # stream the checkpoint out of the zip
@@ -295,8 +295,8 @@ def get_dataset(files: list[RemoteFile], data_dir: Path, downloads: Path, keep_z
         raise _layout_error("the pusht_noise dataset zip", files)
     print(f"dataset: {remote.path} ({remote.size / 1e9:.1f} GB)")
     zip_path = download(remote, downloads / remote.name, key)  # about 2.8 GB on OSF as of 2026-11-28
-    extract_dataset(zip_path, data_dir)  # unzip into data/pusht_noise/
-    if not dataset_present(data_dir):  # sanity check after unzipping
+    extract_dataset(zip_path, data_dir)                        # unzip into data/pusht_noise/
+    if not dataset_present(data_dir):                          # sanity check after unzipping
         raise SystemExit(f"after unzipping, {data_dir / 'pusht_noise'} still lacks train/ or val/")
     if not keep_zip:  # free the disk space
         zip_path.unlink()
@@ -323,7 +323,7 @@ def get_checkpoint(files: list[RemoteFile], dest: Path, downloads: Path, keep_zi
         raise _layout_error("the Push-T checkpoint (model_latest.pth, or a checkpoints zip)", files)
     print(f"checkpoint: inside {remote.path} ({remote.size / 1e9:.1f} GB)")
     zip_path = download(remote, downloads / remote.name, key)  # the zip that holds every env's checkpoints
-    extract_checkpoint(zip_path, dest)  # pull out only the Push-T model
+    extract_checkpoint(zip_path, dest)                         # pull out only the Push-T model
     if not keep_zip:  # free the disk space
         zip_path.unlink()
 
