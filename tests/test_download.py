@@ -27,7 +27,7 @@ from kwm import download as dl
 
 def make_zip(entries: dict[str, bytes]) -> bytes:
     """An in-memory zip with the given {member path: contents}."""
-    buf = io.BytesIO()  # an in-memory file
+    buf = io.BytesIO()              # an in-memory file
     with zipfile.ZipFile(buf, "w") as z:
         for name, data in entries.items():
             z.writestr(name, data)  # add a member with these bytes
@@ -39,8 +39,8 @@ class FakeOSF:
 
     def __init__(self, files: dict[str, bytes]):
         """Start serving ``files`` ({"/path": bytes}) on a free local port."""
-        self.files = files             # "/a/b/file" -> bytes
-        self.requests: list[str] = []  # every path requested, so tests can count downloads
+        self.files = files                                            # "/a/b/file" -> bytes
+        self.requests: list[str] = []                                 # every path requested, so tests can count downloads
         # The server builds a handler per request; partial passes it this FakeOSF
         handler = partial(self._Handler, self)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)  # port 0: the OS picks a free port
@@ -50,12 +50,12 @@ class FakeOSF:
 
     def listing(self, folder: str) -> dict:
         """The direct children of ``folder`` as OSF JSON items, split into two pages."""
-        children, seen = [], set()  # listing items; subfolders already listed
+        children, seen = [], set()             # listing items; subfolders already listed
         for path, data in self.files.items():
-            if not path.startswith(folder):  # not inside this folder
+            if not path.startswith(folder):    # not inside this folder
                 continue
-            rest = path[len(folder):]     # the path below this folder
-            head = rest.split("/", 1)[0]  # the first component: a file name or a subfolder name
+            rest = path[len(folder):]          # the path below this folder
+            head = rest.split("/", 1)[0]       # the first component: a file name or a subfolder name
             if "/" in rest:
                 # Deeper than one level: list the subfolder once, not each file in it.
                 if head not in seen:
@@ -83,33 +83,33 @@ class FakeOSF:
 
         def do_GET(self):
             """Route: /nodes/... and /folder/... are listings, /dl/<path> is a file download."""
-            path, _, query = self.path.partition("?")  # split "/dl/x?view_only=key" into path and query
-            self.osf.requests.append(self.path)        # record it
+            path, _, query = self.path.partition("?")             # split "/dl/x?view_only=key" into path and query
+            self.osf.requests.append(self.path)                   # record it
             assert "view_only=key" in query, "every request must carry the view-only key"
             if path.startswith("/nodes/") or path.startswith("/folder"):
                 # The root listing, or a subfolder
                 folder = "/" if path.startswith("/nodes/") else path[len("/folder"):]
                 first, second = self.osf.listing(folder)
-                page2 = "page=2" in query  # which of the two pages was asked for
+                page2 = "page=2" in query                         # which of the two pages was asked for
                 body = {"data": second if page2 else first,
                         "links": {"next": None if page2 else f"{self.osf.base}{path}?page=2"}}
-                data = json.dumps(body).encode()  # JSON bytes to send
+                data = json.dumps(body).encode()                  # JSON bytes to send
                 self.send_response(200)
-            elif path.startswith("/dl/"):  # a file download
+            elif path.startswith("/dl/"):                         # a file download
                 data = self.osf.files[path[3:]]
-                rng = self.headers.get("Range")  # e.g. "bytes=5000-" when resuming
+                rng = self.headers.get("Range")                   # e.g. "bytes=5000-" when resuming
                 if rng:
                     start = int(rng.split("=")[1].split("-")[0])  # the first byte wanted
                     data = data[start:]
-                    self.send_response(206)  # 206 Partial Content: the client knows the range was honoured
+                    self.send_response(206)                       # 206 Partial Content: the client knows the range was honoured
                 else:
                     self.send_response(200)
             else:
-                self.send_response(404)  # unknown path
+                self.send_response(404)                           # unknown path
                 data = b""
-            self.send_header("Content-Length", str(len(data)))  # the client reads exactly this many bytes
+            self.send_header("Content-Length", str(len(data)))    # the client reads exactly this many bytes
             self.end_headers()
-            self.wfile.write(data)  # the response body
+            self.wfile.write(data)                                # the response body
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +151,7 @@ def test_plain_checkpoint_and_dataset_zip(tmp_path):
     assert (root / "train/states.pth").read_bytes() == b"s-train"
     assert (root / "val/states.pth").read_bytes() == b"s-val"
     assert (root / "train/obses/episode_000.mp4").exists()
-    assert not (tmp_path / "downloads/pusht_noise.zip").exists()  # zip removed after unzipping
+    assert not (tmp_path / "downloads/pusht_noise.zip").exists()                 # zip removed after unzipping
 
     # A second run downloads nothing.
     n = sum(r.startswith("/dl/") for r in osf.requests)

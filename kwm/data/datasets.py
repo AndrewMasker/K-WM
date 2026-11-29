@@ -67,7 +67,7 @@ from kwm.models.dino_wm.model import PUSHT_STATS
 
 def read_video(path: str | Path) -> np.ndarray:
     """Decode every frame of an mp4 to (T, H, W, 3) uint8 RGB with PyAV."""
-    import av  # imported here so that importing this module does not need PyAV
+    import av                              # imported here so that importing this module does not need PyAV
 
     with av.open(str(path)) as container:  # closes the file when done
         return np.stack([f.to_ndarray(format="rgb24") for f in container.decode(video=0)])
@@ -94,8 +94,8 @@ class PushTTrajectories:
     def __init__(self, split_dir: str | Path, with_velocity: bool = True, cache_dir: str | Path | None = None,
                  n_episodes: int | None = None):
         """Load the split's tensors into memory and normalize them (videos are read lazily, per window)."""
-        self.dir = Path(split_dir)                               # e.g. data/pusht_noise/train
-        self.cache_dir = Path(cache_dir) if cache_dir else None  # None = decode videos
+        self.dir = Path(split_dir)                                       # e.g. data/pusht_noise/train
+        self.cache_dir = Path(cache_dir) if cache_dir else None          # None = decode videos
         # Small helper: read one .pth tensor file of the split as float32.
         load = lambda name: torch.load(self.dir / name, weights_only=False).float()  # noqa: E731
         states = load("states.pth")                                      # (N, T_max, 5)
@@ -106,24 +106,24 @@ class PushTTrajectories:
         # All "T" for pusht_noise
         self.shapes = pickle.load(open(shapes, "rb")) if shapes.exists() else ["T"] * len(states)
 
-        n = n_episodes or len(states)  # None (or 0) means every episode
+        n = n_episodes or len(states)                                    # None (or 0) means every episode
         states, actions, self.seq_lengths, self.shapes = states[:n], actions[:n], self.seq_lengths[:n], self.shapes[:n]
-        proprio = states[..., :2].clone()                # agent position
-        if with_velocity:                                # DINO-WM: with_velocity: true
-            vel = load("velocities.pth")[:n]             # (n, T_max, 2) agent vx, vy
-            states = torch.cat([states, vel], dim=-1)    # (n, T_max, 7)
-            proprio = torch.cat([proprio, vel], dim=-1)  # (n, T_max, 4)
+        proprio = states[..., :2].clone()                                # agent position
+        if with_velocity:                                                # DINO-WM: with_velocity: true
+            vel = load("velocities.pth")[:n]                             # (n, T_max, 2) agent vx, vy
+            states = torch.cat([states, vel], dim=-1)                    # (n, T_max, 7)
+            proprio = torch.cat([proprio, vel], dim=-1)                  # (n, T_max, 4)
 
         # z-score with DINO-WM's fixed statistics (not statistics of this
         # split), so the released checkpoint sees inputs on the scale it was
         # trained on. The statistics broadcast over (N, T_max, dim).
         s = PUSHT_STATS
-        self.states = states  # raw, in board units: only the success test reads it
-        self.actions = (actions - s["action_mean"]) / s["action_std"]  # (n, T_max, 2)
+        self.states = states                                             # raw, in board units: only the success test reads it
+        self.actions = (actions - s["action_mean"]) / s["action_std"]    # (n, T_max, 2)
         # [: proprio.shape[-1]] picks the first 2 statistics when with_velocity is off.
         self.proprio = (proprio - s["proprio_mean"][: proprio.shape[-1]]) / s["proprio_std"][: proprio.shape[-1]]
-        self.action_dim = self.actions.shape[-1]   # 2
-        self.proprio_dim = self.proprio.shape[-1]  # 4
+        self.action_dim = self.actions.shape[-1]                         # 2
+        self.proprio_dim = self.proprio.shape[-1]                        # 4
 
     def __len__(self) -> int:
         """Number of episodes."""
@@ -191,8 +191,8 @@ class PushTWindows(Dataset):
         return {
             # Only the kept frames: (4, ...) and (4, 4)
             "obs": {"visual": t.visual(i, frames), "proprio": t.proprio[i, frames]},
-            "action": act,                 # (4, 10)
-            "state": t.states[i, frames],  # (4, 7) raw, unused by the loss
+            "action": act,                              # (4, 10)
+            "state": t.states[i, frames],               # (4, 7) raw, unused by the loss
         }
 
 
@@ -206,8 +206,8 @@ def build_datasets(data_cfg: dict, num_frames: int, frameskip: int) -> dict[str,
     """
     if data_cfg["name"] != "pusht":  # only Push-T has a loader so far
         raise ValueError(f"no loader for data {data_cfg['name']!r}")
-    out = {}                        # split name -> PushTWindows
-    for split in ("train", "val"):  # pusht_noise is already split on disk
+    out = {}                         # split name -> PushTWindows
+    for split in ("train", "val"):   # pusht_noise is already split on disk
         # Cache folder only when data.use_cache is true
         trajs = PushTTrajectories(Path(data_cfg["root"]) / split, cache_dir=data_cfg.get("cache") if data_cfg.get("use_cache") else None,
                                   n_episodes=data_cfg.get("n_episodes"))

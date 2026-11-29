@@ -84,11 +84,11 @@ def test_predictor_is_causal_over_frames():
     torch.manual_seed(0)
     # Eval: no dropout, so outputs are deterministic
     pred = ViTPredictor(num_patches=4, num_frames=3, dim=12, depth=2, heads=2, mlp_dim=16, dim_head=4).eval()
-    x = torch.randn(2, 12, 12)          # (b, 3 frames x 4 patches, dim 12)
-    y = pred(x)                         # reference outputs
-    x2 = x.clone()                      # a copy to perturb
-    x2[:, 8:] += torch.randn(2, 4, 12)  # change only frame 2 (a constant shift would vanish in LayerNorm)
-    y2 = pred(x2)                       # outputs after changing frame 2 only
+    x = torch.randn(2, 12, 12)                      # (b, 3 frames x 4 patches, dim 12)
+    y = pred(x)                                     # reference outputs
+    x2 = x.clone()                                  # a copy to perturb
+    x2[:, 8:] += torch.randn(2, 4, 12)              # change only frame 2 (a constant shift would vanish in LayerNorm)
+    y2 = pred(x2)                                   # outputs after changing frame 2 only
     assert torch.allclose(y[:, :8], y2[:, :8], atol=1e-6), "frames 0 and 1 must not see frame 2"
     assert not torch.allclose(y[:, 8:], y2[:, 8:])  # ...but frame 2's own outputs must change
 
@@ -106,8 +106,8 @@ def test_full_size_predictor_matches_paper_parameter_count():
 
 def test_embedding_is_per_step_linear():
     """With tubelet_size 1 the Conv1d embedding is x @ W.T + b at every step."""
-    emb = ProprioceptiveEmbedding(in_chans=10, emb_dim=10)  # the action-encoder shape
-    x = torch.randn(3, 4, 10)                               # (b, t, in_chans)
+    emb = ProprioceptiveEmbedding(in_chans=10, emb_dim=10)        # the action-encoder shape
+    x = torch.randn(3, 4, 10)                                     # (b, t, in_chans)
     y = emb(x)
     w, b = emb.patch_embed.weight[:, :, 0], emb.patch_embed.bias  # conv weight (10, 10, 1) -> matrix (10, 10)
     assert torch.allclose(y, x @ w.T + b, atol=1e-6)              # the conv is exactly a linear layer per step
@@ -125,7 +125,7 @@ def test_encode_layout():
     assert torch.equal(z[..., :8], obs["visual"])  # the visual part is the input tokens, untouched
     # proprio and action embeddings are copied onto every patch
     assert torch.allclose(z[:, :, 0, 8:], z[:, :, 3, 8:])
-    z_obs, z_act = model.separate_emb(z)  # and splitting gives the parts back
+    z_obs, z_act = model.separate_emb(z)           # and splitting gives the parts back
     assert torch.allclose(z_act, model.encode_act(act))
     assert torch.allclose(z_obs["proprio"], model.proprio_encoder(obs["proprio"]))
 
@@ -144,7 +144,7 @@ def test_loss_ignores_action_dims_and_trains_the_right_parts():
     manual = ((model.predict_z(z[:, :3]) - z[:, 1:])[..., :-3] ** 2).mean()
     assert torch.allclose(loss, manual, atol=1e-6)
 
-    loss.backward()  # gradients should reach all three trained modules
+    loss.backward()                  # gradients should reach all three trained modules
     assert model.predictor.pos_embedding.grad is not None
     assert model.action_encoder.patch_embed.weight.grad is not None
     assert model.proprio_encoder.patch_embed.weight.grad is not None
@@ -163,10 +163,10 @@ def test_rollout_matches_interface_steps():
     """DINO-WM's own rollout and init_belief + 5 x predict + decode give the same final frame."""
     model = tiny_model()
     obs_0, act = random_obs(model, 2, 1), random_act(model, 2, 5)
-    z_obs, z = model.rollout(obs_0, act)  # DINO-WM's own rollout
-    assert z.shape[1] == 6                # 1 start frame + 4 + 1 final prediction
+    z_obs, z = model.rollout(obs_0, act)           # DINO-WM's own rollout
+    assert z.shape[1] == 6                         # 1 start frame + 4 + 1 final prediction
 
-    belief = model.init_belief(obs_0)  # the same thing through the interface
+    belief = model.init_belief(obs_0)              # the same thing through the interface
     for t in range(5):
         belief = model.predict(belief, act[:, t])  # one imagined step per action
     assert belief.n_frames == 3                    # history is capped
@@ -260,8 +260,8 @@ def test_cem_finds_actions_that_reach_an_imagined_goal():
     """Make a goal the model can reach, then check CEM lowers the cost and is reproducible with a seed."""
     model = tiny_model()
     obs_0 = random_obs(model, 2, 1)
-    true_act = random_act(model, 2, 5)          # some actions...
-    goal_z, _ = model.rollout(obs_0, true_act)  # ...and the frame they lead to, which becomes the goal
+    true_act = random_act(model, 2, 5)                                # some actions...
+    goal_z, _ = model.rollout(obs_0, true_act)                        # ...and the frame they lead to, which becomes the goal
     # A goal "observation" whose encoding equals the imagined final frame.
     # Proprio goes through the (linear) proprio encoder, so invert it.
     w, b = model.proprio_encoder.patch_embed.weight[:, :, 0], model.proprio_encoder.patch_embed.bias
@@ -274,11 +274,11 @@ def test_cem_finds_actions_that_reach_an_imagined_goal():
     g = torch.Generator().manual_seed(0)
     mu, history = plan_cem(model, obs_0, obs_goal, cfg, generator=g)  # seeded, so the plan is reproducible
     assert mu.shape == (2, 5, 10)
-    assert history[-1] < history[0]  # the best cost went down
+    assert history[-1] < history[0]                                   # the best cost went down
 
     zero_cost = objective_last(model.rollout(obs_0, torch.zeros_like(mu))[0], model.encode_obs(obs_goal))
     plan_cost = objective_last(model.rollout(obs_0, mu)[0], model.encode_obs(obs_goal))
-    assert (plan_cost < zero_cost).all()  # the plan beats doing nothing
+    assert (plan_cost < zero_cost).all()                              # the plan beats doing nothing
 
     # Same seed, same plan.
     mu2, _ = plan_cem(model, obs_0, obs_goal, cfg, generator=torch.Generator().manual_seed(0))
@@ -289,9 +289,9 @@ def test_cem_early_stop_and_warm_start():
     """A warm start shorter than the horizon is accepted, and early_stop returning True ends after one iteration."""
     model = tiny_model()
     obs = random_obs(model, 1, 1)
-    calls = []  # records each call of early_stop
+    calls = []                                    # records each call of early_stop
     cfg = CEMConfig(num_samples=8, topk=2, opt_steps=5)
-    warm = torch.ones(1, 2, 10)  # a 2-step warm start for a 5-step horizon
+    warm = torch.ones(1, 2, 10)                   # a 2-step warm start for a 5-step horizon
     mu, history = plan_cem(model, obs, obs, cfg, init_actions=warm, early_stop=lambda m: calls.append(m.clone()) or True)
     assert len(history) == 1 and len(calls) == 1  # stopped after the first iteration
 
@@ -323,8 +323,8 @@ def test_mpc_stops_on_success_and_respects_cap():
     obs = random_obs(model, 2, 1)
 
     env = ToyEnv(model, 2, succeed_after=2)
-    out = plan_mpc(model, env, obs, obs, cfg)       # no cap: runs until success
-    assert out["success"].all() and env.calls == 2  # stopped right after the second execution
+    out = plan_mpc(model, env, obs, obs, cfg)                 # no cap: runs until success
+    assert out["success"].all() and env.calls == 2            # stopped right after the second execution
     assert (out["replans_to_success"] == 2).all()
 
     env = ToyEnv(model, 2, succeed_after=10)
@@ -348,7 +348,7 @@ def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
         "models.proprio": type("ProprioceptiveEmbedding", (ProprioceptiveEmbedding,), {"__module__": "models.proprio"}),
         "models.vqvae": type("VQVAE", (nn.Module,), {"__module__": "models.vqvae"}),
     }
-    for mod, cls in classes.items():  # put each class into its fake module
+    for mod, cls in classes.items():                 # put each class into its fake module
         setattr(fake[mod], cls.__name__, cls)
     # Register the fake package so pickle can record "models.vit.ViTPredictor" etc.
     sys.modules.update(fake)
@@ -364,17 +364,17 @@ def test_loads_a_dino_wm_style_pickled_checkpoint(tmp_path):
         act = recast(src.action_encoder, classes["models.proprio"])
         prop = recast(src.proprio_encoder, classes["models.proprio"])
         decoder = classes["models.vqvae"]()
-        decoder.conv = nn.Conv2d(3, 3, 1)  # some weights we do not load
+        decoder.conv = nn.Conv2d(3, 3, 1)            # some weights we do not load
         payload = {"epoch": 7, "predictor": pred, "action_encoder": act, "proprio_encoder": prop,
                    "decoder": decoder, "predictor_optimizer": torch.optim.AdamW(pred.parameters())}
         path = tmp_path / "model_latest.pth"
-        torch.save(payload, path)  # pickles whole modules, like DINO-WM's train.py
+        torch.save(payload, path)                    # pickles whole modules, like DINO-WM's train.py
     finally:
         # Remove the package again: loading must now work without DINO-WM's code.
         for name in fake:
             sys.modules.pop(name, None)
 
-    dst = tiny_model(seed=2)  # different random weights, so a successful copy is visible
+    dst = tiny_model(seed=2)                         # different random weights, so a successful copy is visible
     # Different before loading
     assert not torch.equal(dst.predictor.pos_embedding, src.predictor.pos_embedding)
     assert load_released_checkpoint(dst, path) == 7  # returns the saved epoch
@@ -432,22 +432,22 @@ def test_checkpoint_with_objects_built_from_arguments(tmp_path):
     for cls, mod in ((DistributedType, "accelerate.utils"), (WithArgs, "models.misc"), (WithNewArgsEx, "models.misc")):
         # Make pickle record e.g. accelerate.utils.DistributedType
         cls.__module__, cls.__qualname__ = mod, cls.__name__
-        if "__new__" in vars(cls):  # pickle also looks up __new__ by name
+        if "__new__" in vars(cls):               # pickle also looks up __new__ by name
             fn = getattr(vars(cls)["__new__"], "__func__", vars(cls)["__new__"])
             fn.__module__, fn.__qualname__ = mod, f"{cls.__name__}.__new__"
         setattr(fake[mod], cls.__name__, cls)
-    sys.modules.update(fake)  # so pickle can find the classes while saving
+    sys.modules.update(fake)                     # so pickle can find the classes while saving
     try:
         src.predictor.dist = DistributedType.NO  # a plain attribute on a saved module
         payload = {"epoch": 3, "predictor": src.predictor, "action_encoder": src.action_encoder,
                    "proprio_encoder": src.proprio_encoder, "accelerator": DistributedType.NO,
                    "misc": [WithArgs(1, torch.zeros(2)), WithNewArgsEx(size=4)]}
         path = tmp_path / "model_latest.pth"
-        torch.save(payload, path)  # pickled with the fake classes, like the real checkpoint
+        torch.save(payload, path)                # pickled with the fake classes, like the real checkpoint
     finally:
         for name in fake:
             sys.modules.pop(name, None)
-        del src.predictor.dist  # leave src as it was
+        del src.predictor.dist                   # leave src as it was
 
     dst = tiny_model(seed=2)
     assert load_released_checkpoint(dst, path) == 3
@@ -501,6 +501,6 @@ def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
 
     monkeypatch.setattr(torch.hub, "load", fake_load)  # no download
     with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")  # record every warning, even repeats
-        DinoV2Encoder()                  # calls the fake torch.hub.load
+        warnings.simplefilter("always")                # record every warning, even repeats
+        DinoV2Encoder()                                # calls the fake torch.hub.load
     assert [str(w.message) for w in caught] == ["something else"]

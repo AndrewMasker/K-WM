@@ -64,14 +64,14 @@ import numpy as np
 
 # Silence pygame's banner; must be set before pygame is imported
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-import cv2                 # noqa: E402
-import pygame              # noqa: E402
-import pymunk              # noqa: E402
-import pymunk.pygame_util  # noqa: E402
+import cv2                                                   # noqa: E402
+import pygame                                                # noqa: E402
+import pymunk                                                # noqa: E402
+import pymunk.pygame_util                                    # noqa: E402
 from pymunk.space_debug_draw_options import SpaceDebugColor  # noqa: E402
 from pymunk.vec2d import Vec2d                               # noqa: E402
 
-positive_y_is_up: bool = False  # pygame's y axis points down, and so does the simulation
+positive_y_is_up: bool = False                               # pygame's y axis points down, and so does the simulation
 
 
 def to_pygame(p: Tuple[float, float], surface: pygame.Surface) -> Tuple[int, int]:
@@ -121,7 +121,7 @@ class DrawOptions(pymunk.SpaceDebugDrawOptions):
         """A thick line with rounded ends: the walls, and the outline of each T polygon."""
         p1 = to_pygame(a, self.surface)
         p2 = to_pygame(b, self.surface)
-        r = round(max(1, radius * 2))  # line width in pixels, at least 1
+        r = round(max(1, radius * 2))              # line width in pixels, at least 1
         # The line itself (square ends)
         pygame.draw.lines(self.surface, fill_color.as_int(), False, [p1, p2], r)
         if r > 2:
@@ -133,9 +133,9 @@ class DrawOptions(pymunk.SpaceDebugDrawOptions):
                 return
             # Radius / length of orthog
             scale = radius / (orthog[0] * orthog[0] + orthog[1] * orthog[1]) ** 0.5
-            orthog[0] = round(orthog[0] * scale)  # rescale to `radius` pixels long...
-            orthog[1] = round(orthog[1] * scale)  # ...and round to whole pixels
-            points = [  # the four corners of a rectangle of half-width `radius` around the segment
+            orthog[0] = round(orthog[0] * scale)   # rescale to `radius` pixels long...
+            orthog[1] = round(orthog[1] * scale)   # ...and round to whole pixels
+            points = [                             # the four corners of a rectangle of half-width `radius` around the segment
                 (p1[0] - orthog[0], p1[1] - orthog[1]),
                 (p1[0] + orthog[0], p1[1] + orthog[1]),
                 (p2[0] + orthog[0], p2[1] + orthog[1]),
@@ -151,13 +151,13 @@ class DrawOptions(pymunk.SpaceDebugDrawOptions):
         """The T's two rectangles: a light fill, then a 2 px outline in the full colour."""
         ps = [to_pygame(v, self.surface) for v in verts]  # world-space vertices -> pixel coordinates
         ps += [ps[0]]                                     # close the polygon
-        radius = 2  # the original ignores pymunk's radius and always outlines at 2 px
+        radius = 2                                        # the original ignores pymunk's radius and always outlines at 2 px
         # Filled interior, lighter shade
         pygame.draw.polygon(self.surface, light_color(fill_color).as_int(), ps)
-        if radius > 0:                           # always true (radius was set to 2 above)
-            for i in range(len(verts)):          # each edge of the polygon...
-                a = verts[i]                     # edge start
-                b = verts[(i + 1) % len(verts)]  # edge end; % wraps the last edge back to vertex 0
+        if radius > 0:                                    # always true (radius was set to 2 above)
+            for i in range(len(verts)):                   # each edge of the polygon...
+                a = verts[i]                              # edge start
+                b = verts[(i + 1) % len(verts)]           # edge end; % wraps the last edge back to vertex 0
                 # ...drawn as a 2 px outline in the full colour
                 self.draw_fat_segment(a, b, radius, fill_color, fill_color)
 
@@ -211,7 +211,7 @@ class PushTEnv:
     # ------------------------------------------------------------- episodes
     def seed(self, seed: int | None = None) -> None:
         """Seed the random start state used by ``reset`` when no ``reset_to_state`` is given."""
-        if seed is None:  # no seed given: pick one at random
+        if seed is None:   # no seed given: pick one at random
             seed = np.random.randint(0, 25536)
         self._seed = seed  # remembered for reference
         # A private RNG, so the global NumPy RNG is not touched
@@ -227,7 +227,7 @@ class PushTEnv:
             rs = self.random_state
             state = [rs.randint(50, 450), rs.randint(50, 450), rs.randint(100, 400), rs.randint(100, 400),
                      rs.randn() * 2 * np.pi - np.pi]
-            if self.with_velocity:  # the agent starts at rest
+            if self.with_velocity:   # the agent starts at rest
                 state += [0, 0]
             state = np.array(state)  # list -> array
         self._set_state(state)       # place the agent and the T
@@ -251,16 +251,16 @@ class PushTEnv:
         if action is not None:                             # None = advance nothing, just return the current observation
             action = np.array(action) * self.action_scale  # dataset units -> pixels
             if self.relative:
-                action = self.agent.position + action  # offset -> absolute target point
+                action = self.agent.position + action      # offset -> absolute target point
             self.latest_action = action
             for _ in range(n_steps):
                 # PD controller: accelerate towards the target (P term, gain k_p)
                 # and against the current velocity (D term, gain k_v), then let
                 # pymunk resolve contacts with the T and the walls.
                 acceleration = self.k_p * (action - self.agent.position) + self.k_v * (Vec2d(0, 0) - self.agent.velocity)
-                self.agent.velocity += acceleration * dt  # Euler step on the agent velocity
-                self.space.step(dt)  # pymunk moves every body by dt seconds and resolves collisions
-        state = self._get_obs()      # the 7-number state after the step
+                self.agent.velocity += acceleration * dt   # Euler step on the agent velocity
+                self.space.step(dt)                        # pymunk moves every body by dt seconds and resolves collisions
+        state = self._get_obs()                            # the 7-number state after the step
         return self._observation(state), state
 
     def rollout(self, seed: int, init_state: np.ndarray, actions: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray]:
@@ -268,7 +268,7 @@ class PushTEnv:
         obs, state = self.prepare(seed, init_state)
         # Frame 0 is the start; frame t + 1 is after action t.
         obses, states = [obs], [state]
-        for a in actions:  # one control step per action
+        for a in actions:         # one control step per action
             obs, state = self.step(a)
             obses.append(obs)     # frame and proprio after this step
             states.append(state)  # 7-number state after this step
@@ -286,7 +286,7 @@ class PushTEnv:
         """
         # One Euclidean norm over agent x, y and T x, y together (not two separate tests).
         pos_diff = np.linalg.norm(goal_state[:4] - cur_state[:4])
-        angle_diff = np.abs(goal_state[4] - cur_state[4])  # raw difference of the T angles
+        angle_diff = np.abs(goal_state[4] - cur_state[4])               # raw difference of the T angles
         # Angles wrap: 0.1 and 2*pi - 0.05 are only 0.15 rad apart.
         angle_diff = np.minimum(angle_diff, 2 * np.pi - angle_diff)
         return {
@@ -322,13 +322,13 @@ class PushTEnv:
     def _render_frame(self) -> np.ndarray:
         """Draw the board at 512 px and resize to render_size (224). Returns (H, W, 3) uint8."""
         canvas = pygame.Surface((self.window_size, self.window_size))
-        canvas.fill((255, 255, 255))        # white background
-        self.screen = canvas                # kept as an attribute, as in the original
-        draw_options = DrawOptions(canvas)  # the painter pymunk will call back into
+        canvas.fill((255, 255, 255))         # white background
+        self.screen = canvas                 # kept as an attribute, as in the original
+        draw_options = DrawOptions(canvas)   # the painter pymunk will call back into
 
         # 1. The fixed green goal T, drawn first so everything else is on top of it.
         goal_body = self._get_goal_pose_body(self.goal_pose)
-        for shape in self.block.shapes:  # the T's two boxes, with the block's vertex lists...
+        for shape in self.block.shapes:      # the T's two boxes, with the block's vertex lists...
             goal_points = [pymunk.pygame_util.to_pygame(goal_body.local_to_world(v), draw_options.surface)
                            for v in shape.get_vertices()]
             goal_points += [goal_points[0]]  # close the outline
@@ -344,29 +344,29 @@ class PushTEnv:
 
     def _set_state(self, state) -> None:
         """Teleport the agent and the T to a 7-number (or 5-number) state."""
-        if isinstance(state, np.ndarray):  # pymunk wants plain Python numbers
+        if isinstance(state, np.ndarray):                                         # pymunk wants plain Python numbers
             state = state.tolist()
         self.agent.velocity = tuple(state[5:]) if self.with_velocity else (0, 0)  # agent vx, vy
-        self.agent.position = state[:2]  # agent x, y
+        self.agent.position = state[:2]                                           # agent x, y
         # Angle first, then position: setting the angle rotates about the centre
         # of gravity, which is not the body origin for the T (legacy=False path).
         self.block.angle = state[4]
-        self.block.position = state[2:4]    # T x, y
-        self.space.step(1.0 / self.sim_hz)  # let the new state take effect
+        self.block.position = state[2:4]                                          # T x, y
+        self.space.step(1.0 / self.sim_hz)                                        # let the new state take effect
 
     def _setup(self) -> None:
         """Build a fresh physics world: four walls, the agent disc, the T block and the goal pose."""
-        self.space = pymunk.Space()  # a new, empty 2-D physics world
-        self.space.gravity = 0, 0    # top-down view: no gravity
-        self.space.damping = 0       # no air drag; the T slows down only through friction and contacts
-        self.space.add(              # the four walls around the board
+        self.space = pymunk.Space()                       # a new, empty 2-D physics world
+        self.space.gravity = 0, 0                         # top-down view: no gravity
+        self.space.damping = 0                            # no air drag; the T slows down only through friction and contacts
+        self.space.add(                                   # the four walls around the board
             self._add_segment((5, 506), (5, 5), 2),
             self._add_segment((5, 5), (506, 5), 2),
             self._add_segment((506, 5), (506, 506), 2),
             self._add_segment((5, 506), (506, 506), 2),
         )
-        self.agent = self._add_circle((256, 400), 15)  # radius 15 px; moved by _set_state right after
-        self.block = self._add_tee((256, 300), 0)      # the T at a placeholder pose; _set_state moves it
+        self.agent = self._add_circle((256, 400), 15)     # radius 15 px; moved by _set_state right after
+        self.block = self._add_tee((256, 300), 0)         # the T at a placeholder pose; _set_state moves it
         # White = invisible on the white board
         self.goal_color = pygame.Color("LightGreen") if self.with_target else pygame.Color("White")
         self.goal_pose = np.array([256, 256, np.pi / 4])  # the drawn green T; not DINO-WM's planning goal
@@ -382,7 +382,7 @@ class PushTEnv:
         """The agent: a kinematic disc. Kinematic means forces do not move it; only
         the velocity we set in ``step`` does, and it pushes dynamic bodies (the T)."""
         body = pymunk.Body(body_type=pymunk.Body.KINEMATIC)
-        body.position = position  # start position
+        body.position = position                 # start position
         # Pymunk reads friction from shapes, not bodies, so this has no effect (shape friction stays 0); kept as in the original
         body.friction = 1
         shape = pymunk.Circle(body, radius)      # the collision shape (and what gets drawn)
@@ -397,19 +397,19 @@ class PushTEnv:
         scale, mass, length = 30, 1, 4
         vertices1 = [(-length * scale / 2, scale), (length * scale / 2, scale), (length * scale / 2, 0), (-length * scale / 2, 0)]
         vertices2 = [(-scale / 2, scale), (-scale / 2, length * scale), (scale / 2, length * scale), (scale / 2, scale)]
-        inertia1 = pymunk.moment_for_poly(mass, vertices=vertices1)  # rotational inertia of the bar
+        inertia1 = pymunk.moment_for_poly(mass, vertices=vertices1)             # rotational inertia of the bar
         inertia2 = pymunk.moment_for_poly(mass, vertices=vertices1)
-        body = pymunk.Body(mass, inertia1 + inertia2)  # a dynamic body: pushed around by contacts
-        shape1 = pymunk.Poly(body, vertices1)          # the bar
-        shape2 = pymunk.Poly(body, vertices2)          # the stem
-        for s in (shape1, shape2):                     # same colour and collision filter for both boxes
+        body = pymunk.Body(mass, inertia1 + inertia2)                           # a dynamic body: pushed around by contacts
+        shape1 = pymunk.Poly(body, vertices1)                                   # the bar
+        shape2 = pymunk.Poly(body, vertices2)                                   # the stem
+        for s in (shape1, shape2):                                              # same colour and collision filter for both boxes
             s.color = pygame.Color(color)
             s.filter = pymunk.ShapeFilter(mask=pymunk.ShapeFilter.ALL_MASKS())  # collide with everything
         # Midpoint of the two box centres (equal weight, as in the original)
         body.center_of_gravity = (shape1.center_of_gravity + shape2.center_of_gravity) / 2
-        body.position = position  # start position
-        body.angle = angle        # start angle
+        body.position = position                                                # start position
+        body.angle = angle                                                      # start angle
         # Pymunk reads friction from shapes, not bodies, so this has no effect (shape friction stays 0); kept as in the original
         body.friction = 1
-        self.space.add(body, shape1, shape2)  # register with the physics world
+        self.space.add(body, shape1, shape2)                                    # register with the physics world
         return body

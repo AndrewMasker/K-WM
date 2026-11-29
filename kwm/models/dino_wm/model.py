@@ -129,10 +129,10 @@ class DinoWMConfig:
     proprio_dim: int = 4   # agent position and velocity
     action_emb_dim: int = 10
     proprio_emb_dim: int = 10
-    history: int = 3  # num_hist
+    history: int = 3       # num_hist
     depth: int = 6
     heads: int = 16
-    dim_head: int = 64  # vit.py default, not dim // heads
+    dim_head: int = 64     # vit.py default, not dim // heads
     mlp_dim: int = 2048
     dropout: float = 0.1
     emb_dropout: float = 0.0
@@ -227,7 +227,7 @@ class DinoWM(nn.Module):
         # loading it pulls DINOv2 from torch.hub.
         if encoder is None and load_encoder:
             encoder = DinoV2Encoder(cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
-        self.encoder = encoder  # may be None: then only cached tokens are accepted
+        self.encoder = encoder                                           # may be None: then only cached tokens are accepted
         # Action chunk (5 env actions x 2 = 10 numbers) -> 10-dim embedding.
         self.action_encoder = ProprioceptiveEmbedding(cfg.model_action_dim, cfg.action_emb_dim)
         # Proprio (agent x, y, vx, vy) -> 10-dim embedding.
@@ -300,7 +300,7 @@ class DinoWM(nn.Module):
         if visual.dim() == 5:         # raw images: run the frozen encoder
             if self.encoder is None:  # built with load_encoder=False
                 raise ValueError("got images but the model has no encoder; pass cached tokens instead")
-            b, t = visual.shape[:2]  # batch size and number of frames
+            b, t = visual.shape[:2]   # batch size and number of frames
             # The encoder takes a flat batch of images: (b, t, 3, H, W) -> (b * t, 3, H, W),
             # returns (b * t, P, 384), and we fold time back out: -> (b, t, P, 384).
             visual = self.encoder(visual.flatten(0, 1)).reshape(b, t, -1, self.cfg.visual_dim)
@@ -385,9 +385,9 @@ class DinoWM(nn.Module):
             z_obs: {"visual": (b, n + h + 1, P, 384), "proprio": (b, n + h + 1, 10)}
             z:     (b, n + h + 1, P, 404), the raw tokens including action slots
         """
-        n = obs_0["visual"].shape[1]        # how many real frames the rollout starts from (1 when planning)
-        z = self.encode(obs_0, act[:, :n])  # (b, n, P, 404): the real frames with their actions
-        for t in range(n, act.shape[1]):    # one imagined frame per remaining action
+        n = obs_0["visual"].shape[1]          # how many real frames the rollout starts from (1 when planning)
+        z = self.encode(obs_0, act[:, :n])    # (b, n, P, 404): the real frames with their actions
+        for t in range(n, act.shape[1]):      # one imagined frame per remaining action
             # Predict from at most the last `history` frames, keep only the
             # newest output frame ([:, -1:] keeps the time axis, size 1).
             z_new = self.predict_z(z[:, -self.cfg.history :])[:, -1:]
@@ -397,8 +397,8 @@ class DinoWM(nn.Module):
             z = torch.cat([z, z_new], dim=1)  # grow along time; z keeps every frame, not just 3
         # One more prediction: the frame that follows the last action.
         z_new = self.predict_z(z[:, -self.cfg.history :])[:, -1:]
-        z = torch.cat([z, z_new], dim=1)  # (b, n + h + 1, P, 404)
-        z_obs, _ = self.separate_emb(z)   # drop the action dims, keep visual and proprio
+        z = torch.cat([z, z_new], dim=1)      # (b, n + h + 1, P, 404)
+        z_obs, _ = self.separate_emb(z)       # drop the action dims, keep visual and proprio
         return z_obs, z
 
     # ------------------------------------------------- WorldModel interface
@@ -412,7 +412,7 @@ class DinoWM(nn.Module):
         the first observation O_0 is folded in by one correction step
         (method overview, "Starting an episode").
         """
-        z_obs = self.encode_obs(obs)  # {"visual": (b, t, P, 384), "proprio": (b, t, 10)}
+        z_obs = self.encode_obs(obs)                                      # {"visual": (b, t, P, 384), "proprio": (b, t, 10)}
         z_obs = {k: v[:, -self.cfg.history :] for k, v in z_obs.items()}  # keep at most 3 frames
         b, t = z_obs["visual"].shape[:2]                                  # t is now between 1 and history
         # No action has been chosen yet, so the action slot is zeros; predict() fills it.
@@ -435,7 +435,7 @@ class DinoWM(nn.Module):
         action. In imagination the K-WM model then draws S ~ pi_hat and folds
         it with F, so one ``predict`` call gives one branch of the future.
         """
-        z = belief.z.clone()  # never modify the caller's belief in place
+        z = belief.z.clone()                                        # never modify the caller's belief in place
         # action[:, None]: (b, 10) -> (b, 1, 10), a one-frame sequence for the
         # embedding; _tile -> (b, 1, P, 10); [:, 0] drops the frame axis -> (b, P, 10).
         z[:, -1, :, self._action] = self._tile(self.encode_act(action[:, None]))[:, 0]
@@ -459,8 +459,8 @@ class DinoWM(nn.Module):
         its prediction away, K-WM keeps it and only lets the observation in
         through the priced samples.
         """
-        z_obs = self.encode_obs(obs)  # the one real frame: (b, 1, P, 384) and (b, 1, 10)
-        z = belief.z.clone()          # keep the caller's belief unchanged
+        z_obs = self.encode_obs(obs)     # the one real frame: (b, 1, P, 384) and (b, 1, 10)
+        z = belief.z.clone()             # keep the caller's belief unchanged
         # Overwrite the visual and proprio parts of the last frame with the real thing.
         z[:, -1, :, self._visual] = z_obs["visual"][:, -1]
         # proprio emb (b, 1, 10) -> (b, 1, P, 10) -> last frame (b, P, 10)
@@ -500,7 +500,7 @@ class DinoWM(nn.Module):
         kwm_default.yaml, docs/subsystems/training.md), and training unrolls
         the filter over a window of steps rather than one teacher-forced pass.
         """
-        h = self.cfg.history  # 3
+        h = self.cfg.history                            # 3
         # Encode all four frames with their actions. With images this runs DINOv2
         # (no gradient); with cached tokens it is just the concatenation.
         z = self.encode(batch["obs"], batch["action"])  # (b, 4, P, 404)
@@ -510,7 +510,7 @@ class DinoWM(nn.Module):
         # flows into the target side (the proprio encoder would otherwise be
         # trained to make its own targets easy).
         z_src, z_tgt = z[:, :h], z[:, 1:].detach()
-        z_pred = self.predict_z(z_src)  # (b, 3, P, 404); output i predicts frame i + 1
+        z_pred = self.predict_z(z_src)                  # (b, 3, P, 404); output i predicts frame i + 1
 
         # Everything except the action dims: 0:394 on Push-T. The predictor's
         # action outputs have no target (actions are chosen, not predicted).
@@ -523,7 +523,7 @@ class DinoWM(nn.Module):
             "z_visual_loss": F.mse_loss(z_pred[..., self._visual], z_tgt[..., self._visual]),
             "z_proprio_loss": F.mse_loss(z_pred[..., self._proprio], z_tgt[..., self._proprio]),
         }
-        return z_loss, components  # train.py backpropagates z_loss and logs every entry of components
+        return z_loss, components                       # train.py backpropagates z_loss and logs every entry of components
 
     def configure_optimizers(self) -> list[torch.optim.Optimizer]:
         """DINO-WM's two AdamW optimizers (train.py:308-332); the encoder is frozen.
@@ -629,11 +629,11 @@ class _StandIn(nn.Module):
             # Not a dict at all (e.g. an enum value): keep it aside, carry no module state.
             self.__dict__["_standin_state"] = state
             state = {}
-        if "_parameters" not in state:  # a dict, but not a module's __dict__
+        if "_parameters" not in state:                        # a dict, but not a module's __dict__
             # Not a pickled nn.Module, so give it the bookkeeping attributes
             # (_parameters, _modules, ...) that nn.Module methods expect.
             nn.Module.__init__(self)
-        self.__dict__.update(state)  # adopt the pickled attributes, including _parameters and _modules
+        self.__dict__.update(state)                           # adopt the pickled attributes, including _parameters and _modules
         # Let nn.Module fill in any attributes that newer PyTorch versions
         # expect but an old pickle lacks.
         nn.Module.__setstate__(self, self.__dict__.copy())
@@ -658,7 +658,7 @@ def _stand_in_for(module: str, name: str) -> type:
         # type(name, bases, namespace) creates a new class at runtime: a
         # subclass of _StandIn with the original's name, for readable errors.
         _STAND_INS[key] = type(name, (_StandIn,), {"__module__": "kwm.standin." + module, "_origin": f"{module}.{name}"})
-    return _STAND_INS[key]  # the same class every time, so isinstance checks stay consistent
+    return _STAND_INS[key]     # the same class every time, so isinstance checks stay consistent
 
 
 class _RemapUnpickler(pickle.Unpickler):
@@ -708,7 +708,7 @@ def load_released_checkpoint(model: DinoWM, path: str | Path, map_location: str 
     payload = torch.load(Path(path), map_location=map_location, weights_only=False, pickle_module=_remap_pickle)
     # payload is a dict like {"epoch": ..., "predictor": <stand-in>, "action_encoder": <stand-in>, ...}.
     missing = [k for k in CHECKPOINT_MODULES if k not in payload]
-    if missing:  # not a DINO-WM checkpoint, or a different format
+    if missing:                                                  # not a DINO-WM checkpoint, or a different format
         raise KeyError(f"checkpoint {path} has no {missing}; keys are {sorted(payload)}")
     for key in CHECKPOINT_MODULES:                               # "predictor", "action_encoder", "proprio_encoder"
         state = payload[key].state_dict()                        # the stand-in's tensors, under the original names
