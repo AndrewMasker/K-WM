@@ -33,7 +33,7 @@ class TrainSettings:
     device: str = "auto"               # auto = cuda if available
     log_every: int = 50                # log training metrics every N optimizer steps
     val_batches: Optional[int] = 50    # validation batches per epoch; null = all
-    precision: str = "fp32"            # fp32 | tf32 (TF32 matmuls) | bf16 (autocast to bfloat16 on CUDA)
+    precision: str = "bf16"            # fp32 | tf32 (TF32 matmuls) | bf16 (autocast to bfloat16 on CUDA)
     save_every: int = 10               # write a weights-only epoch_N.pt every N epochs (0 = last.pt only)
     resume: Optional[str] = None       # path to a run checkpoint (e.g. runs/.../checkpoints/last.pt) to continue
 
@@ -60,7 +60,7 @@ class EvalSchema:
     results_dir: str = "results"    # where the results JSON goes
     out_stem: Optional[str] = None  # set by kwm.eval: results/<name>_<suite>_<time>, the JSON and the suite's folder
     device: str = "auto"            # cuda if available
-    precision: str = "fp32"         # fp32 | tf32 | bf16 (autocast to bfloat16 on CUDA)
+    precision: str = "bf16"         # fp32 | tf32 | bf16 (autocast to bfloat16 on CUDA)
     data: Any = None                # replaced by the run's data config when run= is given
     model: Any = None               # replaced by the run's model config when run= is given
     planner: Any = None             # the planner the suite uses
