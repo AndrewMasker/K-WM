@@ -16,14 +16,8 @@ why DINO-WM encodes frames on the fly instead. Use ``--episodes`` to cache a
 subset, or train from video (``data.use_cache=false``). Reproducing DINO-WM's
 planning result with its released checkpoint needs no cache at all.
 
-The tokens are DINO-WM's 196-patch tokens (frames resized to 196 px), not the
-256-patch tokens K-WM's own config describes; see
-kwm/models/dino_wm/encoder.py.
-
-For K-WM: K-WM is meant to train from cached tokens (its encoders are frozen,
-docs/subsystems/perception.md "Feature cache"), so a K-WM cache would be
-built the same way, with K-WM's encoder settings (224 px, 256 patches) and
-possibly a fixed PCA (kwm/data/pca.py) applied afterwards.
+The tokens are DINO-WM's 196-patch tokens (frames resized to 196 px, not 224;
+see kwm/models/dino_wm/encoder.py).
 """
 
 from __future__ import annotations
@@ -34,7 +28,8 @@ from pathlib import Path
 import torch
 
 from kwm.data.datasets import PushTTrajectories, read_video
-from kwm.models.dino_wm.encoder import DinoV2Encoder, preprocess_frames
+from kwm.data.pusht import preprocess_frames
+from kwm.models.dino_wm.encoder import DinoV2Encoder
 
 
 @torch.no_grad()

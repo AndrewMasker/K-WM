@@ -1,4 +1,0 @@
-# Knowledge-token normalization for K-WM (docs/subsystems/knowledge_state.md); lands at model.norm.
-name: layernorm
-eps: 1.0e-5
-affine: false

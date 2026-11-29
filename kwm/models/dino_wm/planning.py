@@ -5,8 +5,7 @@ planning/objectives.py (MIT licence, see LICENSE_DINO_WM). Settings are those
 of conf/plan_pusht.yaml.
 
 This is deliberately DINO-WM-specific and kept next to the model, so the
-baseline can be reproduced exactly. The shared planner in kwm/planning/ is
-separate and is the one both methods use in the matched comparison.
+baseline can be reproduced exactly.
 
 Things worth knowing about DINO-WM's CEM
 ----------------------------------------
@@ -50,14 +49,6 @@ narrows it onto the sequences the model thinks work best::
 Cost of one plan on Push-T: 30 iterations x 300 candidates x 5 predictor
 steps = 45,000 predictor steps per goal (docs/method_overview.md, "Starting
 settings").
-
-For K-WM: K-WM's planner (kwm/planning/cem.py, docs/subsystems/planning.md)
-runs the same CEM loop, with three changes. The rollout is P and F instead of
-the ViT. The cost is D(final imagined K) against the goal tokens. Each
-candidate is scored over N sampled worlds that are shared by every candidate
-(common random numbers), and those per-world costs are combined as mean plus
-beta times std. ``plan_cem`` and ``objective_last`` below are the template
-for that file.
 """
 
 from __future__ import annotations
@@ -68,7 +59,9 @@ import numpy as np
 import torch
 
 from .config import CEMConfig
-from .model import PUSHT_STATS, DinoWM
+from kwm.data.pusht import PUSHT_STATS
+
+from .model import DinoWM
 
 
 def objective_last(z_obs_pred: Mapping[str, torch.Tensor], z_obs_goal: Mapping[str, torch.Tensor], alpha: float = 1.0) -> torch.Tensor:
@@ -251,12 +244,6 @@ def plan_mpc(
     each replan's full CEM mean in normalized units, of which the first
     ``n_taken_actions`` steps were executed}. "plans" is not in DINO-WM; the
     plan suite saves it so a figure can show what was intended.
-
-    For K-WM the loop is the same, with one difference that is the point of
-    the method: after executing, the new observation is *folded into the
-    belief* with ``correct`` (C and F) instead of starting a fresh belief from
-    one frame, so what K-WM has inferred so far (e.g. an occluded object or
-    friction) carries over between replans.
     """
     cfg = cfg or CEMConfig()                          # same defaults as plan_cem
     n_evals = obs_0["proprio"].shape[0]               # B, the number of episodes

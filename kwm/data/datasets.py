@@ -41,14 +41,6 @@ How a window is cut, for one episode (frameskip 5, num_frames 4)::
 The action attached to a frame is the 5 env actions that follow it, so
 ``action[i]`` is what moves frame i to frame i + 1. The last frame's action
 is carried along but never used by the loss (it would lead past the window).
-
-For K-WM: K-WM trains on longer windows ("a window of a few dozen steps",
-``train.window`` in kwm/config/schema.py) and from cached tokens rather than
-images. ``PushTWindows`` already takes any ``num_frames``, and the model's
-``train_window()`` is what sets it, so K-WM can reuse this loader. K-WM's
-own token cache is planned at 224 px (256 patches), see
-configs/data/pusht_dinov2.yaml, so it would be a second cache next to
-DINO-WM's 196-patch one.
 """
 
 from __future__ import annotations
@@ -61,8 +53,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from kwm.models.dino_wm.encoder import preprocess_frames
-from kwm.models.dino_wm.model import PUSHT_STATS
+from kwm.data.pusht import PUSHT_STATS, preprocess_frames
 
 
 def read_video(path: str | Path) -> np.ndarray:

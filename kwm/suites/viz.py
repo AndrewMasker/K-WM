@@ -24,10 +24,6 @@ For each mode in ``suite.modes`` it writes, into the folder
 
 The returned dict (written to JSON by kwm/eval.py) has, per mode, the
 success flag, the state distance and the paths of the three files.
-
-For K-WM: once the decoder D exists, a third panel showing D applied to the
-imagined rollout of the executed plan goes beside the real frames; that is
-the visual form of the rollout-error diagnostic (docs/subsystems/diagnostics.md).
 """
 
 from __future__ import annotations

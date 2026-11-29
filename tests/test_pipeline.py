@@ -24,7 +24,7 @@ from kwm.data.cache import build_cache
 from kwm.data.datasets import PushTTrajectories, PushTWindows
 from kwm.envs.base import make_env
 from kwm.envs.pusht import PushTEnv
-from kwm.models.dino_wm import PUSHT_STATS
+from kwm.data.pusht import PUSHT_STATS
 from kwm.models.dino_wm.encoder import DinoV2Encoder
 from kwm.suites.suites import denormalize_actions, sample_goal_segments
 
@@ -195,6 +195,12 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
         assert 0.0 <= res[mode]["success_rate"] <= 1.0
         assert len(res[mode]["success"]) == 2
     assert 1 <= res["mpc"]["replans"] <= 2                    # the cap of 2 was respected
+    # model.* overrides on the command line apply on top of the run's saved config.
+    from kwm.runs import load_run
+    _, plain = load_run(tmp_path, overrides=["model.fused_attention=false"])
+    assert plain.cfg.fused_attention is False
+    with pytest.raises(Exception, match="dpeth"):              # and are checked like any model setting
+        load_run(tmp_path, overrides=["model.dpeth=4"])
     (json_path,) = (tmp_path / "results").glob("*.json")      # a results file was written...
     folder = Path(res["episodes_dir"])                        # ...beside a folder of the same name
     assert folder == json_path.with_suffix("")
@@ -290,7 +296,7 @@ def test_configs_compose_with_dino_wm_defaults():
                                                      "chunk_size": 100}
     assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.frameskip == 5
     assert cfg.model.depth == 6 and cfg.model.fused_attention                        # defaults from DinoWMConfig
-    assert "norm" not in cfg.model                                                   # only K-WM's config has a norm
+    assert "norm" not in cfg.model                                                   # the old norm group is gone
     assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
     with pytest.raises(Exception):                                                   # a non-integer batch size must be rejected
         compose_cfg("train", ["experiment=dino_wm_pusht", "train.batch_size=lots"])  # typed by the schema
@@ -303,7 +309,29 @@ def test_model_and_planner_settings_are_checked_against_their_dataclasses(overri
         compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", override])
 
 
-def test_kwm_experiment_puts_its_norm_inside_the_model_config():
-    """The norm choice lives under configs/model/norm/ and lands at model.norm; model/norm= swaps it."""
-    assert compose_cfg("train", ["experiment=kwm_pusht"]).model.norm.name == "simnorm"
-    assert compose_cfg("train", ["experiment=kwm_pusht", "model/norm=layernorm"]).model.norm.name == "layernorm"
+def test_defaults_run_dino_wm_without_naming_an_experiment():
+    """Plain `python -m kwm.train` / `kwm.eval` compose DINO-WM on Push-T with the plan suite."""
+    t = compose_cfg("train", [])
+    assert (t.name, t.model.name, t.data.name, t.train.batch_size) == ("dino_wm_pusht", "dino_wm", "pusht", 32)
+    e = compose_cfg("eval", [])
+    assert (e.model.name, e.planner.name, e.suite.name) == ("dino_wm", "dino_wm_cem", "plan")
+
+
+def test_run_overrides_follow_the_run_model():
+    """With run=, model.* and data.* overrides are kept for load_run; swapping a group is refused."""
+    from kwm.eval import run_overrides
+
+    cli = ["run=runs/x", "model.fused_attention=false", "+data.root=/mnt/pusht", "suite=viz", "planner.opt_steps=4"]
+    assert run_overrides("runs/x", cli) == ["model.fused_attention=false", "data.root=/mnt/pusht"]
+    assert run_overrides(None, cli) == []                     # without a run, Hydra already applied them
+    for bad in ("model=dino_wm", "data=pusht_dinowm", "~model.checkpoint"):
+        with pytest.raises(ValueError, match="come from the run"):
+            run_overrides("runs/x", [bad])
+
+
+def test_make_env_rejects_keys_it_would_ignore():
+    """A suite.env key that PushTEnv does not take is an error, not silently dropped."""
+    env = {"name": "pusht", "render_size": 224, "with_velocity": True, "with_target": True, "goal_horizon": 5}
+    assert make_env(env, 2).n == 2
+    with pytest.raises(ValueError, match="success_pos"):
+        make_env({**env, "success_pos": 20.0}, 1)

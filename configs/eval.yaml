@@ -1,25 +1,18 @@
-# Entry config for `python -m kwm.eval`.
-#   python -m kwm.eval run=runs/kwm_pusht/<date> suite=diagnostics
-#   python -m kwm.eval run=runs/kwm_pusht/<date> suite=plan planner.iters=4
-#   python -m kwm.eval experiment=dino_wm_pusht suite=plan
-# With run=..., model and data come from that run's saved config; the groups
-# below are used only when no run is given.
+# Entry config for `python -m kwm.eval`. The top-level settings, their types and
+# defaults are EvalSchema in kwm/config/schema.py; this file picks the config groups.
+#   python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth            # DINO-WM's plan protocol
+#   python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=...              # one goal, as a video
+#   python -m kwm.eval run=runs/dino_wm_pusht/<time>                                  # a model trained here
+# With run=..., the model and data come from the run's saved config; model.* and
+# data.* overrides are applied on top of it (see kwm/eval.py).
 defaults:
   - eval_schema
-  - data: synthetic
-  - model: kwm
-  - loss: kwm_default
-  - planner: cem
-  - suite: diagnostics
+  - data: pusht_dinowm
+  - model: dino_wm
+  - planner: dino_wm_cem
+  - suite: plan
   - _self_
-  - experiment: null
-
-name: eval
-seed: 0
-run: null
-checkpoint: last.pt
-results_dir: results
-device: auto          # cuda if available
+  - experiment: dino_wm_pusht
 
 hydra:
   run:

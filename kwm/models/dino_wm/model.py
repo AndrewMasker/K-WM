@@ -1,11 +1,11 @@
-"""DINO-WM baseline wrapped behind the WorldModel interface (see docs/experiments/dino_wm_comparison.md).
+"""The DINO-WM baseline model (see docs/subsystems/dino_wm_baseline.md and docs/experiments/dino_wm_comparison.md).
 
 A PyTorch port of gaoyuezhou/dino_wm@0a9492f, models/visual_world_model.py
 (MIT licence, see LICENSE_DINO_WM), checked line by line against that file and
 conf/train.yaml. Paper: Zhou et al., arXiv:2411.04983 v2.
 
-How DINO-WM works, in K-WM's terms
-==================================
+How DINO-WM works
+=================
 State. DINO-WM has no learned belief. Its state is the last ``history = 3``
 frames, each frame being 196 frozen DINOv2 patch tokens. Onto every patch
 token it concatenates a 10-dim proprio embedding and a 10-dim action
@@ -36,42 +36,27 @@ left out here.
 Training loss. Teacher forcing over a window of ``history + 1 = 4`` frames
 spaced ``frameskip = 5`` env steps apart: encode all four, feed frames 0..2,
 and regress the outputs onto frames 1..3 with MSE over the visual and proprio
-dims (``z_loss``, visual_world_model.py:236-247). Targets are detached. Note
-for K-WM: the visual part of the target is frozen DINOv2 features, but the
-proprio part is the output of the *trained* proprio encoder, so 10 of the 394
-target dims are a learned (if detached) quantity.
+dims (``z_loss``, visual_world_model.py:236-247). Targets are detached. The
+visual part of the target is frozen DINOv2 features, but the proprio part is
+the output of the *trained* proprio encoder, so 10 of the 394 target dims are
+a learned (if detached) quantity.
 
 Frameskip. One model step covers 5 env steps. The 5 two-dim actions of a step
 are concatenated into one 10-dim action (datasets/traj_dset.py:107), and
 proprio/visual are taken only at every 5th frame.
 
 Normalization. Actions and proprio are z-scored with fixed Push-T statistics
-(datasets/pusht_dset.py:13-18, copied into PUSHT_STATS below). Actions are
-also divided by 100 *before* that (``action_scale``), so in env units an
-action is 100x the stored value.
+(datasets/pusht_dset.py:13-18, copied into PUSHT_STATS in kwm/data/pusht.py).
+Actions are also divided by 100 *before* that (``action_scale``), so in env
+units an action is 100x the stored value.
 
-The same five methods, side by side
-===================================
-K-WM will implement the same interface (kwm/models/base.py, still to be
-written; see docs/subsystems/README.md). This table is the quickest way to
-see what each K-WM piece replaces:
-
-==============  =====================================  ==============================================
-Method          DINO-WM (this file)                    K-WM (kwm/models/kwm/, Andrew's to write)
-==============  =====================================  ==============================================
-init_belief     encode 1-3 frames, no actions yet      K from a learned Gaussian, then one correction
-                                                       on O_0 (C draws S, F folds it in)
-predict         write action, run ViT, append frame    P: (K, a, eps) -> K_hat, Q, pi_hat; in
-                                                       imagination also S ~ pi_hat and F folds it
-correct         overwrite last frame with the real     R reads O, C gives pi, S ~ pi, F folds S
-                observation (no learning involved)     into K_hat (the only door for new info)
-decode          read the last frame's features         D(K) predicts the frozen tokens O
-loss            teacher-forced MSE on next frame       L_rec + KL terms + L_prop + L_var (+ L_roll)
-==============  =====================================  ==============================================
-
-Train, eval and the plan suite only talk to a model through these methods
-plus ``configure_optimizers``, ``train_window`` and ``trainable_state_dict``
-(see kwm/train.py), so once K-WM has them it runs through the same pipeline.
+How the rest of the repo uses it
+================================
+Training uses ``loss``, ``configure_optimizers``, ``train_window`` and
+``trainable_state_dict`` (kwm/train.py, kwm/runs.py). Planning uses
+``rollout`` and ``encode_obs`` (planning.py). ``init_belief``, ``predict``,
+``correct`` and ``decode`` are the step-by-step predict/correct interface of
+the method overview; only the tests call them so far.
 """
 
 from __future__ import annotations
@@ -92,25 +77,6 @@ from .embeddings import ProprioceptiveEmbedding
 from .encoder import DinoV2Encoder
 from .predictor import ViTPredictor
 
-# datasets/pusht_dset.py:13-18. State is [agent x, agent y, T x, T y, T angle,
-# agent vx, agent vy]; proprio is [agent x, agent y, agent vx, agent vy].
-# Actions here are in dataset units (env units / 100).
-#
-# How they are used (kwm/data/datasets.py and kwm/suites/suites.py):
-#   normalized action  = (rel_action_pixels / action_scale - action_mean) / action_std
-#   normalized proprio = (proprio - proprio_mean) / proprio_std
-# "state_*" is listed for completeness; the raw state is never normalized
-# because it only feeds the success test.
-PUSHT_STATS = {
-    "action_mean": torch.tensor([-0.0087, 0.0068]),
-    "action_std": torch.tensor([0.2019, 0.2002]),
-    "state_mean": torch.tensor([236.6155, 264.5674, 255.1307, 266.3721, 1.9584, -2.93032027, 2.54307914]),
-    "state_std": torch.tensor([101.1202, 87.0112, 52.7054, 57.4971, 1.7556, 74.84556075, 74.14009094]),
-    "proprio_mean": torch.tensor([236.6155, 264.5674, -2.93032027, 2.54307914]),
-    "proprio_std": torch.tensor([101.1202, 87.0112, 74.84556075, 74.14009094]),
-    "action_scale": 100.0,
-}
-
 # Model-config keys that run folders saved before kwm/models/dino_wm/config.py
 # existed carry but DINO-WM never read; DinoWM.from_config drops them.
 LEGACY_KEYS = ("modalities", "action_chunk", "norm")
@@ -125,12 +91,6 @@ class DinoWMBelief:
 
     ``extras`` is unused by DINO-WM; it is a place for a caller to hang extra
     per-belief data without changing the class.
-
-    For K-WM: the matching container is ``Belief`` in kwm/types.py
-    (docs/subsystems/knowledge_state.md): the prediction K_hat (B, N_k, d), the
-    slots Q (B, N_s, d) and C's probabilities pi (B, N_s, n_g, n_c), with the
-    folded world K (B, N_k, d) carried alongside. Note that DINO-WM's belief
-    grows with history and is ordered in time, while K-WM's has a fixed size.
     """
 
     z: torch.Tensor
@@ -145,7 +105,7 @@ class DinoWMBelief:
 class DinoWM(nn.Module):
     """DINO-WM: frozen DINOv2 + action/proprio embeddings + frame-causal ViT predictor.
 
-    Interface (the same five methods K-WM implements):
+    Step-by-step interface (the method overview's predict/correct loop; used by the tests):
         init_belief(obs)          encode the first observation(s)
         predict(belief, action)   imagine one model step (5 env steps)
         correct(belief, obs)      overwrite the prediction with a real observation
@@ -364,10 +324,6 @@ class DinoWM(nn.Module):
 
         obs: {"visual": (b, t, ...), "proprio": (b, t, 4)}; frames beyond the
         last ``history`` are dropped. Returns a belief with z (b, t', P, 404).
-
-        For K-WM this is where K starts as draws from a learned Gaussian and
-        the first observation O_0 is folded in by one correction step
-        (method overview, "Starting an episode").
         """
         z_obs = self.encode_obs(obs)                                      # {"visual": (b, t, P, 384), "proprio": (b, t, 10)}
         z_obs = {k: v[:, -self.cfg.history :] for k, v in z_obs.items()}  # keep at most 3 frames
@@ -386,11 +342,6 @@ class DinoWM(nn.Module):
         frame and keeps the last ``history`` frames. Matches one iteration of
         ``rollout``; DINO-WM's predictor is deterministic (dropout is off in
         eval mode), so there is no noise argument.
-
-        For K-WM this is P (kwm/models/kwm/predictor.py): it returns K_hat,
-        the slots Q and pi_hat, and takes slot noise eps as well as the
-        action. In imagination the K-WM model then draws S ~ pi_hat and folds
-        it with F, so one ``predict`` call gives one branch of the future.
         """
         z = belief.z.clone()                                        # never modify the caller's belief in place
         # action[:, None]: (b, 10) -> (b, 1, 10), a one-frame sequence for the
@@ -408,13 +359,7 @@ class DinoWM(nn.Module):
         Earlier frames, and their actions, are kept. DINO-WM itself never
         does this: its MPC restarts from ``init_belief`` on the latest frame
         each replan (see plan_mpc in planning.py). It is here so DINO-WM can
-        run in a K-WM-style filtering loop, e.g. for rollout diagnostics.
-
-        For K-WM this is the heart of the method: R reads O with queries from
-        K_hat, C outputs probabilities pi, S is drawn from pi, and F folds S
-        into K_hat (correction_model.md, fold_model.md). Where DINO-WM throws
-        its prediction away, K-WM keeps it and only lets the observation in
-        through the priced samples.
+        run in a predict/correct filtering loop, e.g. for rollout diagnostics.
         """
         z_obs = self.encode_obs(obs)     # the one real frame: (b, 1, P, 384) and (b, 1, 10)
         z = belief.z.clone()             # keep the caller's belief unchanged
@@ -429,9 +374,7 @@ class DinoWM(nn.Module):
         """Expected observation features of the last frame: {"visual": (b, P, 384), "proprio": (b, 10)}.
 
         For DINO-WM the state *is* in feature space, so decoding is just
-        reading the right slices. For K-WM this is D (kwm/models/kwm/decoder.py),
-        a learned cross-attention decoder that must reconstruct O from K; that
-        reconstruction is both K-WM's main collapse guard and its planning cost.
+        reading the right slices.
         """
         # belief.z[:, -1:] keeps a time axis of size 1 so separate_emb works; [:, 0] drops it.
         z_obs, _ = self.separate_emb(belief.z[:, -1:])
@@ -452,10 +395,6 @@ class DinoWM(nn.Module):
         frames as input, never its own earlier predictions; all three
         next-frame predictions come out of a single forward pass thanks to
         the frame-causal mask.
-
-        For K-WM the loss is a weighted set of terms (kwm/losses/, configs/loss/
-        kwm_default.yaml, docs/subsystems/training.md), and training unrolls
-        the filter over a window of steps rather than one teacher-forced pass.
         """
         h = self.cfg.history                            # 3
         # Encode all four frames with their actions. With images this runs DINOv2
@@ -502,8 +441,7 @@ class DinoWM(nn.Module):
         """(frames per training window, env steps between frames): (history + 1, frameskip) = (4, 5).
 
         kwm/train.py passes these to kwm/data/datasets.py to cut the
-        trajectories into windows. K-WM will return its own window length
-        here (a few dozen steps, ``train.window`` in the schema).
+        trajectories into windows.
         """
         return self.cfg.history + 1, self.cfg.frameskip  # 3 input frames + 1 target frame, 5 env steps apart
 

@@ -34,23 +34,6 @@ Shapes through one forward pass (Push-T, 3 frames of history)::
     6 x [Attention + MLP]   (b, 588, 404)    residual blocks; attention masked frame-causally
     final LayerNorm         (b, 588, 404)
     reshape in model.py  -> (b, 3, 196, 404) output frame i = prediction of frame i + 1
-
-How this compares with K-WM's prediction model P
--------------------------------------------------
-This predictor plays the role P plays in K-WM: it moves the state forward one
-step given an action. The differences are the point of the comparison
-(docs/experiments/dino_wm_comparison.md):
-
-- DINO-WM's state is *ordered* (a positional embedding per patch and frame);
-  K-WM's K is an unordered set, so P must use attention **without**
-  positional embeddings (kwm/modules/attention.py).
-- DINO-WM is deterministic and averages over uncertain outcomes; K-WM's P
-  also outputs slots Q and probabilities pi_hat so a rollout can branch.
-- DINO-WM attends over 588 tokens per step; K-WM's P attends over N_k = 64,
-  which is why K-WM can afford more candidate rollouts per plan.
-
-The building blocks below (pre-norm attention, MLP, residuals) are the same
-kind K-WM's P, C, F and D will be made of, so they are a good template.
 """
 
 from __future__ import annotations
@@ -229,8 +212,7 @@ class Transformer(nn.Module):
         """x: (b, n, dim) -> (b, n, dim), through every layer in order, then the final LayerNorm."""
         for attn, ff in self.layers:  # each item is the [Attention, FeedForward] pair of one layer
             # Residual connections: each sublayer adds a correction to x
-            # instead of replacing it. K-WM's P uses the same idea at the level
-            # of the whole step ("nothing changes" is the default update).
+            # instead of replacing it.
             x = attn(x) + x
             x = ff(x) + x             # then the per-token MLP, also residual
         return self.norm(x)           # final LayerNorm, as in lucidrains' ViT (its weights are "transformer.norm.*")

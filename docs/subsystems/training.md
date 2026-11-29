@@ -63,7 +63,7 @@ backprop through the window; carry K detached into the next window of the same e
 
 ## Settings still to choose
 
-d, N_k (starts at 64), N_s (starts at 16), Slot Attention iterations, free-bits value per slot (starts at 0.0625 nat), λ_roll and its horizon schedule, input-noise scale, PCA size, L_prop scale, variance-floor threshold τ (must match the token normalization), window length, chunk size.
+d, N_k, N_s, Slot Attention iterations, free-bits value per slot (starting values in the method overview), λ_roll and its horizon schedule, input-noise scale, PCA size, L_prop scale, variance-floor threshold τ (must match the token normalization), window length, chunk size.
 
 ## What to log every run
 

@@ -48,11 +48,6 @@ One step, end to end::
       -> target = agent position + 100 * action        (relative control)
       -> 10 x [PD controller sets agent velocity, pymunk advances 0.01 s]
       -> state (7,) and obs {"visual": (224, 224, 3) uint8, "proprio": (4,)}
-
-For K-WM: the env is shared by both methods, so nothing here changes for
-K-WM. It matters for K-WM in two ways: the success test in ``eval_state``
-is the metric of the DINO-WM comparison, and ``proprio`` is the measured
-agent state that L_prop is trained against.
 """
 
 from __future__ import annotations

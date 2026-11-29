@@ -9,10 +9,6 @@ patch tokens.
 pytest loads this file automatically before the tests in this folder, and
 any test can ask for a fixture just by naming it as an argument, e.g.
 ``def test_x(fake_pusht, fake_dino): ...``.
-
-For K-WM: the same fixtures let K-WM's tests run its model on real Push-T
-frames on CPU. ``FakeDino`` has 8-dim tokens, so a test model built from it
-uses ``visual_dim=8`` (see TINY_MODEL in tests/test_pipeline.py).
 """
 
 from __future__ import annotations

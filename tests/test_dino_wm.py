@@ -4,10 +4,6 @@ Everything runs on CPU with a tiny model and a stand-in for DINOv2, so no
 weights are downloaded.
 
 These tests double as worked examples of the model's shapes and contracts.
-For K-WM, tests/test_kwm_components.py is the matching (still empty) file:
-the same kinds of checks apply there, such as shapes, that permuting a
-set's tokens permutes the outputs the same way, and that information only flows
-where the method says it may (here: frame-causality; there: F never sees O).
 """
 
 from __future__ import annotations
@@ -32,7 +28,8 @@ from kwm.models.dino_wm import (
     plan_mpc,
 )
 from kwm.models.dino_wm.embeddings import ProprioceptiveEmbedding
-from kwm.models.dino_wm.encoder import DinoV2Encoder, preprocess_frames
+from kwm.data.pusht import preprocess_frames
+from kwm.models.dino_wm.encoder import DinoV2Encoder
 from kwm.models.dino_wm.predictor import ViTPredictor, frame_causal_mask
 
 ROOT = Path(__file__).resolve().parents[1]  # repository root
@@ -187,7 +184,7 @@ def test_correct_replaces_last_frame():
 
 
 def test_rejects_wrong_patch_count():
-    """Tokens with the wrong number of patches (e.g. 256-patch K-WM features) are refused."""
+    """Tokens with the wrong number of patches (e.g. 256-patch tokens from 224 px frames) are refused."""
     model = tiny_model()
     obs = random_obs(model, 1, 1)
     obs["visual"] = torch.randn(1, 1, 5, 8)  # 5 patches instead of 4

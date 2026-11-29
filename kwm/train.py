@@ -1,40 +1,26 @@
-"""Training entry point: python -m kwm.train experiment=<name> (see docs/subsystems/training.md).
+"""Training entry point: python -m kwm.train [overrides] (see docs/subsystems/dino_wm_baseline.md).
 
 Examples::
 
-    # Retrain DINO-WM on Push-T from video, as DINO-WM does
-    python -m kwm.train experiment=dino_wm_pusht
+    # Retrain DINO-WM on Push-T from video, as DINO-WM does (the default experiment)
+    python -m kwm.train
     # ... or from cached DINOv2 tokens (build them first with kwm.data.cache)
-    python -m kwm.train experiment=dino_wm_pusht data.use_cache=true model.load_encoder=false
+    python -m kwm.train data.use_cache=true model.load_encoder=false
 
 The loop is model-agnostic. It needs four things from the model:
 ``loss(batch) -> (loss, parts)``, ``configure_optimizers() -> [optimizers]``,
 ``train_window() -> (frames, frameskip)`` for the data windows, and
-optionally ``trainable_state_dict()`` for what to save. The ``loss`` config
-group is not used by models that define their own loss (DINO-WM).
+optionally ``trainable_state_dict()`` for what to save.
 
 What happens when you run it::
 
-    configs/train.yaml + experiment=... + overrides   (Hydra composes one config)
+    configs/train.yaml + experiment + overrides        (Hydra composes one config)
       -> build_model(cfg.model)                         registry: name -> model (kwm/components.py)
       -> model.configure_optimizers()
       -> model.train_window() -> build_datasets(...)    windows of (frames, frameskip)
       -> for each epoch: for each batch:
              loss, parts = model.loss(batch); backward; step every optimizer
          then validation loss, then save checkpoints/last.pt and epoch_N.pt
-
-For K-WM: this is where K-WM plugs in without any change to this file.
-kwm/models/kwm/model.py needs ``loss``, ``configure_optimizers`` and
-``train_window``, and a builder registered under ``kwm`` in
-kwm/components.py (configs/model/kwm.yaml has ``name: kwm``). Return the
-individual loss terms as ``parts`` so they are logged. One thing to decide
-when writing it: ``build_model`` is given only ``cfg.model`` (the ``norm``
-choice is already inside it, at ``model.norm``, from configs/model/norm/), while the loss weights
-live in the separate ``cfg.loss`` group (configs/loss/kwm_default.yaml), so
-they have to reach the model some other way, for example by passing
-``cfg.loss`` to the builder too. Note that ``loss(batch)`` sees a whole window at once, so K-WM's
-per-step filtering loop (P, C, F over the window, training.md "Training
-loop") runs inside ``loss``.
 """
 
 from __future__ import annotations

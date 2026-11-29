@@ -23,15 +23,6 @@ Where this sits in DINO-WM
 ``DinoWM.encode`` (model.py) calls these two embeddings once per frame and
 copies each result onto all 196 patch tokens of that frame, so every token
 of the predictor's input is ``[visual 384 | proprio 10 | action 10]``.
-
-For K-WM: K-WM has no equivalent of this file yet. In K-WM the action enters
-the prediction model P (kwm/models/kwm/predictor.py, see
-docs/subsystems/prediction_model.md) rather than being glued onto patch
-tokens, and in the method overview proprioception shows up as a *readout
-target* (L_prop, a content-query head in kwm/modules/heads.py), not as a
-token glued onto every patch. A small per-step linear
-embedding like this one is still a reasonable way for P to turn the 10-dim
-action chunk into a d-dim vector.
 """
 
 from __future__ import annotations

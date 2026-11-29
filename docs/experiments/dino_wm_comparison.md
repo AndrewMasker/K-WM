@@ -16,7 +16,7 @@ On fully observed Push-T, with the same frozen encoder, the same data and the sa
 | --- | --- | --- |
 | Dataset | 18,500 trajectories, made by replaying the released expert trajectories of Chi et al. (2024) with varying noise | Paper A.1.d, Table 11 |
 | Trajectory length | 100–300 steps | Paper Table 11 |
-| Train/val split | 90/10 (`split_ratio: 0.9`), dataset `pusht_noise` | `conf/env/pusht.yaml` |
+| Train/val split | Dataset `pusht_noise`, which arrives already split into `train/` and `val/`. DINO-WM's config has `split_ratio: 0.9`, but its Push-T loader never reads it | `conf/env/pusht.yaml`; `datasets/pusht_dset.py` |
 | Frameskip | 5: one model step covers 5 env actions, fed as one 10-dim action | Paper Table 11; `conf/train.yaml:45` |
 | History | 3 frames (`num_hist: 3`), predicting 1 | Paper Table 11; `conf/train.yaml:58–59` |
 | Image size | Frames are cropped to 224 (`img_size: 224`), then resized to 196 inside the world model before DINOv2, so each frame is 14×14 = 196 patches. This is why paper A.9 says 196×196. The released checkpoint only accepts 196 patches (see [../subsystems/dino_wm_baseline.md](../subsystems/dino_wm_baseline.md)) | `conf/train.yaml:44`; `models/visual_world_model.py:57–63`; paper A.9 |
@@ -68,7 +68,7 @@ The success check includes the **agent's** position, so a goal image also fixes 
 
 ### 1. Dataset
 
-- Use DINO-WM's `pusht_noise` dataset and its 90/10 split unchanged.
+- Use DINO-WM's `pusht_noise` dataset and its `train/` and `val/` split unchanged.
 - One K step per 5 env actions, matching their frameskip, so the action chunk is 5 × 2 = 10 dims.
 - DINOv2 ViT-S/14 patch tokens at 224×224, cached once (see [../subsystems/perception.md](../subsystems/perception.md)).
 - K-WM gets a 3-frame burn-in, so it sees the same context as DINO-WM's `num_hist: 3`.

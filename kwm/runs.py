@@ -18,10 +18,6 @@ Two kinds of checkpoint exist in this repo, and they are loaded differently:
   loaded by ``load_run`` with ``weights_only=True`` (safe).
 - DINO-WM's released ``model_latest.pth``: pickled whole modules, loaded by
   ``load_released_checkpoint`` in kwm/models/dino_wm/model.py (needs trust).
-
-For K-WM: nothing to change. If K-WM keeps a frozen part (e.g. an encoder
-used on the fly), giving the model a ``trainable_state_dict()`` keeps that
-part out of the checkpoint, and ``load_run`` will then accept its absence.
 """
 
 from __future__ import annotations
@@ -29,7 +25,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 from omegaconf import DictConfig, OmegaConf
@@ -78,8 +74,16 @@ def save_checkpoint(run_dir: Path, model, optimizers, epoch: int, step: int, kee
     return path
 
 
-def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str = "cpu"):
+def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str = "cpu",
+             overrides: Sequence[str] = ()):
     """Rebuild (config, model) from a run folder, with weights from checkpoints/<checkpoint>.
+
+    ``overrides`` are dotted ``key=value`` strings such as
+    ``model.fused_attention=false`` or ``data.root=/mnt/pusht``, applied on
+    top of the saved config before the model is built (``python -m kwm.eval``
+    passes the command line's ``model.*`` and ``data.*`` overrides). A model
+    key the model does not have fails when the model is built; one that
+    changes the architecture fails when the weights are loaded.
 
     The model is built by name from the saved ``model`` config, then the
     saved weights are loaded. Keys missing from the checkpoint are allowed
@@ -90,6 +94,8 @@ def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str
 
     run_dir = Path(run_dir)                        # accept a str too
     cfg = OmegaConf.load(run_dir / "config.yaml")  # the resolved config the run was trained with
+    if overrides:                                  # the command line's model.* / data.* changes
+        cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
     model = build_model(OmegaConf.to_container(cfg.model, resolve=True))  # same architecture, random weights
     # Plain tensors only: safe to load
     payload = torch.load(run_dir / "checkpoints" / checkpoint, map_location=map_location, weights_only=True)
