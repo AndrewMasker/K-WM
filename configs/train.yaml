@@ -1,16 +1,14 @@
-# Entry config for `python -m kwm.train`. Pick an experiment, then override anything:
-#   python -m kwm.train experiment=kwm_pusht model/norm=layernorm model.n_k=256
+# Entry config for `python -m kwm.train`. The top-level settings, their types and
+# defaults are TrainSchema and TrainSettings in kwm/config/schema.py; this file
+# picks the config groups. Override anything on the command line:
+#   python -m kwm.train train.precision=bf16 train.batch_size=16
+#   python -m kwm.train data.use_cache=true model.load_encoder=false
 defaults:
   - train_schema          # typed top level (kwm/config/schema.py)
-  - data: synthetic
-  - model: kwm
-  - loss: kwm_default
-  - planner: cem
+  - data: pusht_dinowm
+  - model: dino_wm
   - _self_
-  - experiment: null
-
-name: default
-seed: 0
+  - experiment: dino_wm_pusht
 
 hydra:
   run:

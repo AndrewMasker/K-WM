@@ -6,13 +6,10 @@ modes: [open_loop, mpc]  # open_loop: one plan, executed in full. mpc: replan ev
 max_replans: 4           # proposed cap (100 env steps); null = DINO-WM's uncapped setting
 chunks_per_replan: 5
 sim_early_stop: false    # DINO-WM stops CEM early when the simulator says every episode succeeds; true to copy it
-env:
+env:                     # PushTEnv's settings (kwm/envs/pusht.py); make_env rejects any other key
   name: pusht
   render_size: 224
   with_velocity: true
   with_target: true
-  encoder: dinov2_vits14
-  goal_source: dset
-  goal_horizon: 5
-  success_pos: 20.0
-  success_angle: 0.3490658503988659   # pi / 9
+  goal_horizon: 5        # model steps from start to goal (read by the suite, not the env)
+# The success test (within 20 px and pi / 9) is DINO-WM's and fixed in PushTEnv.eval_state.

@@ -35,8 +35,7 @@ class TrainSettings:
     device: str = "auto"          # auto = cuda if available
     log_every: int = 50           # log training metrics every N optimizer steps
     val_batches: int = 50         # validation batches per epoch; null = all
-    window: Optional[int] = None  # K-WM's training window (unused by DINO-WM)
-    precision: str = "fp32"
+    precision: str = "fp32"       # fp32 | tf32 (TF32 matmuls) | bf16 (autocast to bfloat16 on CUDA)
 
 
 @dataclass
@@ -46,9 +45,7 @@ class TrainSchema:
     name: str = "default"                                        # run name: runs/<name>/<time>/
     seed: int = 0                                                # passed to seed_everything
     data: Any = None                                             # the data group (configs/data/)
-    model: Any = None                                            # the model group (configs/model/), with norm inside it
-    loss: Any = None                                             # the loss group (configs/loss/)
-    planner: Any = None                                          # the planner group (configs/planner/)
+    model: Any = None                                            # the model group (configs/model/)
     train: TrainSettings = field(default_factory=TrainSettings)  # a fresh TrainSettings per config
 
 
@@ -58,17 +55,16 @@ class EvalSchema:
 
     name: str = "eval"            # prefix of the results file
     seed: int = 0                 # passed to seed_everything
-    run: Optional[str] = None     # a run folder from kwm.train; its saved config wins
+    run: Optional[str] = None     # a run folder from kwm.train; its saved model and data configs are used
     checkpoint: str = "last.pt"   # which file in <run>/checkpoints/ to load
     results_dir: str = "results"  # where the results JSON goes
     out_stem: Optional[str] = None  # set by kwm.eval: results/<name>_<suite>_<time>, the JSON and the suite's folder
     device: str = "auto"          # cuda if available
     data: Any = None              # replaced by the run's data config when run= is given
     model: Any = None             # replaced by the run's model config when run= is given
-    loss: Any = None              # unused by eval today; present so configs compose
     planner: Any = None           # the planner the suite uses
     suite: Any = None             # the suite group (configs/suite/)
-    train: Any = None             # present in saved run configs
+    train: Any = None             # set by the experiment (it serves train and eval); unused by eval
 
 
 def register_schemas() -> None:

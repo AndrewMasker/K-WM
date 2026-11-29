@@ -1,4 +1,4 @@
-"""Name-based registries that build each swappable component from its config (see docs/subsystems/README.md).
+"""Name-based registries that build each swappable component from its config (models in kwm/components.py, suites in kwm/suites/).
 
 Every config group entry has a ``name``. Train and eval never branch on that
 name; they look it up here. To add a method, write a builder that takes the
@@ -15,11 +15,6 @@ the function ``wrap``; Python then calls ``wrap(build)`` on the function
 below the decorator, which stores it in ``MODELS["dino_wm"]`` and gives it
 back unchanged. Later, ``build_model({"name": "dino_wm", ...})`` looks the
 name up and calls the stored builder with the whole config dict.
-
-For K-WM: register the K-WM builder in kwm/components.py under ``kwm``,
-the ``name`` in configs/model/kwm.yaml. Losses, norms and planners can get
-their own tables here the same way, so that train and eval never branch on
-a component's name.
 """
 
 from __future__ import annotations

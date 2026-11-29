@@ -1,13 +1,7 @@
 # @package _global_
-# DINO-WM on Push-T. Evaluate the released checkpoint:
-#   python -m kwm.eval experiment=dino_wm_pusht suite=plan model.checkpoint=<path>/model_latest.pth
-# or retrain it:
-#   python -m kwm.train experiment=dino_wm_pusht
-defaults:
-  - override /data: pusht_dinowm
-  - override /model: dino_wm
-  - override /loss: none
-  - override /planner: dino_wm_cem
-
+# DINO-WM on Push-T: the default experiment for both train and eval, so these run as is:
+#   python -m kwm.train                                                    # retrain DINO-WM
+#   python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth # evaluate the released checkpoint
+# The data, model and planner groups are the defaults in configs/train.yaml and eval.yaml.
 name: dino_wm_pusht
 train: {epochs: 100, batch_size: 32}   # DINO-WM's conf/train.yaml

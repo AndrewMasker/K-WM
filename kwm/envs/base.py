@@ -11,12 +11,6 @@ world model's normalization lives with the model and the plan suite, not here.
 
 Shapes use B for the number of episodes (one per goal), T for steps, A for
 the env action width (2 on Push-T) and D for the state width (7 on Push-T).
-
-For K-WM: nothing here is specific to a world model, so K-WM uses these
-envs unchanged. A new task (for example an occlusion test, see
-docs/subsystems/diagnostics.md) would add a single-episode env class with
-``prepare``, ``rollout``, ``step`` and ``eval_state`` like ``PushTEnv`` and a
-branch in ``make_env``.
 """
 
 from __future__ import annotations
@@ -112,10 +106,10 @@ def make_env(cfg: Mapping[str, Any], n: int) -> BatchEnv:
     if name == "pusht":                        # the only env so far
         from .pusht import PushTEnv
 
-        # Pass on only the keys PushTEnv takes. The suite's env config also
-        # holds other keys: goal_horizon is read by the plan suite, and
-        # encoder, goal_source, success_pos and success_angle are descriptive
-        # only (the success test's 20 px and pi / 9 are fixed in PushTEnv.eval_state).
-        kwargs = {k: cfg[k] for k in ("render_size", "with_velocity", "with_target") if k in cfg}
+        # Every key but these two goes to PushTEnv; goal_horizon is the suite's.
+        kwargs = {k: v for k, v in cfg.items() if k not in ("name", "goal_horizon")}
+        unknown = set(kwargs) - {"render_size", "with_velocity", "with_target"}
+        if unknown:                            # a key nothing would read: fail instead of ignoring it
+            raise ValueError(f"suite.env has keys PushTEnv does not take: {sorted(unknown)}")
         return SerialBatchEnv(lambda: PushTEnv(**kwargs), n)
     raise ValueError(f"unknown env {name!r}")  # a typo in suite.env.name, or an env not added yet

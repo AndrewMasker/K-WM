@@ -3,12 +3,6 @@
 ``kwm.registry._lookup`` imports this module before every lookup. Anything
 that registers with ``@register_model`` or ``@register_suite`` has to be
 imported from here, or its name will be missing from the registry.
-
-For K-WM: this is where the K-WM model gets wired in. A builder like the
-DINO-WM one below, registered as ``@register_model("kwm")``, that builds the
-model from configs/model/kwm.yaml is all train and eval need. The ``norm``
-choice arrives inside that dict as ``cfg["norm"]`` (configs/model/norm/);
-the ``loss`` group does not (see the note in kwm/train.py).
 """
 
 from kwm.registry import register_model

@@ -10,4 +10,3 @@ modalities:
 action_dim: 2
 action_chunk: 5                    # frameskip
 proprio_dim: 4                     # agent x, y, vx, vy
-state_dim: 7                       # agent x, y, T x, y, angle, agent vx, vy

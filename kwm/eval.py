@@ -1,26 +1,24 @@
-"""Evaluation entry point: python -m kwm.eval run=<dir> suite=<name> (see docs/subsystems/diagnostics.md and docs/subsystems/planning.md).
+"""Evaluation entry point: python -m kwm.eval [run=<dir>] [suite=<name>] (see docs/subsystems/dino_wm_baseline.md).
 
 Examples::
 
-    # DINO-WM's released Push-T checkpoint, DINO-WM's planning protocol
-    python -m kwm.eval experiment=dino_wm_pusht suite=plan model.checkpoint=checkpoints/pusht/model_latest.pth
+    # DINO-WM's released Push-T checkpoint, DINO-WM's planning protocol (suite=plan is the default)
+    python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
     # A model trained here: the run folder's saved config rebuilds it
-    python -m kwm.eval run=runs/dino_wm_pusht/20261128_120000 suite=plan planner=dino_wm_cem
+    python -m kwm.eval run=runs/dino_wm_pusht/20261128_120000
+    # The same, with one model setting changed on top of the run's config
+    python -m kwm.eval run=runs/dino_wm_pusht/20261128_120000 model.fused_attention=false
 
 With ``run=...``, the model and data come from that run's ``config.yaml`` and
 weights from ``checkpoints/<checkpoint>``; suite and planner still come from
-the command line. Results are written to ``<results_dir>/<name>_<suite>_<time>.json``,
+the command line. ``model.*`` and ``data.*`` overrides on the command line are
+applied on top of the run's config (``run_overrides`` below), and choosing a
+different group (``model=...``, ``data=...``) with ``run=`` is an error. Results are written to ``<results_dir>/<name>_<suite>_<time>.json``,
 and anything else a suite saves (episodes, videos) to the folder of the same name.
 
 Without ``run=...`` the model is built straight from the ``model`` config
 group, which is how DINO-WM's released checkpoint is evaluated
 (``model.checkpoint=...`` is loaded inside ``DinoWM.from_config``).
-
-For K-WM: a trained K-WM run is evaluated with ``run=runs/kwm_pusht/<time>``.
-The suite is chosen by name from the registry (``@register_suite`` in
-kwm/suites/suites.py). The plan suite is DINO-WM-specific today; the
-``diagnostics`` suite and a plan suite on the shared planner in
-kwm/planning/ are where K-WM's evaluation goes.
 """
 
 from __future__ import annotations
@@ -28,8 +26,10 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Sequence
 
 import hydra
+from hydra.core.hydra_config import HydraConfig
 import torch
 from omegaconf import DictConfig, OmegaConf, open_dict
 
@@ -42,8 +42,37 @@ from kwm.train import pick_device, seed_everything
 register_schemas()          # before Hydra composes configs/eval.yaml
 
 
-def evaluate(cfg: DictConfig) -> dict:
-    """Build or load the model, run the suite named in ``cfg.suite.name``, save and return its results."""
+def run_overrides(run: str | None, overrides: Sequence[str]) -> list[str]:
+    """The command-line overrides that must be applied on top of a run's saved config.
+
+    With ``run=...`` the model and data come from the run, so Hydra's own
+    ``model.*`` and ``data.*`` overrides would land on the defaults and be
+    thrown away. This returns them, as ``key=value``, so ``load_run`` can apply
+    them to the run's config instead. Swapping a whole group (``model=...``,
+    ``data=...``, ``model/...=``) or deleting a key (``~model.x``) cannot be
+    applied to a saved run, so it raises. Without a run there is nothing to do.
+    """
+    if run is None:
+        return []
+    keep = []
+    for o in overrides:
+        key = o.split("=", 1)[0]
+        bare = key.lstrip("+~")
+        if not bare.startswith(("model", "data")):  # suite, planner, results_dir, ...: Hydra applies these
+            continue
+        if bare in ("model", "data") or bare.startswith(("model/", "data/")) or key.startswith("~"):
+            raise ValueError(f"{o!r}: with run=..., the model and data come from the run's config; "
+                             "change single settings instead, e.g. model.fused_attention=false")
+        keep.append(o.lstrip("+"))
+    return keep
+
+
+def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
+    """Build or load the model, run the suite named in ``cfg.suite.name``, save and return its results.
+
+    ``overrides`` are applied on top of a run's saved config (see ``run_overrides``);
+    they are ignored without ``run=``, where Hydra has already applied them.
+    """
     t_start = time.time()
     seed_everything(cfg.seed)                                  # reproducible evaluation
     device = pick_device(cfg.device)                           # cuda if available
@@ -52,8 +81,10 @@ def evaluate(cfg: DictConfig) -> dict:
     log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}")
     if cfg.run is not None:                                    # evaluate a model trained by kwm.train
         # The saved config and the model with that run's weights
+        if overrides:
+            log(f"[eval] applying {' '.join(overrides)} on top of the run's config")
         with stage(f"[eval] loading {cfg.run} ({cfg.checkpoint})"):
-            run_cfg, model = load_run(cfg.run, cfg.checkpoint)
+            run_cfg, model = load_run(cfg.run, cfg.checkpoint, overrides=overrides)
         with open_dict(cfg):                                   # the run decides what the model and its data are
             cfg.model, cfg.data = run_cfg.model, run_cfg.data  # record what was really evaluated
     else:
@@ -86,7 +117,9 @@ def evaluate(cfg: DictConfig) -> dict:
 @hydra.main(version_base=None, config_path="../configs", config_name="eval")
 def main(cfg: DictConfig) -> None:
     """``python -m kwm.eval``: Hydra builds ``cfg`` from configs/eval.yaml and the command line."""
-    evaluate(cfg)  # tests call evaluate() directly
+    # The raw command-line overrides, so model.* / data.* can follow a run= model (see run_overrides).
+    task_overrides = list(HydraConfig.get().overrides.task)
+    evaluate(cfg, run_overrides(cfg.run, task_overrides))  # tests call evaluate() directly
 
 
 if __name__ == "__main__":  # run as `python -m kwm.eval`

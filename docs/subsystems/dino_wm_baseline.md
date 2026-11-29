@@ -23,7 +23,7 @@ The state holds up to `history = 3` such frames, so at most 588 tokens of width 
 
 The dataset transform resizes and centre-crops frames to 224 × 224 (`datasets/img_transforms.py`). The world model then resizes them again, to (224 // 16) × 14 = 196 pixels, before DINOv2 sees them (`models/visual_world_model.py:57–63`). The 16 is the VQ-VAE decoder's upsampling factor: DINO-WM wants a 14 × 14 grid that the decoder can upsample 16× back to 224. This is why the paper's A.9 says 196 × 196 while `conf/train.yaml` says `img_size: 224`.
 
-Consequence: **the released checkpoint only accepts 196 patches per frame**, because the predictor's positional embedding has exactly 3 × 196 positions. Features cached for K-WM at 224 × 224 (256 patches, `configs/data/pusht_dinov2.yaml`) cannot be fed to it. Cache DINO-WM's features with its own pipeline: `encoder.preprocess_frames` and then `DinoV2Encoder`.
+Consequence: **the released checkpoint only accepts 196 patches per frame**, because the predictor's positional embedding has exactly 3 × 196 positions. Features encoded at 224 × 224 (256 patches), as the method overview plans for K-WM, cannot be fed to it. Cache DINO-WM's features with its own pipeline: `preprocess_frames` (`kwm/data/pusht.py`) and then `DinoV2Encoder`; `python -m kwm.data.cache` does both.
 
 ### Normalization
 
@@ -90,7 +90,7 @@ Every model setting and its default is in `DinoWMConfig` (`kwm/models/dino_wm/co
 
 ## Planner
 
-`planning.py` holds DINO-WM's own planner, kept beside the model so the baseline can be reproduced exactly (`planning/cem.py`, `planning/mpc.py`, `planning/objectives.py`, settings from `conf/plan_pusht.yaml`). The shared planner in `kwm/planning/` is separate, and it is the one both methods use in the matched comparison.
+`planning.py` holds DINO-WM's own planner, kept beside the model so the baseline can be reproduced exactly (`planning/cem.py`, `planning/mpc.py`, `planning/objectives.py`, settings from `conf/plan_pusht.yaml`). The matched comparison is meant to run both methods through one shared planner, which is not written yet (see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md)).
 
 | Item | Value |
 | --- | --- |
@@ -136,11 +136,10 @@ The plan suite needs both downloads: the checkpoint for the model, and `data/pus
 
 To download by hand instead, unzip `pusht_noise.zip` so that `data/pusht_noise/train` and `data/pusht_noise/val` exist. Then put the Push-T checkpoint at `checkpoints/pusht/model_latest.pth`. DINO-WM's plan script expects it at `outputs/pusht/checkpoints/model_latest.pth` inside OSF's `checkpoints` folder.
 
-**3. Reproduce DINO-WM's Push-T result** with its checkpoint. This needs a GPU: CEM rolls out 300 candidates × 30 iterations for each of 50 goals.
+**3. Reproduce DINO-WM's Push-T result** with its checkpoint. DINO-WM on Push-T (`experiment=dino_wm_pusht`) and the plan suite are the defaults, so no other arguments are needed. This needs a GPU: CEM rolls out 300 candidates × 30 iterations for each of 50 goals.
 
 ```bash
-uv run python -m kwm.eval experiment=dino_wm_pusht suite=plan \
-    model.checkpoint=checkpoints/pusht/model_latest.pth
+uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 ```
 
 This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`, plus a folder of the same name holding one small `.npz` per goal and mode (`goal07_mpc.npz`, about 6 KB each). Each file has the start and goal states, the executed actions, the state at every frame, and each replan's plan, so any episode can be replayed exactly or drawn without rerunning the planner; `kwm/suites/episodes.py` lists the keys and has `load_episode` and `replay`. The paper reports 0.86 open-loop and 0.90 MPC (Table 8). To match DINO-WM's own setup exactly, add `suite.max_replans=null suite.sim_early_stop=true`. That removes the replan cap and turns on DINO-WM's simulator early stop, which is off by default because it uses ground truth. Use `suite.modes=[open_loop]` to run open-loop only.
@@ -148,8 +147,7 @@ This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`, plus a
 **Watching one goal.** `suite=viz` plans a single goal and saves it as a video, instead of scoring all 50:
 
 ```bash
-uv run python -m kwm.eval experiment=dino_wm_pusht suite=viz suite.goal_index=7 \
-    model.checkpoint=checkpoints/pusht/model_latest.pth
+uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth
 ```
 
 It uses the plan suite's seed, goal sampling, planner and success test, so `goal_index=i` is goal i of the 50. For each mode in `suite.modes` (open-loop by default; `suite.modes=[open_loop,mpc]` for both) it writes an mp4 of the executed episode beside the goal image, with the step, replan and outcome in a header, a PNG of the start, final and goal frames, and the same `.npz` episode the plan suite saves. All three go in the folder next to the JSON. One goal is a fiftieth of the plan suite's planning, so it is quick on a GPU.
@@ -161,17 +159,17 @@ It uses the plan suite's seed, goal sampling, planner and success test, so `goal
 **4. Retrain DINO-WM** (optional), from video as DINO-WM does:
 
 ```bash
-uv run python -m kwm.train experiment=dino_wm_pusht
-uv run python -m kwm.eval run=runs/dino_wm_pusht/<time> suite=plan planner=dino_wm_cem
+uv run python -m kwm.train
+uv run python -m kwm.eval run=runs/dino_wm_pusht/<time>
 ```
 
-A run folder holds `config.yaml`, `metrics.jsonl` and `checkpoints/last.pt` plus one checkpoint per epoch (see `kwm/runs.py`). `eval run=...` rebuilds the model from that folder's saved config.
+A run folder holds `config.yaml`, `metrics.jsonl` and `checkpoints/last.pt` plus one checkpoint per epoch (see `kwm/runs.py`). `eval run=...` rebuilds the model from that folder's saved config. `model.*` and `data.*` overrides on the same command line are applied on top of it (for example `data.root=...` on another machine, or `model.fused_attention=false`); choosing a different group such as `model=...` with `run=` is an error.
 
 **Training from cached tokens.** The model accepts DINOv2 tokens in place of images, so the encoder can run once ahead of time:
 
 ```bash
 uv run python -m kwm.data.cache --root data/pusht_noise --out data/cache/pusht_dinowm_196 --episodes 500
-uv run python -m kwm.train experiment=dino_wm_pusht data.use_cache=true model.load_encoder=false data.n_episodes=500
+uv run python -m kwm.train data.use_cache=true model.load_encoder=false data.n_episodes=500
 ```
 
 Each frame costs 150 KB at float16. The full dataset is 18,500 episodes of 100–300 frames, which comes to several hundred GB, and that is why DINO-WM encodes on the fly. A cache makes sense for subsets and for quick experiments. DINO-WM uses no image augmentation, so training from the cache gives exactly the same signal as training from video.

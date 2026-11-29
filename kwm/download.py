@@ -46,9 +46,6 @@ How the script runs, top to bottom (``main``)::
     list_files()        ask OSF's API for every file in the project (paginated, folder by folder)
     get_checkpoint()    find_checkpoint -> download it, or find_checkpoint_zip -> download -> extract_checkpoint
     get_dataset()       find_dataset_zip -> download -> extract_dataset -> delete the zip
-
-For K-WM: nothing here is model-specific beyond the file names. K-WM trains
-on the same pusht_noise dataset, so it needs only ``--only dataset``.
 """
 
 from __future__ import annotations

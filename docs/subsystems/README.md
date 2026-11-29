@@ -38,6 +38,6 @@ In imagination the same picture runs without O, R and C: S is drawn from π̂ in
 ## Shared conventions
 
 - **Shapes** are written per batch element. B is batch size and T is the training window length.
-- **Defaults** listed in these docs are starting points copied from the overview, not tuned values. Change them in one place, the config, and update the doc's table.
+- **Numbers** (sizes, loss weights, planner settings) are written only in the [method overview](../method_overview.md); these docs point there instead of repeating them. Once K-WM code exists, each number moves to that code's config dataclass and the overview points to it, the way DINO-WM's settings live in `kwm/models/dino_wm/config.py`.
 - **Stop-gradient** is written sg(·).
 - **Open questions** at the end of each doc are local to that subsystem. Cross-cutting ones stay in the overview.

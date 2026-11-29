@@ -1,4 +1,4 @@
-"""Eval suites chosen by name: diagnostics and plan (see docs/subsystems/diagnostics.md and docs/subsystems/planning.md).
+"""The plan suite: DINO-WM's Push-T planning protocol, plus the helpers the viz suite shares (see docs/subsystems/dino_wm_baseline.md).
 
 The plan suite reproduces DINO-WM's Push-T planning protocol
 (gaoyuezhou/dino_wm@0a9492f, plan.py: PlanWorkspace, planning/evaluator.py):
@@ -29,14 +29,6 @@ Units at each boundary (the most common source of bugs here)::
       model_obs          -> {"visual": (n, 1, 3, 224, 224) in [-1, 1], "proprio": (n, 1, 4) z-scored}
     CEM plans           normalized, (n, 5, 10)
       denormalize_actions -> (n, 25, 2) env units
-
-For K-WM: the goal sampling, the start/goal rendering, ``ReplayFromStart``
-and the success metric are what the DINO-WM comparison holds fixed, so a
-K-WM plan suite should reuse them unchanged and swap only the planner
-(kwm/planning/ instead of ``plan_cem``/``plan_mpc``). In K-WM's MPC loop the
-new observation after each execution goes through ``model.correct`` into the
-belief, rather than starting from a fresh one-frame belief. The
-``diagnostics`` suite at the bottom is the stub for docs/subsystems/diagnostics.md.
 """
 
 from __future__ import annotations
@@ -53,8 +45,7 @@ from omegaconf import OmegaConf
 
 from kwm.data.datasets import PushTTrajectories
 from kwm.envs.base import BatchEnv, make_env
-from kwm.models.dino_wm.encoder import preprocess_frames
-from kwm.models.dino_wm.model import PUSHT_STATS
+from kwm.data.pusht import PUSHT_STATS, preprocess_frames
 from kwm.models.dino_wm.planning import CEMConfig, plan_cem, plan_mpc
 from kwm.progress import Progress, fmt_time, log, stage
 from kwm.registry import register_suite
@@ -408,14 +399,3 @@ def _summary(metrics: dict[str, np.ndarray], seconds: float) -> dict[str, Any]:
         "state_dist": [float(x) for x in metrics["state_dist"]],   # per goal
         "seconds": seconds,                                        # wall-clock time of the mode
     }
-
-
-@register_suite("diagnostics")
-def diagnostics_suite(cfg, model, device: torch.device) -> dict[str, Any]:
-    """Placeholder for the K-WM diagnostics (docs/subsystems/diagnostics.md).
-
-    The first one to write is rollout error against horizon: roll P and F
-    open-loop from a belief, decode each imagined step with D, and compare
-    with the real observations. Helpers belong in kwm/diagnostics/metrics.py.
-    """
-    raise NotImplementedError("the diagnostics suite is not written yet (docs/subsystems/diagnostics.md)")
