@@ -38,7 +38,7 @@ kwm/
   losses/        base.py, terms.py
   planning/      base.py, cem.py, mppi.py, costs.py
   diagnostics/   metrics.py
-  suites/        suites.py: diagnostics and plan eval suites; viz.py: one goal planned and saved as a video
+  suites/        suites.py: diagnostics and plan eval suites; viz.py: one goal as a video; episodes.py: saved episodes
   envs/          base.py
 configs/         train.yaml, eval.yaml, and groups data/ model/ norm/ loss/ planner/ suite/ experiment/
 tests/           one test file per area

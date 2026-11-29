@@ -11,16 +11,19 @@ action sequence from the start on every execute, so after the last one its
 ``last_obs`` already holds every frame of the episode, and those frames are
 what gets written.
 
-For each mode in ``suite.modes`` it writes, into ``results_dir``:
+For each mode in ``suite.modes`` it writes, into the folder
+``results/<name>_viz_<time>/`` beside the results JSON:
 
-- ``<name>_viz_goal<i>_<mode>_<time>.mp4``: the executed episode beside the
+- ``goal<i>_<mode>.npz``: the saved episode (kwm/suites/episodes.py), the
+  same file the plan suite writes for every goal.
+- ``goal<i>_<mode>.mp4``: the executed episode beside the
   goal image, with the step, the replan (MPC) and the outcome in a header.
   The last frame is held for ``hold_seconds``.
-- ``<name>_viz_goal<i>_<mode>_<time>.png``: start, final and goal frames side
+- ``goal<i>_<mode>.png``: start, final and goal frames side
   by side, for a quick look without playing the video.
 
 The returned dict (written to JSON by kwm/eval.py) has, per mode, the
-success flag, the state distance and the paths of both files.
+success flag, the state distance and the paths of the three files.
 
 For K-WM: once the decoder D exists, a third panel showing D applied to the
 imagined rollout of the executed plan goes beside the real frames; that is
@@ -29,7 +32,6 @@ the visual form of the rollout-error diagnostic (docs/subsystems/diagnostics.md)
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +40,7 @@ import numpy as np
 import torch
 
 from kwm.registry import register_suite
-from kwm.suites.suites import cem_config, run_mode, setup_goals
+from kwm.suites.suites import cem_config, out_stem, run_mode, save_episodes, setup_goals
 
 HEADER = 40              # px of header bar above the panels, after scaling
 WHITE = (255, 255, 255)  # RGB
@@ -56,10 +58,10 @@ def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     g = setup_goals(cfg, model, device, n=i + 1, keep=[i])
     model.eval()                                             # no dropout while planning
     goal = g.obs["visual"][0, -1]                            # (224, 224, 3) uint8: the goal image
-    out_dir = Path(cfg.results_dir)
+    out_dir = out_stem(cfg)                                  # results/<name>_viz_<time>/, beside the JSON
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    results: dict[str, Any] = {"goal_index": i, "seed": s.seed, "planner": dict(cfg.planner)}
+    results: dict[str, Any] = {"goal_index": i, "seed": s.seed, "planner": dict(cfg.planner),
+                               "episodes_dir": str(out_dir)}
 
     for mode in s.modes:
         runner, m = run_mode(mode, cfg, model, g, cem, device)
@@ -68,12 +70,13 @@ def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
         # Env steps per replan, to label MPC frames; open loop is one "replan".
         per_replan = s.chunks_per_replan * model.cfg.frameskip if mode == "mpc" else len(frames)
 
-        stem = out_dir / f"{cfg.name}_viz_goal{i}_{mode}_{stamp}"
+        episode = save_episodes(out_dir, cfg, g, runner, m, mode, [i], model.cfg.frameskip)[0]
+        stem = out_dir / f"goal{i:02d}_{mode}"
         video = write_video(stem.with_suffix(".mp4"), frames, goal, mode, success, dist, per_replan,
                             fps=s.fps, scale=s.scale, hold_seconds=s.hold_seconds)
         image = write_summary(stem.with_suffix(".png"), frames[0], frames[-1], goal, success, dist, scale=s.scale)
         res = {"success": success, "state_dist": dist, "env_steps": len(frames) - 1,
-               "video": str(video), "image": str(image)}
+               "video": str(video), "image": str(image), "episode": episode}
         if mode == "mpc":
             res["replans"] = int(m["replans"])
         results[mode] = res

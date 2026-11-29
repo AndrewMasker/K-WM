@@ -56,6 +56,7 @@ from kwm.models.dino_wm.encoder import preprocess_frames
 from kwm.models.dino_wm.model import PUSHT_STATS
 from kwm.models.dino_wm.planning import CEMConfig, plan_cem, plan_mpc
 from kwm.registry import register_suite
+from kwm.suites.episodes import env_settings, save_episode
 
 
 # ----------------------------------------------------------------- goals
@@ -120,22 +121,26 @@ class ReplayFromStart:
         self.frameskip, self.device = frameskip, device           # for unit conversion and model inputs
         self.actions = np.zeros((env.n, 0, 2), dtype=np.float32)  # nothing executed yet
         self.cur_states = init_states                             # (B, 7): where each episode is now
-        # The last replay's raw env obs, {key: (B, T_so_far + 1, ...)}. Every
-        # execute replays from the start, so this is always the whole episode
-        # so far; the viz suite reads its frames. None until the first execute.
+        # The last replay's raw env obs {key: (B, T_so_far + 1, ...)} and states
+        # (B, T_so_far + 1, 7). Every execute replays from the start, so these
+        # always cover the whole episode so far; the viz suite reads the frames
+        # and the saved episodes the states. None until the first execute.
         self.last_obs: dict[str, np.ndarray] | None = None
+        self.states: np.ndarray | None = None
+        self.chunk_starts: list[int] = []  # env step at which each execute's actions begin (one per replan)
 
     def execute(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
         """Append (B, t, 10) normalized model actions and replay everything from the start states.
 
         Returns the latest frame as a one-frame model observation.
         """
+        self.chunk_starts.append(self.actions.shape[1])  # where this chunk starts, in env steps
         # Append along time: (B, T_so_far + 5t, 2)
         self.actions = np.concatenate([self.actions, denormalize_actions(actions, self.frameskip)], axis=1)
         # Replay everything from the start, as DINO-WM does
         obs, states = self.env.rollout(self.seeds, self.init_states, self.actions)
         self.cur_states = states[:, -1]  # the state after the last action
-        self.last_obs = obs              # the whole episode so far, for the viz suite
+        self.last_obs, self.states = obs, states  # the whole episode so far, for viz and the saved episodes
         # Only the last frame matters to the planner: {k: (B, ...)} -> model obs.
         return model_obs({k: v[:, -1] for k, v in obs.items()}, self.device)
 
@@ -171,6 +176,7 @@ class GoalSet:
     seeds: list[int]         # per-episode env seeds, (B,)
     init_states: np.ndarray  # (B, 7) start states, board units
     goal_states: np.ndarray  # (B, 7) what the success test compares against
+    goal_actions: np.ndarray # (B, 25, 2) env units: the dataset actions from start to goal
     obs: dict[str, np.ndarray]       # raw env obs of the replayed segment, see above
     obs_0: dict[str, torch.Tensor]   # start frame as a one-frame model obs
     obs_g: dict[str, torch.Tensor]   # goal frame as a one-frame model obs
@@ -205,8 +211,10 @@ def setup_goals(cfg, model, device: torch.device, n: int, keep: Sequence[int] | 
     # Step 2: replay them in the simulator.
     env = make_env(s.env, b)                                # one Push-T board per goal
     # (B, 25, 2) -> (B, 5, 10) so denormalize_actions can unchunk it -> (B, 25, 2) env units.
-    obs, states = env.rollout(seeds, init_states, denormalize_actions(data_actions.reshape(b, goal_h, -1), frameskip))
-    return GoalSet(env=env, seeds=seeds, init_states=init_states, goal_states=states[:, -1], obs=obs,
+    goal_actions = denormalize_actions(data_actions.reshape(b, goal_h, -1), frameskip)
+    obs, states = env.rollout(seeds, init_states, goal_actions)
+    return GoalSet(env=env, seeds=seeds, init_states=init_states, goal_states=states[:, -1],
+                   goal_actions=goal_actions, obs=obs,
                    obs_0=model_obs({k: v[:, 0] for k, v in obs.items()}, device),    # first frame: where planning starts
                    obs_g=model_obs({k: v[:, -1] for k, v in obs.items()}, device))   # last frame: the goal image
 
@@ -235,15 +243,51 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.de
         mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early)  # one plan, (B, 5, 10)
         runner.execute(mu)                                  # run all 25 env steps of it
         # Success and state distance per goal, judged on the final state
-        return runner, g.env.eval_state(g.goal_states, runner.cur_states)
+        m = g.env.eval_state(g.goal_states, runner.cur_states)
+        m["plans"] = mu.detach().cpu().numpy()[None]        # (1, B, 5, 10): the one plan, for the saved episodes
+        return runner, m
     if mode == "mpc":                                       # replan from each new observation
         out = plan_mpc(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
                        max_replans=s.max_replans, early_stop=early)
         m = g.env.eval_state(g.goal_states, runner.cur_states)  # distances at the final state
         m["success"] = out["success"]                       # sticky: success at any replan counts
         m["replans"], m["replans_to_success"] = out["replans"], out["replans_to_success"]
+        m["plans"] = out["plans"]                           # (replans, B, 5, 10)
         return runner, m
     raise ValueError(f"unknown planning mode {mode!r}; expected open_loop or mpc")
+
+
+def out_stem(cfg) -> Path:
+    """results/<name>_<suite>_<time>: the results JSON is this plus .json, and suites put their other files in this folder.
+
+    kwm/eval.py sets ``cfg.out_stem`` before running the suite so both agree;
+    a suite called some other way gets a fresh stem here.
+    """
+    if cfg.get("out_stem"):
+        return Path(cfg.out_stem)
+    return Path(cfg.results_dir) / f"{cfg.name}_{cfg.suite.name}_{time.strftime('%Y%m%d_%H%M%S')}"
+
+
+def save_episodes(folder: Path, cfg, g: GoalSet, runner: ReplayFromStart, m: dict[str, Any], mode: str,
+                  goal_indices: Sequence[int], frameskip: int) -> list[str]:
+    """Write one .npz per goal for this mode (kwm/suites/episodes.py has the format). Returns the paths.
+
+    ``goal_indices[b]`` is the plan-suite index of batch element b, used in the file name.
+    """
+    plans = m["plans"]                                       # (R, B, 5, 10) normalized
+    r, b, h, a = plans.shape
+    # (R, B, 5, 10) -> (R * B, 5, 10) -> (R * B, 25, 2) env units -> (R, B, 25, 2)
+    plans_env = denormalize_actions(torch.as_tensor(plans).reshape(r * b, h, a), frameskip).reshape(r, b, h * frameskip, -1)
+    paths = []
+    for j, gi in enumerate(goal_indices):
+        path = save_episode(
+            folder / f"goal{gi:02d}_{mode}.npz",
+            goal_index=gi, mode=mode, seed=g.seeds[j], init_state=g.init_states[j], goal_state=g.goal_states[j],
+            goal_actions=g.goal_actions[j], actions=runner.actions[j], states=runner.states[j],
+            replan_starts=np.array(runner.chunk_starts), plans=plans[:, j], plans_env=plans_env[:, j],
+            success=bool(m["success"][j]), state_dist=float(m["state_dist"][j]), env=env_settings(cfg.suite.env))
+        paths.append(str(path))
+    return paths
 
 
 # ------------------------------------------------------------------ suites
@@ -261,15 +305,18 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     cem = cem_config(p)                                     # checks the planner first, before the slow setup
     g = setup_goals(cfg, model, device, s.n_goals)          # steps 1 and 2: 50 goals, replayed
     model.eval()                                            # no dropout while planning
-    results: dict[str, Any] = {"n_goals": s.n_goals, "seed": s.seed, "planner": dict(p)}  # filled in per mode below
+    folder = out_stem(cfg)                                  # one .npz per goal and mode goes in here
+    results: dict[str, Any] = {"n_goals": s.n_goals, "seed": s.seed, "planner": dict(p),
+                               "episodes_dir": str(folder)}  # filled in per mode below
 
     # Step 3, once per mode, in a fixed order.
     for mode in ("open_loop", "mpc"):
         if mode not in s.modes:
             continue
         t0 = time.time()                                    # wall-clock timing for this mode
-        _, m = run_mode(mode, cfg, model, g, cem, device)
+        runner, m = run_mode(mode, cfg, model, g, cem, device)
         res = _summary(m, time.time() - t0)                 # success rate, mean distance, per-goal lists, time
+        save_episodes(folder, cfg, g, runner, m, mode, range(s.n_goals), model.cfg.frameskip)
         if mode == "mpc":
             res["replans"] = m["replans"]                   # how many replans ran in total
             # JSON has no inf: None = never succeeded
