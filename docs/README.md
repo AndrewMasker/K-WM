@@ -7,6 +7,7 @@ Design documents, architecture guides, and experiment proposals for K-WM.
 | Path | What it holds |
 | --- | --- |
 | [general_architecture.md](general_architecture.md) | End-to-end walkthrough of the codebase: training and eval flows, Hydra config schemas, registries, subsystems, units, checkpoints, and tests |
+| [configs.md](configs.md) | Detailed guide to how Hydra, `ConfigStore` schemas, `_self_`, `experiment/` presets, and `--cfg` work in this repo |
 | [method_overview.md](method_overview.md) | Single source of truth for K-WM's method design (knowledge state **K**, predict/correct/fold **P**/**C**/**F**, losses, planning, diagnostics, and open questions) |
 | [subsystems/](subsystems/README.md) | Detailed per-subsystem specifications for K-WM and the DINO-WM baseline |
 | [experiments/](experiments/README.md) | Experiment proposals and evaluation protocols |
