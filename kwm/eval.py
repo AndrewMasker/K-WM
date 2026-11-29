@@ -6,13 +6,13 @@ Examples::
     python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
     # A model trained here: the run folder's saved config rebuilds it
     python -m kwm.eval run=runs/dino_wm_pusht/20261128_120000
-    # The same, with one model setting changed on top of the run's config
-    python -m kwm.eval run=runs/dino_wm_pusht/20261128_120000 model.fused_attention=false
+    # The same, with a runtime perf override (no need to touch cfg.model)
+    python -m kwm.eval run=runs/dino_wm_pusht/20261128_120000 perf.precision=fp32 perf.attention=explicit
 
 With ``run=...``, the model and data come from that run's ``config.yaml`` and
-weights from ``checkpoints/<checkpoint>``; suite and planner still come from
-the command line. ``model.*`` and ``data.*`` overrides on the command line are
-applied on top of the run's config (``run_overrides`` below), and choosing a
+weights from ``checkpoints/<checkpoint>``; suite, planner and perf still come
+from the command line. ``model.*`` and ``data.*`` overrides on the command line
+are applied on top of the run's config (``run_overrides`` below), and choosing a
 different group (``model=...``, ``data=...``) with ``run=`` is an error. Results are written to ``<results_dir>/<name>_<suite>_<time>.json``,
 and anything else a suite saves (episodes, videos) to the folder of the same name.
 
@@ -34,10 +34,11 @@ import torch
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from kwm.config.schema import register_schemas
+from kwm.perf import apply_perf, format_perf, perf_summary_dict, resolve_perf
 from kwm.progress import fmt_time, log, stage
 from kwm.registry import build_model, get_suite
 from kwm.runs import load_run
-from kwm.train import configure_precision, pick_device, seed_everything
+from kwm.train import pick_device, seed_everything
 
 register_schemas()          # before Hydra composes configs/eval.yaml
 
@@ -59,10 +60,10 @@ def run_overrides(run: str | None, overrides: Sequence[str]) -> list[str]:
         key = o.split("=", 1)[0]
         bare = key.lstrip("+~")
         if not (bare in ("model", "data") or bare.startswith(("model.", "data.", "model/", "data/"))):
-            continue                                           # suite, planner, results_dir, ...: Hydra applies these
+            continue                                           # suite, planner, perf, results_dir, ...: Hydra applies these
         if bare in ("model", "data") or bare.startswith(("model/", "data/")) or key.startswith("~"):
             raise ValueError(f"{o!r}: with run=..., the model and data come from the run's config; "
-                             "change single settings instead, e.g. model.fused_attention=false")
+                             "change single settings instead, e.g. data.root=/mnt/pusht")
         keep.append(o.lstrip("+"))
     return keep
 
@@ -76,10 +77,11 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
     t_start = time.time()
     seed_everything(cfg.seed)                                  # reproducible evaluation
     device = pick_device(cfg.device)                           # cuda if available
-    amp = configure_precision(cfg.precision, device)           # TF32 flags + autocast settings
+    perf = resolve_perf(cfg.perf, device)                      # TF32/bf16 flags, attention, compile, rollout batching
 
     gpu = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
-    log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}, precision {cfg.precision}")
+    log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}")
+    log(f"[eval] perf: {format_perf(perf, include_eval=True)}")
     if cfg.run is not None:                                    # evaluate a model trained by kwm.train
         # The saved config and the model with that run's weights
         if overrides:
@@ -94,6 +96,7 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
         with stage(f"[eval] building {cfg.model.name}" + (f" from {ckpt}" if ckpt else " (random weights)")):
             model = build_model(OmegaConf.to_container(cfg.model, resolve=True))
     model = model.to(device).eval()                            # evaluation mode: dropout off
+    apply_perf(model, perf)                                    # attention backend and torch.compile (after weights load)
     n_params = sum(p.numel() for p in model.parameters())
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     log(f"[eval] model: {n_params / 1e6:.1f}M parameters ({n_train / 1e6:.1f}M trainable)")
@@ -104,11 +107,12 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
     with open_dict(cfg):
         cfg.out_stem = str(stem)
     # Every suite has the signature (whole eval config, model, device) -> dict of results.
-    with torch.autocast(**amp):                                # bf16 on CUDA when enabled, no-op otherwise
+    with torch.autocast(**perf.amp):                           # bf16 on CUDA when enabled, no-op otherwise
         results = get_suite(cfg.suite.name)(cfg, model, device)
-    # Record what was evaluated next to the numbers.
+    # Record what was evaluated (and which perf settings ran) next to the numbers.
     results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
-               "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint, **results}
+               "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint,
+               "perf": perf_summary_dict(perf), **results}
     out = stem.with_name(stem.name + ".json")                  # e.g. results/dino_wm_pusht_plan_20261129_150000.json
     out.parent.mkdir(parents=True, exist_ok=True)              # make results/ if needed
     out.write_text(json.dumps(results, indent=2))              # human-readable JSON

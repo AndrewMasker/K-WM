@@ -96,6 +96,25 @@ class FeedForward(nn.Module):
         return self.net(x)  # nn.Sequential runs net.0, net.1, ... in order
 
 
+ATTENTION_MODES = ("explicit", "sdpa", "flex")
+
+
+def _build_frame_causal_block_mask(num_patches: int, n_tokens: int, device: torch.device):
+    """Build a FlexAttention ``BlockMask`` for frame-causal attention over ``n_tokens`` tokens.
+
+    Cached by ``ViTPredictor`` once per ``(device, n_tokens)`` outside the
+    compiled graph, so all layers share one sparse block mask and ``torch.compile``
+    can fuse ``flex_attention`` into a single Triton kernel that skips masked
+    future-frame blocks completely.
+    """
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    def mask_mod(_b, _h, q_idx, kv_idx):
+        return (q_idx // num_patches) >= (kv_idx // num_patches)
+
+    return create_block_mask(mask_mod, B=None, H=None, Q_LEN=n_tokens, KV_LEN=n_tokens, device=device)
+
+
 class Attention(nn.Module):
     """Pre-norm multi-head self-attention with the frame-causal mask.
 
@@ -106,20 +125,27 @@ class Attention(nn.Module):
     Args:
         dim: token width (404 on Push-T).
         mask: (N, N) 0/1 tensor from ``frame_causal_mask``, N = frames * patches.
+        num_patches: patches per frame (196); used for the 1-frame unmasked fast path.
         heads: number of attention heads.
         dim_head: width of each head's queries, keys and values.
         dropout: dropout on the attention weights and on the output projection.
-        fused: use ``F.scaled_dot_product_attention`` instead of the explicit
-            softmax. Same weights and same result up to rounding.
+        attention: ``"explicit"`` (reference softmax), ``"sdpa"``
+            (``F.scaled_dot_product_attention``), or ``"flex"``
+            (``torch.nn.attention.flex_attention`` with a block-causal mask).
+            All three share identical weights and outputs up to float rounding.
 
     Shapes: (b, n, dim) -> (b, n, dim), with n <= N.
     """
 
-    def __init__(self, dim: int, mask: torch.Tensor, heads: int = 8, dim_head: int = 64, dropout: float = 0.0,
-                 fused: bool = False):
+    def __init__(self, dim: int, mask: torch.Tensor, num_patches: int, heads: int = 8, dim_head: int = 64,
+                 dropout: float = 0.0, attention: str = "sdpa"):
         """Create the q/k/v projection, the output projection and store the mask (see the class docstring)."""
         super().__init__()
-        self.fused = fused                  # which of the two forward paths to take
+        if attention not in ATTENTION_MODES:
+            raise ValueError(f"attention must be one of {ATTENTION_MODES}; got {attention!r}")
+        self.attention = attention          # "explicit" | "sdpa" | "flex"
+        self.num_patches = num_patches      # patches per frame: n <= num_patches is 1 bidirectional frame
+        self.dim_head = dim_head            # FlexAttention's compiled kernel requires dim_head >= 16
         inner_dim = dim_head * heads        # 1024 on Push-T
         # lucidrains skips the output projection only when it would be a no-op
         # (one head of exactly the token width). Never the case here.
@@ -137,15 +163,18 @@ class Attention(nn.Module):
         self.to_out = (
             nn.Sequential(nn.Linear(inner_dim, dim), nn.Dropout(dropout)) if project_out else nn.Identity()
         )
-        # A buffer moves with .to(device) like a parameter but gets no gradient.
-        # persistent=False keeps it out of the state dict, matching the checkpoint.
+        # Buffers move with .to(device) like parameters but get no gradient.
+        # persistent=False keeps them out of the state dict, matching the checkpoint.
         self.register_buffer("mask", mask, persistent=False)
+        self.register_buffer("mask_bool", mask != 0, persistent=False)  # precomputed bool mask for SDPA
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, block_mask=None) -> torch.Tensor:
         """Masked self-attention over the flat token sequence.
 
         Args:
             x: (b, n, dim), with n = frames * n_patches and frames <= history.
+            block_mask: optional FlexAttention ``BlockMask`` for ``n`` tokens,
+                built and cached by ``ViTPredictor`` when ``attention == "flex"``.
 
         Returns:
             (b, n, dim): for each token, a mix of the value vectors of the
@@ -158,16 +187,31 @@ class Attention(nn.Module):
         # (b, n, h * d) -> (b, h, n, d)
         q, k, v = (t.reshape(b, n, self.heads, -1).transpose(1, 2) for t in (q, k, v))
 
-        if self.fused:                          # two equivalent implementations; DinoWMConfig enables this path by default
-            # Same computation through PyTorch's fused kernel, which on GPU can
-            # avoid materializing the (b, heads, n, n) attention matrix. Equal
-            # to the path below up to float rounding (tests/test_dino_wm.py).
-            # Dropout on the attention weights only while training, as nn.Dropout does.
+        if self.attention != "explicit":        # "sdpa" or "flex": same weights and outputs up to float rounding
             p = self.dropout.p if self.training else 0.0
-            # A boolean attn_mask means True = may attend, the same convention as our 0/1 mask.
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=self.mask[:n, :n] != 0, dropout_p=p, scale=self.scale)
+            # FlexAttention skips masked future-frame blocks via a Triton kernel when compiled,
+            # but does not support attention dropout, tiny head_dim < 16 (unit tests), or CPU
+            # backward; fall back to SDPA in those cases, and always use unmasked SDPA for 1 frame.
+            use_flex = (
+                self.attention == "flex"
+                and p == 0.0
+                and self.dim_head >= 16
+                and block_mask is not None
+                and n > self.num_patches
+                and not (q.device.type == "cpu" and q.requires_grad)
+            )
+            if use_flex:
+                from torch.nn.attention.flex_attention import flex_attention
+
+                out = flex_attention(q, k, v, block_mask=block_mask, scale=self.scale)
+            else:
+                # For 1 frame (n <= num_patches) every token sees every token, so attn_mask=None
+                # unlocks FlashAttention-2 directly on CUDA; for 2+ frames pass the cached bool mask.
+                attn_mask = None if n <= self.num_patches else self.mask_bool[:n, :n]
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=p, scale=self.scale)
             return self.to_out(out.transpose(1, 2).reshape(b, n, -1))
 
+        # Explicit reference path (checked line by line against DINO-WM's vit.py):
         # Attention scores: every query against every key, per head. (b, h, n, d) @ (b, h, d, n) -> (b, h, n, n).
         dots = torch.matmul(q, k.transpose(-1, -2)) * self.scale
         # Slicing the mask to n tokens lets the same predictor run on fewer
@@ -189,8 +233,8 @@ class Transformer(nn.Module):
     Shapes: (b, n, dim) -> (b, n, dim).
     """
 
-    def __init__(self, dim: int, depth: int, heads: int, dim_head: int, mlp_dim: int, mask: torch.Tensor, dropout: float = 0.0,
-                 fused_attention: bool = False):
+    def __init__(self, dim: int, depth: int, heads: int, dim_head: int, mlp_dim: int, mask: torch.Tensor,
+                 num_patches: int, dropout: float = 0.0, attention: str = "sdpa"):
         """Stack ``depth`` (Attention, FeedForward) pairs that all share ``mask``; arguments as in those classes."""
         super().__init__()
         self.norm = nn.LayerNorm(dim)  # applied once after the last layer
@@ -200,7 +244,8 @@ class Transformer(nn.Module):
             [
                 nn.ModuleList(
                     [
-                        Attention(dim, mask, heads=heads, dim_head=dim_head, dropout=dropout, fused=fused_attention),
+                        Attention(dim, mask, num_patches, heads=heads, dim_head=dim_head, dropout=dropout,
+                                  attention=attention),
                         FeedForward(dim, mlp_dim, dropout=dropout),
                     ]
                 )
@@ -208,12 +253,19 @@ class Transformer(nn.Module):
             ]
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def set_attention(self, attention: str) -> None:
+        """Switch every attention layer's backend (``"explicit" | "sdpa" | "flex"``)."""
+        if attention not in ATTENTION_MODES:
+            raise ValueError(f"attention must be one of {ATTENTION_MODES}; got {attention!r}")
+        for attn, _ in self.layers:
+            attn.attention = attention
+
+    def forward(self, x: torch.Tensor, block_mask=None) -> torch.Tensor:
         """x: (b, n, dim) -> (b, n, dim), through every layer in order, then the final LayerNorm."""
         for attn, ff in self.layers:  # each item is the [Attention, FeedForward] pair of one layer
             # Residual connections: each sublayer adds a correction to x
             # instead of replacing it.
-            x = attn(x) + x
+            x = attn(x, block_mask=block_mask) + x
             x = ff(x) + x             # then the per-token MLP, also residual
         return self.norm(x)           # final LayerNorm, as in lucidrains' ViT (its weights are "transformer.norm.*")
 
@@ -237,7 +289,7 @@ class ViTPredictor(nn.Module):
         depth, heads, mlp_dim, dim_head: transformer sizes.
         dropout: inside attention and the MLP.
         emb_dropout: on the input after adding the positional embedding (0).
-        fused_attention: see ``Attention``.
+        attention: ``"explicit" | "sdpa" | "flex"`` (see ``Attention``).
 
     Shapes:
         input  (b, t * num_patches, dim) with t <= num_frames, frames in time order
@@ -256,12 +308,16 @@ class ViTPredictor(nn.Module):
         dim_head: int = 64,
         dropout: float = 0.0,
         emb_dropout: float = 0.0,
-        fused_attention: bool = False,
+        attention: str = "sdpa",
     ):
         """Build the mask, the positional embedding table and the transformer (see the class docstring for the arguments)."""
         super().__init__()
         self.num_patches = num_patches          # 196
         self.num_frames = num_frames            # 3: also the size of the positional table in frames
+        self.dim_head = dim_head                # kept for checking FlexAttention compatibility
+        self._attention = attention             # active attention backend across all layers
+        self._compiled = False                  # set True by compile_transformer()
+        self._block_masks: dict[tuple[str, int], object] = {}  # cached FlexAttention BlockMasks per (device, n)
         # Built once at full size (3 * 196 square); Attention slices it when fewer frames are given.
         mask = frame_causal_mask(num_patches, num_frames)
         # torch.randn init, as in the original (no truncated-normal scaling).
@@ -269,15 +325,41 @@ class ViTPredictor(nn.Module):
         self.pos_embedding = nn.Parameter(torch.randn(1, num_frames * num_patches, dim))
         self.dropout = nn.Dropout(emb_dropout)  # p = 0 on Push-T, so this is a no-op there
         # the 6 masked layers
-        self.transformer = Transformer(dim, depth, heads, dim_head, mlp_dim, mask, dropout, fused_attention)
+        self.transformer = Transformer(dim, depth, heads, dim_head, mlp_dim, mask, num_patches, dropout, attention)
+
+    def set_attention(self, attention: str) -> None:
+        """Switch the attention backend (``"explicit" | "sdpa" | "flex"``) without altering weights."""
+        self.transformer.set_attention(attention)
+        self._attention = attention
+
+    def compile_transformer(self, mode: str = "default") -> None:
+        """Compile ``self.transformer`` in-place so checkpoint ``state_dict`` keys stay unchanged."""
+        # In-place Module.compile() compiles forward without wrapping in OptimizedModule,
+        # so state_dict() never gains "_orig_mod." prefixes and checkpoints remain portable.
+        self.transformer.compile(mode=mode)
+        self._compiled = True
+
+    def _get_block_mask(self, n: int, device: torch.device):
+        """Cached FlexAttention ``BlockMask`` for ``n`` tokens on ``device``, or None when not needed."""
+        if self._attention != "flex" or self.dim_head < 16 or n <= self.num_patches:
+            return None                         # 1 frame uses unmasked FlashAttention-2 directly
+        key = (str(device), n)
+        if key not in self._block_masks:        # built at most once per (device, frame count): 2 masks for Push-T
+            self._block_masks[key] = _build_frame_causal_block_mask(self.num_patches, n, device)
+        return self._block_masks[key]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (b, t * num_patches, dim) with t <= num_frames. Returns the same shape."""
         n = x.shape[1]                       # total tokens = frames given * patches
         if n > self.pos_embedding.shape[1]:  # more than history frames: no position vectors left for them
             raise ValueError(f"got {n} tokens, predictor holds at most {self.pos_embedding.shape[1]}")
+        # Built outside the compiled transformer so Dynamo never traces create_block_mask().
+        block_mask = self._get_block_mask(n, x.device)
         # With t < num_frames frames, the first t frames' position vectors are used.
         # So a one-frame rollout start is "history slot 0", the second step slots 0-1, etc.
         x = x + self.pos_embedding[:, :n]
         x = self.dropout(x)                  # emb_dropout (0 on Push-T)
-        return self.transformer(x)           # (b, n, dim)
+        if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+            # Safe under compile_mode="reduce-overhead" (CUDA Graphs) across rollout()'s 5-step loop.
+            torch.compiler.cudagraph_mark_step_begin()
+        return self.transformer(x, block_mask=block_mask)  # (b, n, dim)

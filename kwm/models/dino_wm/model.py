@@ -77,9 +77,9 @@ from .embeddings import ProprioceptiveEmbedding
 from .encoder import DinoV2Encoder
 from .predictor import ViTPredictor
 
-# Model-config keys that run folders saved before kwm/models/dino_wm/config.py
-# existed carry but DINO-WM never read; DinoWM.from_config drops them.
-LEGACY_KEYS = ("modalities", "action_chunk", "norm")
+# Model-config keys that older run folders carry (before DinoWMConfig or before
+# perf settings moved to kwm/perf.py); DinoWM.from_config drops them cleanly.
+LEGACY_KEYS = ("modalities", "action_chunk", "norm", "fused_attention")
 
 
 @dataclass
@@ -126,6 +126,8 @@ class DinoWM(nn.Module):
         encoder: a ready-made frozen encoder (tests pass a tiny stand-in).
         load_encoder: if False and no encoder is given, build without one.
             The model then accepts cached tokens only, and nothing is downloaded.
+        attention: predictor attention backend (``"explicit" | "sdpa" | "flex"``);
+            ``kwm/perf.py:apply_perf`` can switch this after construction.
 
     Submodules (their names match the released checkpoint's keys):
         encoder          frozen DINOv2 (or None)
@@ -134,12 +136,14 @@ class DinoWM(nn.Module):
         predictor        the ViT in predictor.py
     """
 
-    def __init__(self, cfg: DinoWMConfig | None = None, encoder: nn.Module | None = None, load_encoder: bool | None = None):
+    def __init__(self, cfg: DinoWMConfig | None = None, encoder: nn.Module | None = None,
+                 load_encoder: bool | None = None, attention: str = "sdpa"):
         """Build the four submodules from ``cfg`` (see the class docstring for the arguments)."""
         super().__init__()
         # `cfg or DinoWMConfig()`: use the defaults when no config is given. Stored
         # on self so every method can read the sizes.
         self.cfg = cfg = cfg or DinoWMConfig()
+        self._fused_optimizer = False                                    # toggled by configure_perf()
         # The encoder is optional: with cached tokens it is never needed, and
         # loading it pulls DINOv2 from torch.hub.
         if load_encoder is None:                                         # not given: the config decides
@@ -162,8 +166,17 @@ class DinoWM(nn.Module):
             dim_head=cfg.dim_head,
             dropout=cfg.dropout,
             emb_dropout=cfg.emb_dropout,
-            fused_attention=cfg.fused_attention,
+            attention=attention,
         )
+
+    def configure_perf(self, perf: Any) -> None:
+        """Apply resolved runtime perf settings (attention backend, fused AdamW, predictor compile)."""
+        self.predictor.set_attention(perf.attention)
+        self._fused_optimizer = bool(perf.fused_optimizer)
+        if perf.compile:
+            # Compile only the hot transformer stack in-place (leaves state_dict keys clean and
+            # avoids compiling the frozen DINOv2 encoder or rollout's Python loop).
+            self.predictor.compile_transformer(mode=perf.compile_mode)
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "DinoWM":
@@ -174,8 +187,8 @@ class DinoWM(nn.Module):
         does not have or a value of the wrong type is an error here, not
         silently ignored. ``kwargs`` go to ``__init__`` (e.g. a ready-made ``encoder``).
         """
-        # Run folders saved before DinoWMConfig became the schema also hold
-        # these keys, which the model never used; drop them so old runs still load.
+        # Run folders saved before DinoWMConfig / kwm/perf.py existed may carry
+        # these keys; drop them so old runs still load cleanly.
         values = {k: v for k, v in dict(cfg).items() if k not in LEGACY_KEYS}
         if "frameskip" not in values and "action_chunk" in cfg:  # very old configs named it only action_chunk
             values["frameskip"] = cfg["action_chunk"]
@@ -430,11 +443,12 @@ class DinoWM(nn.Module):
         """
         return [
             # Optimizer 1: the ViT (about 19.9M parameters).
-            torch.optim.AdamW(self.predictor.parameters(), lr=self.cfg.predictor_lr),
+            torch.optim.AdamW(self.predictor.parameters(), lr=self.cfg.predictor_lr, fused=self._fused_optimizer),
             # Optimizer 2: both small embeddings together (110 + 50 = 160 parameters on Push-T).
             torch.optim.AdamW(
                 list(self.action_encoder.parameters()) + list(self.proprio_encoder.parameters()),
                 lr=self.cfg.action_encoder_lr,
+                fused=self._fused_optimizer,
             ),
         ]
 

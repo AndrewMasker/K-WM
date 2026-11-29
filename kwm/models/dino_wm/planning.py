@@ -94,19 +94,69 @@ def _repeat(obs: Mapping[str, torch.Tensor], i: int, n: int) -> dict[str, torch.
     return {k: v[i : i + 1].expand(n, *v.shape[1:]) for k, v in obs.items()}
 
 
-def _score(model: DinoWM, obs_0, z_goal, i: int, action: torch.Tensor, cfg: CEMConfig) -> torch.Tensor:
+def _score(model: DinoWM, obs_0, z_goal, i: int, action: torch.Tensor, alpha: float,
+           rollout_batch_size: int | None) -> torch.Tensor:
     """Cost of each candidate in ``action`` (N, horizon, A) for start/goal pair i, in chunks.
 
     Returns (N,) costs. Splitting into chunks changes nothing but peak memory:
     each candidate's rollout is independent of the others.
     """
-    costs = []                                             # one (chunk,) tensor of costs per chunk
-    for a in action.split(cfg.chunk_size or len(action)):  # chunks of (<= chunk_size, horizon, A)
+    costs = []                                               # one (chunk,) tensor of costs per chunk
+    for a in action.split(rollout_batch_size or len(action)):  # chunks of (<= rollout_batch_size, horizon, A)
         # imagine every candidate in the chunk from goal i's start frame
         z_obs, _ = model.rollout(_repeat(obs_0, i, len(a)), a)
         # compare each final frame with goal i
-        costs.append(objective_last(z_obs, _repeat(z_goal, i, len(a)), cfg.alpha))
+        costs.append(objective_last(z_obs, _repeat(z_goal, i, len(a)), alpha))
     return torch.cat(costs)
+
+
+def _score_batched(
+    model: DinoWM,
+    obs_0: Mapping[str, torch.Tensor],
+    z_goal: Mapping[str, torch.Tensor],
+    actions: torch.Tensor,
+    alpha: float,
+    rollout_batch_size: int | None,
+    on_goals_done: Callable[[int, list[float]], None] | None = None,
+) -> torch.Tensor:
+    """Score (B, N, horizon, A) candidates across all B goals in chunks of ``rollout_batch_size``.
+
+    Returns (B, N) costs. Packing multiple goals into one rollout batch better
+    utilizes the GPU when B > 1 and ``rollout_batch_size`` exceeds N (or does
+    not divide N), while keeping zero-copy views whenever a chunk belongs to a
+    single goal. Calls ``on_goals_done(first_goal, best_costs)`` whenever one
+    or more goals finish all N candidates.
+    """
+    b, n, h, a_dim = actions.shape
+    total = b * n                                            # total candidate rollouts this iteration
+    step = rollout_batch_size or total                       # None = all B * N candidates in one batch
+    flat_act = actions.reshape(total, h, a_dim)              # (B * N, horizon, A)
+    costs: torch.Tensor | None = None                        # allocated on chunk 0 to match objective_last's dtype
+    done_goals = 0                                           # how many goals have all N candidates scored
+    for start in range(0, total, step):
+        end = min(start + step, total)
+        act_chunk = flat_act[start:end]                      # (chunk, horizon, A)
+        g0, g1 = start // n, (end - 1) // n                  # pure Python ints: zero GPU syncs
+        if g0 == g1:                                         # whole chunk is one goal -> zero-copy expand view
+            obs_chunk = _repeat(obs_0, g0, end - start)
+            goal_chunk = _repeat(z_goal, g0, end - start)
+        else:                                                # chunk spans multiple goals -> gather by goal index
+            gid = torch.arange(start, end, device=actions.device) // n
+            obs_chunk = {k: v[gid] for k, v in obs_0.items()}
+            goal_chunk = {k: v[gid] for k, v in z_goal.items()}
+        z_obs, _ = model.rollout(obs_chunk, act_chunk)
+        chunk_costs = objective_last(z_obs, goal_chunk, alpha)
+        if costs is None:
+            costs = torch.empty(total, device=actions.device, dtype=chunk_costs.dtype)
+        costs[start:end] = chunk_costs
+        new_done = end // n
+        if on_goals_done is not None and new_done > done_goals:
+            # One small transfer for the goal(s) that just finished in this chunk.
+            finished = costs[done_goals * n : new_done * n].reshape(new_done - done_goals, n)
+            on_goals_done(done_goals, finished.min(dim=1).values.tolist())
+            done_goals = new_done
+    assert costs is not None
+    return costs.reshape(b, n)
 
 
 @torch.no_grad()                               # planning never trains anything
@@ -119,6 +169,8 @@ def plan_cem(
     generator: torch.Generator | None = None,
     early_stop: Callable[[torch.Tensor], bool] | None = None,
     progress: Callable[[dict], None] | None = None,
+    rollout_batch_size: int | None = None,
+    batch_goals: bool = True,
 ) -> tuple[torch.Tensor, list[float]]:
     """Plan one action sequence per start/goal pair (planning/cem.py:65-123).
 
@@ -135,11 +187,18 @@ def plan_cem(
         once more with {"early_stop": iter} if the simulator check ends the
         search. Only plain Python numbers already computed are passed, so it
         adds no GPU syncs.
+    rollout_batch_size: max candidates per ``model.rollout`` call (None = all
+        at once). Bounds peak GPU memory without changing the math.
+    batch_goals: if True, pack candidates across all B goals into shared
+        rollout chunks and refit all B Gaussians in one vectorized step. Uses
+        the same per-goal RNG draw order as ``batch_goals=False``.
 
     Returns the means (B, horizon, A), normalized actions, and the best cost
     found at each iteration, averaged over the batch.
     """
     cfg = cfg or CEMConfig()                   # DINO-WM's Push-T settings unless the caller passes others
+    if rollout_batch_size is not None and rollout_batch_size < 1:
+        raise ValueError(f"rollout_batch_size must be >= 1 or None, got {rollout_batch_size}")
     model.eval()                               # dropout off, so rollouts are deterministic
     device = next(model.parameters()).device   # run the search wherever the model lives (CPU or GPU)
     a_dim = model.cfg.model_action_dim         # 10
@@ -170,25 +229,50 @@ def plan_cem(
     z_goal = model.encode_obs(obs_goal)
     history: list[float] = []                  # best cost per iteration, for logging and tests
     for it in range(cfg.opt_steps):            # CEM iterations (30)
-        best = []                              # best cost of each goal in this iteration
-        for i in range(n_evals):               # each goal is planned on its own, as in DINO-WM
-            # 1. Sample candidates around the current Gaussian: (N, horizon, A).
-            noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
-            action = noise * sigma[i] + mu[i]  # reparameterize: N(0, 1) -> N(mu, sigma^2); (N, horizon, A)
-            action[0] = mu[i]                  # keep the current mean among the candidates
-            # 2. Score every candidate by imagining it with the world model.
-            cost = _score(model, obs_0, z_goal, i, action, cfg)
-            # 3. Keep the topk cheapest (the "elites").
-            top = torch.argsort(cost)[: cfg.topk]
-            best.append(cost[top[0]].item())   # top[0] is the single cheapest candidate
-            if progress is not None:           # the suites' status line (kwm/progress.py)
-                progress({"iter": it + 1, "iters": cfg.opt_steps, "goal": i + 1, "goals": n_evals,
-                          "best": best[-1], "prev_cost": history[-1] if history else None})
-            # 4. Refit the Gaussian to the elites. torch.std is the unbiased
-            #    (n - 1) estimate, matching DINO-WM.
-            mu[i] = action[top].mean(dim=0)
-            # (horizon, A): the spread of the elites, so the search narrows as they agree
-            sigma[i] = action[top].std(dim=0)
+        if batch_goals:
+            # Draw per-goal noise in the exact same order as DINO-WM's per-goal loop so
+            # batch_goals=True and batch_goals=False evaluate identical candidates.
+            noise = torch.stack([
+                torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
+                for _ in range(n_evals)
+            ])                                 # (B, N, horizon, A)
+            actions = noise * sigma[:, None] + mu[:, None]  # (B, N, horizon, A)
+            actions[:, 0] = mu                 # candidate 0 of every goal is its current mean
+
+            prev_cost = history[-1] if history else None
+
+            def _report_done(first_goal: int, mins: list[float], _it: int = it, _prev: float | None = prev_cost) -> None:
+                for offset, best_val in enumerate(mins):
+                    progress({"iter": _it + 1, "iters": cfg.opt_steps, "goal": first_goal + offset + 1,
+                              "goals": n_evals, "best": best_val, "prev_cost": _prev})
+
+            costs = _score_batched(model, obs_0, z_goal, actions, cfg.alpha, rollout_batch_size,
+                                   on_goals_done=_report_done if progress is not None else None)
+            top = torch.argsort(costs, dim=1)[:, : cfg.topk]  # (B, topk) elite indices per goal
+            elites = actions.gather(1, top[:, :, None, None].expand(-1, -1, cfg.horizon, a_dim))
+            mu = elites.mean(dim=1)            # (B, horizon, A)
+            sigma = elites.std(dim=1)          # (B, horizon, A), unbiased (n - 1) std matching DINO-WM
+            best = costs.gather(1, top[:, :1]).squeeze(1).tolist()  # one small transfer for all B goals
+        else:
+            best = []                          # best cost of each goal in this iteration
+            for i in range(n_evals):           # each goal is planned on its own, as in DINO-WM
+                # 1. Sample candidates around the current Gaussian: (N, horizon, A).
+                noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
+                action = noise * sigma[i] + mu[i]  # reparameterize: N(0, 1) -> N(mu, sigma^2); (N, horizon, A)
+                action[0] = mu[i]              # keep the current mean among the candidates
+                # 2. Score every candidate by imagining it with the world model.
+                cost = _score(model, obs_0, z_goal, i, action, cfg.alpha, rollout_batch_size)
+                # 3. Keep the topk cheapest (the "elites").
+                top = torch.argsort(cost)[: cfg.topk]
+                best.append(cost[top[0]].item())  # top[0] is the single cheapest candidate
+                if progress is not None:       # the suites' status line (kwm/progress.py)
+                    progress({"iter": it + 1, "iters": cfg.opt_steps, "goal": i + 1, "goals": n_evals,
+                              "best": best[-1], "prev_cost": history[-1] if history else None})
+                # 4. Refit the Gaussian to the elites. torch.std is the unbiased
+                #    (n - 1) estimate, matching DINO-WM.
+                mu[i] = action[top].mean(dim=0)
+                # (horizon, A): the spread of the elites, so the search narrows as they agree
+                sigma[i] = action[top].std(dim=0)
         history.append(float(np.mean(best)))   # average over goals
         # optional: ask the real simulator whether the current means already succeed
         if early_stop is not None and early_stop(mu):
@@ -231,6 +315,8 @@ def plan_mpc(
     generator: torch.Generator | None = None,
     early_stop: Callable[[torch.Tensor], bool] | None = None,
     progress: Callable[[dict], None] | None = None,
+    rollout_batch_size: int | None = None,
+    batch_goals: bool = True,
 ) -> dict[str, np.ndarray]:
     """Receding-horizon MPC around ``plan_cem`` (planning/mpc.py:73-140).
 
@@ -273,7 +359,8 @@ def plan_mpc(
         # Tag the planner's updates with this replan's number (it is bound now, via the default argument).
         cem_progress = None if progress is None else (lambda d, r=it + 1: progress({**d, "replan": r}))
         actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator,
-                              early_stop=early_stop, progress=cem_progress)
+                              early_stop=early_stop, progress=cem_progress,
+                              rollout_batch_size=rollout_batch_size, batch_goals=batch_goals)
         plans.append(actions.detach().float().cpu().numpy())  # kept for the saved episodes, not used here
         taken = actions[:, :n_taken_actions].clone()  # (B, n_taken, 10)
         # Episodes that already succeeded stand still (boolean-mask indexing over the batch).

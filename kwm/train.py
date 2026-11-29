@@ -37,6 +37,7 @@ from torch.utils.data import DataLoader
 
 from kwm.config.schema import register_schemas
 from kwm.data.datasets import build_datasets
+from kwm.perf import apply_perf, format_perf, resolve_perf
 from kwm.registry import build_model
 from kwm.runs import load_checkpoint, log_metrics, output_dir, save_checkpoint, save_config
 
@@ -55,22 +56,6 @@ def pick_device(name: str) -> torch.device:
     if name == "auto":  # the default in the schema
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(name)
-
-
-def configure_precision(precision: str, device: torch.device) -> dict[str, Any]:
-    """Validate ``precision`` (fp32 | tf32 | bf16), set CUDA TF32 flags and return ``torch.autocast`` kwargs."""
-    if precision not in ("fp32", "tf32", "bf16"):
-        raise ValueError(f"precision must be fp32, tf32, or bf16; got {precision!r}")
-    allow_tf32 = precision in ("tf32", "bf16")
-    # Reset on fp32 too so an earlier tf32/bf16 call in the same process does not leak.
-    torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
-    if torch.cuda.is_available():  # cuDNN convolutions (e.g. Conv1d embeddings, DINOv2 patch embed)
-        torch.backends.cudnn.allow_tf32 = allow_tf32
-    return {
-        "device_type": device.type,
-        "dtype": torch.bfloat16,
-        "enabled": precision == "bf16" and device.type == "cuda",
-    }
 
 
 def to_device(x: Any, device: torch.device) -> Any:
@@ -111,11 +96,13 @@ def train(cfg: DictConfig) -> dict[str, float]:
     save_config(run_dir, cfg)                                   # first, so even a crashed run records what it was
     t = cfg.train                                               # the train: block (TrainSettings in kwm/config/schema.py)
     device = pick_device(t.device)                              # cuda or cpu
-    amp = configure_precision(t.precision, device)              # TF32 flags + autocast settings
+    perf = resolve_perf(cfg.perf, device)                       # TF32/bf16 flags, attention, compile, fused AdamW
+    amp = perf.amp                                              # kwargs for torch.autocast(**amp)
 
     # to_container(resolve=True) turns the OmegaConf node into a plain dict and
     # fills in ${...} interpolations such as action_dim: ${data.action_dim}.
     model = build_model(OmegaConf.to_container(cfg.model, resolve=True)).to(device)
+    apply_perf(model, perf)                                     # attention backend, fused optimizer flag, torch.compile
     optimizers = model.configure_optimizers()                   # the model decides its optimizers and learning rates
     epoch, step = (0, 0)                                        # counted from 1 inside the loop
     if t.resume is not None:                                    # continue from an earlier run's last.pt
@@ -124,16 +111,17 @@ def train(cfg: DictConfig) -> dict[str, float]:
     # {"train": ..., "val": ...}
     data = build_datasets(OmegaConf.to_container(cfg.data, resolve=True), frames, frameskip)
     # Shuffle and drop the last incomplete batch only for training;
-    # pin_memory speeds up host -> GPU copies.
+    # pin_memory speeds up host -> GPU copies and persistent_workers avoids respawning workers every epoch.
     loaders = {
         split: DataLoader(ds, batch_size=t.batch_size, shuffle=(split == "train"), num_workers=t.num_workers,
-                          drop_last=(split == "train"), pin_memory=device.type == "cuda")
+                          drop_last=(split == "train"), pin_memory=device.type == "cuda",
+                          persistent_workers=(t.num_workers > 0))
         for split, ds in data.items()                           # one loader per split
     }
     if len(loaders["train"]) == 0:                              # drop_last=True yields nothing -> would loop forever with train.steps
         raise ValueError(f"train split has {len(data['train'])} windows, fewer than train.batch_size={t.batch_size}")
     print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows; "
-          f"device {device}; precision {t.precision}")
+          f"device {device}; perf: {format_perf(perf, include_train=True)}")
 
     last: dict[str, float] = {}                                 # latest logged metrics
     # train.steps (smoke tests) overrides the epoch count: run until that many steps.

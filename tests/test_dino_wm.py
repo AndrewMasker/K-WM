@@ -41,10 +41,10 @@ TINY = dict(n_patches=4, visual_dim=8, action_dim=2, frameskip=5, proprio_dim=4,
             proprio_emb_dim=3, history=3, depth=2, heads=2, dim_head=4, mlp_dim=16, dropout=0.0)
 
 
-def tiny_model(seed: int = 0, **overrides) -> DinoWM:
+def tiny_model(seed: int = 0, attention: str = "sdpa", **overrides) -> DinoWM:
     """A TINY DinoWM in eval mode, with seeded random weights and no encoder."""
     torch.manual_seed(seed)
-    return DinoWM(DinoWMConfig(**{**TINY, **overrides}), load_encoder=False).eval()
+    return DinoWM(DinoWMConfig(**{**TINY, **overrides}), load_encoder=False, attention=attention).eval()
 
 
 def random_obs(model: DinoWM, b: int, t: int) -> dict[str, torch.Tensor]:
@@ -447,36 +447,65 @@ def test_checkpoint_with_objects_built_from_arguments(tmp_path):
         assert torch.equal(a, b)
 
 
-# ------------------------------------------------------------ GPU memory
+# ------------------------------------------------------------ performance
 
 
-@pytest.mark.parametrize("chunk", [1, 7, 64])
-def test_chunked_cem_gives_the_same_plan(chunk):
-    """Scoring candidates in chunks only bounds memory: same costs, same plan."""
-    import dataclasses
-
+@pytest.mark.parametrize("batch_size", [1, 7, 64, 100, None])
+@pytest.mark.parametrize("batch_goals", [False, True])
+def test_chunked_and_batched_cem_gives_the_same_plan(batch_size, batch_goals):
+    """Scoring candidates in chunks or across goals only changes memory/speed: same costs, same plan."""
     model = tiny_model()
     obs_0, obs_goal = random_obs(model, 2, 1), random_obs(model, 2, 1)
-    cfg = CEMConfig(num_samples=64, topk=8, opt_steps=3, chunk_size=None)  # None = all 64 candidates at once
-    mu, hist = plan_cem(model, obs_0, obs_goal, cfg, generator=torch.Generator().manual_seed(0))
-    mu_c, hist_c = plan_cem(model, obs_0, obs_goal, dataclasses.replace(cfg, chunk_size=chunk),
-                            generator=torch.Generator().manual_seed(0))
-    assert torch.allclose(mu, mu_c, atol=1e-6) and np.allclose(hist, hist_c, atol=1e-6)
+    cfg = CEMConfig(num_samples=64, topk=8, opt_steps=3)
+    mu, hist = plan_cem(model, obs_0, obs_goal, cfg, generator=torch.Generator().manual_seed(0),
+                        rollout_batch_size=None, batch_goals=False)
+    mu_b, hist_b = plan_cem(model, obs_0, obs_goal, cfg, generator=torch.Generator().manual_seed(0),
+                            rollout_batch_size=batch_size, batch_goals=batch_goals)
+    assert torch.allclose(mu, mu_b, atol=1e-6) and np.allclose(hist, hist_b, atol=1e-6)
 
 
-def test_fused_attention_matches_and_loads_the_same_weights():
-    """fused_attention=True gives the same outputs from the same state dict, also on partial histories."""
-    plain = tiny_model(seed=3, fused_attention=False)      # the explicit softmax path
-    fused = tiny_model(seed=4, fused_attention=True)
-    fused.load_state_dict(plain.state_dict(), strict=True)  # no new parameters or buffers
+@pytest.mark.parametrize("backend", ["sdpa", "flex"])
+def test_attention_backends_match_explicit_and_load_the_same_weights(backend):
+    """sdpa and flex give the same outputs from the same state dict across 1, 2 and 3 frames."""
+    # dim_head=16 exercises the real FlexAttention kernel (dim_head < 16 falls back to SDPA).
+    plain = tiny_model(seed=3, attention="explicit", dim_head=16)
+    fast = tiny_model(seed=4, attention=backend, dim_head=16)
+    fast.load_state_dict(plain.state_dict(), strict=True)  # no new parameters or buffers
     obs, act = random_obs(plain, 3, 1), random_act(plain, 3, 5)
-    a, _ = plain.rollout(obs, act)
-    b, _ = fused.rollout(obs, act)
+    with torch.no_grad():                                  # FlexAttention on CPU supports inference only
+        a, _ = plain.rollout(obs, act)
+        b, _ = fast.rollout(obs, act)
+        for k in a:
+            assert torch.allclose(a[k], b[k], atol=1e-5, rtol=1e-4), k
+        # Check 1-frame (unmasked FlashAttention fast path), 2-frame, and 3-frame histories.
+        for n_frames in (1, 2, 3):
+            z = torch.randn(2, n_frames * plain.cfg.n_patches, plain.cfg.token_dim)
+            assert torch.allclose(plain.predictor(z), fast.predictor(z), atol=1e-5, rtol=1e-4)
+    # With dropout > 0 or CPU gradients, flex cleanly falls back to SDPA instead of raising.
+    train_flex = tiny_model(seed=5, attention="flex", dim_head=16, dropout=0.1).train()
+    z = torch.randn(2, 3 * train_flex.cfg.n_patches, train_flex.cfg.token_dim)
+    out = train_flex.predictor(z)
+    assert torch.isfinite(out).all()
+    out.sum().backward()
+
+
+def test_inplace_compile_preserves_state_dict_and_matches_eager():
+    """compile_transformer() keeps checkpoint keys free of _orig_mod and matches eager outputs."""
+    eager = tiny_model(seed=6, attention="sdpa", dim_head=16)
+    compiled = tiny_model(seed=7, attention="sdpa", dim_head=16)
+    compiled.load_state_dict(eager.state_dict(), strict=True)
+    compiled.predictor.compile_transformer(mode="default")
+    # State dict keys stay identical to the uncompiled model, so checkpoints remain portable.
+    assert list(compiled.state_dict()) == list(eager.state_dict())
+    assert list(compiled.trainable_state_dict()) == list(eager.trainable_state_dict())
+    rebuilt = tiny_model(seed=8, attention="sdpa", dim_head=16)
+    rebuilt.load_state_dict(compiled.state_dict(), strict=True)
+    obs, act = random_obs(eager, 2, 1), random_act(eager, 2, 5)
+    with torch.no_grad():
+        a, _ = eager.rollout(obs, act)
+        b, _ = compiled.rollout(obs, act)
     for k in a:
         assert torch.allclose(a[k], b[k], atol=1e-5, rtol=1e-4), k
-    # Also on a partial history (fewer than `history` frames), where the mask is sliced.
-    z = torch.randn(2, 2 * plain.cfg.n_patches, plain.cfg.token_dim)
-    assert torch.allclose(plain.predictor(z), fused.predictor(z), atol=1e-5, rtol=1e-4)
 
 
 def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
@@ -502,7 +531,6 @@ def test_xformers_warnings_are_silenced_only_around_the_hub_load(monkeypatch):
     {"horizon": 0},
     {"opt_steps": 0},
     {"var_scale": 0.0},
-    {"chunk_size": 0},
 ])
 def test_cem_config_rejects_invalid_settings(bad):
     """Invalid CEM counts (e.g. topk=1 which makes unbiased std NaN) fail at construction."""
@@ -521,6 +549,8 @@ def test_cem_does_not_mutate_init_actions_and_rejects_overlong():
     assert torch.equal(warm, before)
     with pytest.raises(ValueError, match="more than horizon"):
         plan_cem(model, obs, obs, cfg, init_actions=torch.ones(2, 6, 10))
+    with pytest.raises(ValueError, match="rollout_batch_size"):
+        plan_cem(model, obs, obs, cfg, rollout_batch_size=0)
 
 
 def test_cem_encodes_start_image_once():
@@ -539,12 +569,14 @@ def test_cem_encodes_start_image_once():
     model = DinoWM(cfg_m, encoder=CountingEncoder()).eval()
     obs_0 = {"visual": torch.rand(2, 1, 3, 224, 224) * 2 - 1, "proprio": torch.randn(2, 1, 4)}
     obs_g = {"visual": torch.rand(2, 1, 3, 224, 224) * 2 - 1, "proprio": torch.randn(2, 1, 4)}
-    cem = CEMConfig(num_samples=12, topk=3, opt_steps=3, chunk_size=4)  # 3 iters x 2 goals x 3 chunks = 18 chunks
-    mu_img, hist_img = plan_cem(model, obs_0, obs_g, cem, generator=torch.Generator().manual_seed(0))
+    cem = CEMConfig(num_samples=12, topk=3, opt_steps=3)  # 3 iters x 2 goals x 12 samples = 72 rollouts
+    mu_img, hist_img = plan_cem(model, obs_0, obs_g, cem, generator=torch.Generator().manual_seed(0),
+                                rollout_batch_size=4)
     assert calls == 2  # once for obs_0, once for obs_goal
 
     # Matches planning directly from pre-encoded tokens.
     tok_0 = {"visual": base_enc(obs_0["visual"][:, 0])[:, None], "proprio": obs_0["proprio"]}
     tok_g = {"visual": base_enc(obs_g["visual"][:, 0])[:, None], "proprio": obs_g["proprio"]}
-    mu_tok, hist_tok = plan_cem(model, tok_0, tok_g, cem, generator=torch.Generator().manual_seed(0))
+    mu_tok, hist_tok = plan_cem(model, tok_0, tok_g, cem, generator=torch.Generator().manual_seed(0),
+                                rollout_batch_size=4)
     assert torch.allclose(mu_img, mu_tok, atol=1e-6) and np.allclose(hist_img, hist_tok, atol=1e-6)

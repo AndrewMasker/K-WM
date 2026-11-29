@@ -115,7 +115,7 @@ def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str
     """Rebuild (config, model) from a run folder, with weights from checkpoints/<checkpoint>.
 
     ``overrides`` are dotted ``key=value`` strings such as
-    ``model.fused_attention=false`` or ``data.root=/mnt/pusht``, applied on
+    ``model.dropout=0.0`` or ``data.root=/mnt/pusht``, applied on
     top of the saved config before the model is built (``python -m kwm.eval``
     passes the command line's ``model.*`` and ``data.*`` overrides). A model
     key the model does not have fails when the model is built; one that

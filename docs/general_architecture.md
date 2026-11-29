@@ -61,7 +61,7 @@ configs/eval.yaml + dataclass schemas + CLI overrides    (Hydra composes cfg)
 The configuration system enforces one rule: **every setting, its type, and its default are defined once in a Python dataclass**, never duplicated in YAML files. See [configs.md](configs.md) for a step-by-step walkthrough with examples (`ConfigStore`, `_self_`, `# @package _global_`, and `--cfg`).
 
 1. **Dataclasses are the single source of truth** (kept `torch`-free so Hydra schemas load without importing PyTorch or model code):
-   - Top-level train/eval, data, env, and suite schemas live in [`kwm/config/schema.py`](../kwm/config/schema.py): `TrainSchema`, `TrainSettings`, `EvalSchema`, `PushTDataConfig`, `PushTEnvConfig`, `PlanSuiteConfig`, and `VizSuiteConfig`.
+   - Top-level train/eval, perf, data, env, and suite schemas live in [`kwm/config/schema.py`](../kwm/config/schema.py): `TrainSchema`, `TrainSettings`, `EvalSchema`, `PerfSettings`, `TrainPerfSettings`, `EvalPerfSettings`, `PushTDataConfig`, `PushTEnvConfig`, `PlanSuiteConfig`, and `VizSuiteConfig`. See [performance.md](performance.md) for all `perf.*` runtime speedups (`kwm/perf.py`).
    - DINO-WM and its CEM planner schemas live in [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py): `DinoWMConfig` and `CEMConfig`.
 2. **Schema registration:** `register_schemas()` in [`kwm/config/schema.py`](../kwm/config/schema.py) registers every dataclass into Hydra's `ConfigStore`. Both [`kwm/train.py`](../kwm/train.py) and [`kwm/eval.py`](../kwm/eval.py) call it at import time before `@hydra.main` composes the config.
 3. **YAML files in [`configs/`](../configs/README.md) only compose and link groups:**
@@ -69,7 +69,7 @@ The configuration system enforces one rule: **every setting, its type, and its d
    - Each group YAML lists its registered schema first in `defaults:` (above `_self_`), so Hydra validates YAML entries and CLI overrides against the dataclass. Misspelled keys (e.g. `model.dpeth=4`) or wrong types (e.g. `train.batch_size=lots`) fail immediately at startup.
    - Cross-group references use OmegaConf `${...}` interpolations—for example, [`configs/model/dino_wm.yaml`](../configs/model/dino_wm.yaml) links `action_dim`, `frameskip`, `proprio_dim`, `n_patches`, and `visual_dim` directly to `data.*` so the model and dataset cannot disagree.
    - Experiment files under [`configs/experiment/`](../configs/experiment/README.md) use `# @package _global_` to set experiment-wide overrides (such as `name`).
-4. **Overrides when evaluating a saved run:** When `run=<dir>` is passed to [`kwm/eval.py`](../kwm/eval.py), `run_overrides()` intercepts CLI `model.*` and `data.*` overrides and passes them into `load_run()` so they merge onto the run's saved `config.yaml` (swapping an entire `model=` or `data=` group with `run=` raises an error).
+4. **Overrides when evaluating a saved run:** When `run=<dir>` is passed to [`kwm/eval.py`](../kwm/eval.py), `run_overrides()` intercepts CLI `model.*` and `data.*` overrides and passes them into `load_run()` so they merge onto the run's saved `config.yaml` (swapping an entire `model=` or `data=` group with `run=` raises an error), while `perf.*` applies directly to the eval runtime.
 
 ---
 
@@ -85,6 +85,7 @@ The configuration system enforces one rule: **every setting, its type, and its d
   - `configure_optimizers() -> list[Optimizer]` — `train.py` zeros, backpropagates into, and steps every returned optimizer.
   - `train_window() -> (frames, frameskip)` — tells the dataset how to cut trajectory windows.
   - `trainable_state_dict()` *(optional)* — excludes frozen pretrained weights (such as DINOv2) from saved checkpoints; `load_model_state()` allows missing keys on load only if they belong to that excluded set.
+  - `configure_perf(perf)` *(optional)* — receives `ResolvedPerf` from [`kwm/perf.py`](../kwm/perf.py) to switch attention kernels, toggle fused optimizers, and compile hot dynamics submodules in-place.
 - **Step-by-step world-model interface:** `init_belief`, `predict`, `correct`, and `decode` implement the predict/correct belief loop described in [method_overview.md](method_overview.md).
 
 ---

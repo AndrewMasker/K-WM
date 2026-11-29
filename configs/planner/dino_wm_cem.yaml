@@ -1,6 +1,6 @@
 # DINO-WM's own CEM (kwm/models/dino_wm/planning.py). Every setting and its
 # default (DINO-WM's conf/plan_pusht.yaml) is in CEMConfig, kwm/models/dino_wm/config.py.
-# Override from the command line, e.g. planner.opt_steps=4 planner.chunk_size=50.
+# Override from the command line, e.g. planner.opt_steps=4 perf.rollout_batch_size=100.
 defaults:
   - dino_wm_cem_schema
   - _self_

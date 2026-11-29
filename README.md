@@ -4,6 +4,7 @@ Latent belief world model.
 The agent's belief is a set of continuous knowledge tokens K. A prediction model P moves it forward from an action, a correction model C gives probabilities for what the observation changes, and a fold model F writes a sample from them into K.
 
 - Architecture: [docs/general_architecture.md](docs/general_architecture.md)
+- Performance: [docs/performance.md](docs/performance.md)
 - Method: [docs/method_overview.md](docs/method_overview.md)
 - Subsystems: [docs/subsystems/](docs/subsystems/README.md)
 - Experiments: [docs/experiments/](docs/experiments/README.md)
@@ -30,11 +31,12 @@ The DINO-WM baseline and the pipeline it runs on are implemented. K-WM itself is
 ```
 kwm/
   train.py  eval.py      entry points (python -m kwm.train / kwm.eval)
+  perf.py                precision, attention backend, torch.compile, fused AdamW
   registry.py            models and suites chosen by name; components.py registers them
   runs.py                run folders: config, metrics, checkpoints
   progress.py            console status lines
   download.py            DINO-WM's dataset and checkpoint from OSF
-  config/schema.py       typed top-level settings (TrainSchema, EvalSchema)
+  config/schema.py       typed top-level settings (TrainSchema, EvalSchema, PerfSettings)
   data/                  pusht.py (normalization stats, image pipeline), datasets.py, cache.py
   envs/                  base.py (batch env), pusht.py (the simulator)
   models/dino_wm/        DINO-WM, ported from its released code: config.py (every setting and its default),
