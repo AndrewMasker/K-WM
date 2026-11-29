@@ -1,7 +1,7 @@
 # Entry config for `python -m kwm.train`. The top-level settings, their types and
-# defaults are TrainSchema and TrainSettings in kwm/config/schema.py; this file
-# picks the config groups. Override anything on the command line:
-#   python -m kwm.train train.precision=bf16 train.batch_size=16
+# defaults are TrainSchema, TrainSettings and TrainPerfSettings in kwm/config/schema.py;
+# this file picks the config groups. Override anything on the command line:
+#   python -m kwm.train perf.precision=fp32 train.batch_size=16
 #   python -m kwm.train data.use_cache=true model.load_encoder=false
 defaults:
   - train_schema          # typed top level (kwm/config/schema.py)

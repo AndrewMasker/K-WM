@@ -154,7 +154,7 @@ It uses the plan suite's seed, goal sampling, planner and success test, so `goal
 
 **Watching it run.** The plan and viz suites report as they go: each setup stage with its duration, one status line per CEM plan (iteration, goal, best cost, the goals' mean cost so far, elapsed time and ETA), a line after each MPC replan with how many goals are solved, and the outcome with a per-goal strip (`✓` solved, `·` not). In a terminal the CEM line updates in place; redirected to a file it prints a line every 10 seconds instead.
 
-**GPU memory.** DINO-WM scores all 300 candidates at once, and the predictor's attention over 3 × 196 tokens then needs about 22 MB per candidate per layer for the attention matrix alone, more than a 16 GB GPU holds. The planner therefore scores candidates `planner.chunk_size=100` at a time (the plans are the same, only speed and peak memory change; `null` is DINO-WM's all-at-once). If it still runs out of memory, lower it, e.g. `planner.chunk_size=50`. The predictor uses PyTorch's fused attention kernel by default (`model.fused_attention=true`), which uses far less memory and loads the same checkpoint; its outputs match the explicit softmax path (`model.fused_attention=false`, the code checked line by line against DINO-WM's) up to float rounding.
+**GPU memory and speed.** All hardware and execution knobs live under `perf.*` (see [../performance.md](../performance.md) and `kwm/config/schema.py`). By default on modern CUDA GPUs, runs use `bf16`, FlexAttention (`perf.attention=auto`), `torch.compile`, and batched goal rollouts (`perf.batch_goals=true`) capped by `perf.rollout_batch_size`. Lower `perf.rollout_batch_size` (e.g. `100`) if a smaller GPU runs out of memory, or raise it on a 24–80 GB GPU to pack multiple goals per forward pass; pass `perf.precision=fp32 perf.attention=explicit perf.compile=off perf.batch_goals=false` for the line-by-line DINO-WM reference path.
 
 **4. Retrain DINO-WM** (optional), from video as DINO-WM does:
 
@@ -163,7 +163,7 @@ uv run python -m kwm.train
 uv run python -m kwm.eval run=runs/dino_wm_pusht/<time>
 ```
 
-A run folder holds `config.yaml`, `metrics.jsonl` and `checkpoints/last.pt` plus one checkpoint per epoch (see `kwm/runs.py`). `eval run=...` rebuilds the model from that folder's saved config. `model.*` and `data.*` overrides on the same command line are applied on top of it (for example `data.root=...` on another machine, or `model.fused_attention=false`); choosing a different group such as `model=...` with `run=` is an error.
+A run folder holds `config.yaml`, `metrics.jsonl` and `checkpoints/last.pt` plus one checkpoint per epoch (see `kwm/runs.py`). `eval run=...` rebuilds the model from that folder's saved config. `model.*` and `data.*` overrides on the same command line are applied on top of it (for example `data.root=...` on another machine), while `perf.*` overrides apply directly to the runtime without touching the saved model config; choosing a different group such as `model=...` with `run=` is an error.
 
 **Training from cached tokens.** The model accepts DINOv2 tokens in place of images, so the encoder can run once ahead of time:
 

@@ -23,6 +23,36 @@ from hydra.core.config_store import ConfigStore
 
 
 @dataclass
+class PerfSettings:
+    """Hardware and kernel speedups shared by training and evaluation (see docs/performance.md).
+
+    These knobs change only speed, memory, or float rounding—never the model
+    architecture, checkpoint layout, or planning protocol. ``"auto"`` picks the
+    fastest option supported by the active device (CUDA vs. CPU).
+    """
+
+    precision: str = "auto"         # auto (bf16 on Ampere+ CUDA, else fp32) | bf16 | tf32 | fp32
+    attention: str = "auto"         # auto (flex on compiled CUDA, else sdpa) | flex | sdpa | explicit
+    compile: str = "auto"           # auto (on on CUDA, off on CPU) | on | off
+    compile_mode: str = "default"   # default | reduce-overhead | max-autotune | max-autotune-no-cudagraphs
+
+
+@dataclass
+class TrainPerfSettings(PerfSettings):
+    """The ``perf:`` block for ``kwm.train``: shared speedups plus optimizer fusion."""
+
+    fused_optimizer: str = "auto"   # auto (fused AdamW on CUDA, unfused on CPU) | on | off
+
+
+@dataclass
+class EvalPerfSettings(PerfSettings):
+    """The ``perf:`` block for ``kwm.eval``: shared speedups plus planning batching."""
+
+    rollout_batch_size: Optional[int] = 300  # max candidates per rollout forward pass (null = all at once)
+    batch_goals: bool = True                 # pack candidates from multiple goals into one rollout batch
+
+
+@dataclass
 class TrainSettings:
     """The ``train:`` block of the train config: loop settings shared by every model."""
 
@@ -33,7 +63,6 @@ class TrainSettings:
     device: str = "auto"               # auto = cuda if available
     log_every: int = 50                # log training metrics every N optimizer steps
     val_batches: Optional[int] = 50    # validation batches per epoch; null = all
-    precision: str = "bf16"            # fp32 | tf32 (TF32 matmuls) | bf16 (autocast to bfloat16 on CUDA)
     save_every: int = 10               # write a weights-only epoch_N.pt every N epochs (0 = last.pt only)
     resume: Optional[str] = None       # path to a run checkpoint (e.g. runs/.../checkpoints/last.pt) to continue
 
@@ -42,29 +71,30 @@ class TrainSettings:
 class TrainSchema:
     """Top level of configs/train.yaml after composition."""
 
-    name: str = "default"                                        # run name: runs/<name>/<time>/
-    seed: int = 0                                                # passed to seed_everything
-    data: Any = None                                             # the data group (configs/data/)
-    model: Any = None                                            # the model group (configs/model/)
-    train: TrainSettings = field(default_factory=TrainSettings)  # a fresh TrainSettings per config
+    name: str = "default"                                                    # run name: runs/<name>/<time>/
+    seed: int = 0                                                            # passed to seed_everything
+    data: Any = None                                                         # the data group (configs/data/)
+    model: Any = None                                                        # the model group (configs/model/)
+    train: TrainSettings = field(default_factory=TrainSettings)              # a fresh TrainSettings per config
+    perf: TrainPerfSettings = field(default_factory=TrainPerfSettings)       # hardware and kernel speedups
 
 
 @dataclass
 class EvalSchema:
     """Top level of configs/eval.yaml after composition."""
 
-    name: str = "eval"              # prefix of the results file
-    seed: int = 0                   # passed to seed_everything
-    run: Optional[str] = None       # a run folder from kwm.train; its saved model and data configs are used
-    checkpoint: str = "last.pt"     # which file in <run>/checkpoints/ to load
-    results_dir: str = "results"    # where the results JSON goes
-    out_stem: Optional[str] = None  # set by kwm.eval: results/<name>_<suite>_<time>, the JSON and the suite's folder
-    device: str = "auto"            # cuda if available
-    precision: str = "bf16"         # fp32 | tf32 | bf16 (autocast to bfloat16 on CUDA)
-    data: Any = None                # replaced by the run's data config when run= is given
-    model: Any = None               # replaced by the run's model config when run= is given
-    planner: Any = None             # the planner the suite uses
-    suite: Any = None               # the suite group (configs/suite/)
+    name: str = "eval"                                                 # prefix of the results file
+    seed: int = 0                                                      # passed to seed_everything
+    run: Optional[str] = None                                          # a run folder from kwm.train; its saved model and data configs are used
+    checkpoint: str = "last.pt"                                        # which file in <run>/checkpoints/ to load
+    results_dir: str = "results"                                       # where the results JSON goes
+    out_stem: Optional[str] = None                                     # set by kwm.eval: results/<name>_<suite>_<time>, the JSON and the suite's folder
+    device: str = "auto"                                               # cuda if available
+    perf: EvalPerfSettings = field(default_factory=EvalPerfSettings)   # hardware, kernel and planning batching speedups
+    data: Any = None                                                   # replaced by the run's data config when run= is given
+    model: Any = None                                                  # replaced by the run's model config when run= is given
+    planner: Any = None                                                # the planner the suite uses
+    suite: Any = None                                                  # the suite group (configs/suite/)
 
 
 @dataclass

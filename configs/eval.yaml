@@ -1,10 +1,10 @@
 # Entry config for `python -m kwm.eval`. The top-level settings, their types and
-# defaults are EvalSchema in kwm/config/schema.py; this file picks the config groups.
+# defaults are EvalSchema and EvalPerfSettings in kwm/config/schema.py; this file picks the config groups.
 #   python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth            # DINO-WM's plan protocol
 #   python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=...              # one goal, as a video
-#   python -m kwm.eval run=runs/dino_wm_pusht/<time>                                  # a model trained here
+#   python -m kwm.eval run=runs/dino_wm_pusht/<time> perf.precision=fp32              # a model trained here
 # With run=..., the model and data come from the run's saved config; model.* and
-# data.* overrides are applied on top of it (see kwm/eval.py).
+# data.* overrides are applied on top of it (see kwm/eval.py), while perf.* applies directly.
 defaults:
   - eval_schema
   - data: pusht_dinowm

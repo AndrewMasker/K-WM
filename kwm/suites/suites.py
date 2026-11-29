@@ -247,7 +247,8 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.de
         + (f", up to {s.max_replans} replans" if mode == "mpc" and s.max_replans else "")
         + (", stopping early when the simulator says all goals are solved" if early else ""))
     if mode == "open_loop":
-        mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early, progress=report)  # one plan, (B, 5, 10)
+        mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early, progress=report,
+                         rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)  # one plan, (B, 5, 10)
         report.close()
         runner.execute(mu)                                  # run all 25 env steps of it
         # Success and state distance per goal, judged on the final state
@@ -255,7 +256,8 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.de
         m["plans"] = mu.detach().float().cpu().numpy()[None]  # (1, B, 5, 10): the one plan, for the saved episodes
     else:                                                   # mpc: replan from each new observation
         out = plan_mpc(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
-                       max_replans=s.max_replans, early_stop=early, progress=report)
+                       max_replans=s.max_replans, early_stop=early, progress=report,
+                       rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
         report.close()
         m = g.env.eval_state(g.goal_states, runner.cur_states)  # distances at the final state
         m["success"] = out["success"]                       # sticky: success at any replan counts

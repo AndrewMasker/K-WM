@@ -6,8 +6,9 @@ Main Python package holding the model-agnostic training and evaluation pipeline,
 
 | File | What it does |
 | --- | --- |
-| [train.py](train.py) | Training CLI (`python -m kwm.train`) and model-agnostic `train(cfg)` loop (seeding, device/precision setup, dataloaders, optimization, validation, checkpointing) |
+| [train.py](train.py) | Training CLI (`python -m kwm.train`) and model-agnostic `train(cfg)` loop (seeding, device/perf setup, dataloaders, optimization, validation, checkpointing) |
 | [eval.py](eval.py) | Evaluation CLI (`python -m kwm.eval`) and `evaluate(cfg)` runner; loads either a trained run (`run=...`) or a model config (e.g. `model.checkpoint=...`), dispatches to a suite, and writes results JSON |
+| [perf.py](perf.py) | Resolves and applies `cfg.perf` settings (precision, SDPA/FlexAttention, in-place `torch.compile`, fused AdamW, rollout batching); see [`docs/performance.md`](../docs/performance.md) |
 | [registry.py](registry.py) | Name-based `MODELS` and `SUITES` registries (`@register_model`, `@register_suite`, `build_model`, `get_suite`) so `train.py` and `eval.py` never branch on component names |
 | [components.py](components.py) | Imports every module that registers a model or suite; lazy-imports heavy model modules inside builders |
 | [runs.py](runs.py) | Run directory utilities: saving resolved `config.yaml`, appending `metrics.jsonl`, atomically saving/loading `checkpoints/last.pt` and `epoch_N.pt`, and `load_run()` |

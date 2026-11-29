@@ -48,12 +48,12 @@ defaults:
 
 Hydra builds **one nested dictionary** by merging these entries from top to bottom—**later items override earlier items**:
 
-1. **`train_schema`** — starts with the top-level fields of `TrainSchema` (`name`, `seed`, `data`, `model`, `train`) and their defaults from `kwm/config/schema.py`.
+1. **`train_schema`** — starts with the top-level fields of `TrainSchema` (`name`, `seed`, `data`, `model`, `train`, `perf`) and their defaults from `kwm/config/schema.py`.
 2. **`data: pusht_dinowm`** — loads [`configs/data/pusht_dinowm.yaml`](../configs/data/pusht_dinowm.yaml), which starts from `pusht_dinowm_schema` (`PushTDataConfig`), and places the result under `cfg.data`.
 3. **`model: dino_wm`** — loads [`configs/model/dino_wm.yaml`](../configs/model/dino_wm.yaml), which starts from `dino_wm_schema` (`DinoWMConfig`), adds `${data.*}` links (e.g. `frameskip: ${data.action_chunk}`), and places the result under `cfg.model`.
 4. **`_self_`** — applies the body of `configs/train.yaml` itself (its `hydra:` block).
 5. **`experiment: dino_wm_pusht`** — loads [`configs/experiment/dino_wm_pusht.yaml`](../configs/experiment/dino_wm_pusht.yaml) and merges it into the root of `cfg` (see below).
-6. **Command-line overrides** — anything you pass on the CLI (e.g. `train.precision=bf16`) is merged last and wins over everything in `defaults:`.
+6. **Command-line overrides** — anything you pass on the CLI (e.g. `perf.precision=fp32`) is merged last and wins over everything in `defaults:`.
 
 ---
 
@@ -115,7 +115,7 @@ An experiment file is a **reusable preset** that can swap groups and override mu
 defaults:
   - override /model: kwm
 name: kwm_pusht
-train:
+perf:
   precision: bf16
 ```
 

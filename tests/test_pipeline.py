@@ -212,10 +212,11 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
         assert 0.0 <= res[mode]["success_rate"] <= 1.0
         assert len(res[mode]["success"]) == 2
     assert 1 <= res["mpc"]["replans"] <= 2                    # the cap of 2 was respected
+    assert res["perf"]["precision"] == "fp32" and res["perf"]["attention"] == "sdpa" and res["perf"]["compile"] is False
     # model.* overrides on the command line apply on top of the run's saved config.
     from kwm.runs import load_run
-    _, plain = load_run(tmp_path, overrides=["model.fused_attention=false"])
-    assert plain.cfg.fused_attention is False
+    _, tweaked = load_run(tmp_path, overrides=["model.dropout=0.2"])
+    assert tweaked.cfg.dropout == 0.2
     with pytest.raises(Exception, match="dpeth"):              # and are checked like any model setting
         load_run(tmp_path, overrides=["model.dpeth=4"])
     (json_path,) = (tmp_path / "results").glob("*.json")      # a results file was written...
@@ -306,13 +307,15 @@ def test_viz_suite_writes_video_for_one_goal(fake_pusht, fake_dino, tmp_path):
 
 
 def test_configs_compose_with_dino_wm_defaults():
-    """experiment=dino_wm_pusht yields DINO-WM's planner, model and suite settings; the schema rejects bad types."""
+    """experiment=dino_wm_pusht yields DINO-WM's planner, model, suite and perf defaults; schemas reject bad types."""
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan"])            # no overrides: the real defaults
     assert OmegaConf.to_container(cfg.planner) == {"name": "dino_wm_cem", "horizon": 5, "num_samples": 300, "topk": 30,
-                                                     "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0,
-                                                     "chunk_size": 100}
+                                                   "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0}
+    assert OmegaConf.to_container(cfg.perf) == {"precision": "auto", "attention": "auto", "compile": "auto",
+                                                "compile_mode": "default", "rollout_batch_size": 300,
+                                                "batch_goals": True}
     assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.frameskip == 5
-    assert cfg.model.depth == 6 and cfg.model.fused_attention                        # defaults from DinoWMConfig
+    assert cfg.model.depth == 6 and "fused_attention" not in cfg.model               # moved to cfg.perf.attention
     assert "norm" not in cfg.model                                                   # the old norm group is gone
     assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
     from hydra.errors import HydraException
@@ -320,11 +323,17 @@ def test_configs_compose_with_dino_wm_defaults():
 
     with pytest.raises((HydraException, OmegaConfBaseException)):                     # a non-integer batch size must be rejected
         compose_cfg("train", ["experiment=dino_wm_pusht", "train.batch_size=lots"])  # typed by the schema
+    # Train perf has fused_optimizer and no eval-only rollout_batch_size; eval perf is the reverse.
+    with pytest.raises((HydraException, OmegaConfBaseException)):
+        compose_cfg("train", ["perf.rollout_batch_size=100"])
+    with pytest.raises((HydraException, OmegaConfBaseException)):
+        compose_cfg("eval", ["perf.fused_optimizer=on"])
 
 
 @pytest.mark.parametrize("override", [
     "model.dpeth=4", "model.depth=deep", "planner.top_k=5", "planner.opt_steps=many",
     "data.use_cahce=true", "data.n_episode=10", "suite.n_goal=5", "suite.max_replan=2", "suite.env.success_pos=20",
+    "perf.precison=bf16", "perf.rollout_batch_size=lots",
 ])
 def test_config_groups_are_checked_against_their_dataclasses(override):
     """Every config group has a dataclass schema: a misspelled key or a wrong type fails when composing."""
@@ -355,12 +364,12 @@ def test_defaults_run_dino_wm_without_naming_an_experiment():
 
 
 def test_run_overrides_follow_the_run_model():
-    """With run=, model.* and data.* overrides are kept for load_run; swapping a group is refused."""
+    """With run=, model.* and data.* overrides are kept for load_run; perf.* stays with Hydra; swapping a group fails."""
     from kwm.eval import run_overrides
 
-    cli = ["run=runs/x", "model.fused_attention=false", "+data.root=/mnt/pusht", "suite=viz",
-           "planner.opt_steps=4", "dataset=ignored", "models_dir=ignored"]
-    assert run_overrides("runs/x", cli) == ["model.fused_attention=false", "data.root=/mnt/pusht"]
+    cli = ["run=runs/x", "model.dropout=0.0", "+data.root=/mnt/pusht", "suite=viz",
+           "perf.precision=fp32", "planner.opt_steps=4", "dataset=ignored", "models_dir=ignored"]
+    assert run_overrides("runs/x", cli) == ["model.dropout=0.0", "data.root=/mnt/pusht"]
     assert run_overrides(None, cli) == []                     # without a run, Hydra already applied them
     for bad in ("model=dino_wm", "data=pusht_dinowm", "~model.checkpoint"):
         with pytest.raises(ValueError, match="come from the run"):
@@ -375,23 +384,41 @@ def test_make_env_rejects_keys_it_would_ignore():
         make_env({**env, "success_pos": 20.0}, 1)
 
 
-def test_val_batches_null_and_precision_resets_global_state(fake_pusht, tmp_path, monkeypatch):
-    """train.val_batches=null is accepted, and configure_precision resets TF32 state on fp32."""
-    from kwm.train import configure_precision, train
+def test_val_batches_null_and_perf_resolution(fake_pusht, tmp_path, monkeypatch):
+    """train.val_batches=null is accepted, perf resolves cleanly on CPU, and TF32 resets on fp32."""
+    from kwm.models.dino_wm import DinoWM
+    from kwm.perf import apply_perf, configure_precision, resolve_perf
+    from kwm.train import train
 
     build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
     monkeypatch.chdir(tmp_path)
     cfg = compose_cfg("train", [f"data.root={fake_pusht}", "data.use_cache=true", f"data.cache={tmp_path / 'cache'}",
                                 "model.load_encoder=false", "train.steps=1", "train.batch_size=2",
                                 "train.num_workers=0", "train.val_batches=null", "train.device=cpu",
-                                "train.precision=tf32", *TINY_MODEL])
+                                "perf.precision=tf32", "perf.fused_optimizer=on", *TINY_MODEL])
     assert cfg.train.val_batches is None
     assert np.isfinite(train(cfg)["val_z_loss"])
     assert torch.get_float32_matmul_precision() == "high"
-    configure_precision("fp32", torch.device("cpu"))
+    resolved, amp = configure_precision("fp32", torch.device("cpu"))
+    assert resolved == "fp32" and not amp["enabled"]
     assert torch.get_float32_matmul_precision() == "highest"
-    with pytest.raises(ValueError, match="precision"):
-        configure_precision("fp16", torch.device("cpu"))
+
+    # Auto on CPU picks fp32 + sdpa + uncompiled + unfused AdamW; fused_optimizer=on propagates to AdamW.
+    cpu = torch.device("cpu")
+    p_auto = resolve_perf(compose_cfg("train", []).perf, cpu)
+    assert (p_auto.precision, p_auto.attention, p_auto.compile, p_auto.fused_optimizer) == ("fp32", "sdpa", False, False)
+    p_on = resolve_perf(compose_cfg("train", ["perf.fused_optimizer=on"]).perf, cpu)
+    m = DinoWM.from_config({"name": "dino_wm", "load_encoder": False, "visual_dim": 8, "depth": 1, "heads": 2,
+                            "dim_head": 4, "mlp_dim": 16, "fused_attention": True})  # legacy key still accepted
+    apply_perf(m, p_on)
+    assert all(opt.defaults["fused"] is True for opt in m.configure_optimizers())
+
+    # Invalid perf enum values fail loudly.
+    for bad in ("perf.precision=fp16", "perf.attention=flash", "perf.compile=yes", "perf.compile_mode=fast"):
+        with pytest.raises(ValueError):
+            resolve_perf(compose_cfg("train", [bad]).perf, cpu)
+    with pytest.raises(ValueError, match="rollout_batch_size"):
+        resolve_perf(compose_cfg("eval", ["perf.rollout_batch_size=0"]).perf, cpu)
 
 
 def test_train_raises_when_fewer_windows_than_batch_size(fake_pusht, tmp_path, monkeypatch):

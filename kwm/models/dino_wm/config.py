@@ -60,10 +60,6 @@ class DinoWMConfig:
     mlp_dim: int = 2048
     dropout: float = 0.1
     emb_dropout: float = 0.0
-    # F.scaled_dot_product_attention in the predictor: same weights and, up to
-    # float rounding, the same outputs, with far less GPU memory.
-    # tests/test_dino_wm.py checks it against the explicit path.
-    fused_attention: bool = True
 
     # Optimizers (conf/train.yaml training.*): AdamW for the predictor, and one
     # for the action and proprio encoders together. Batch size and epochs are
@@ -93,10 +89,6 @@ class CEMConfig:
     var_scale: float = 1.0              # starting std, in normalized action units
     opt_steps: int = 30                 # CEM iterations
     alpha: float = 1.0                  # proprio weight in the cost
-    # Not in DINO-WM: score the num_samples candidates in batches of this
-    # size to bound GPU memory (None = all at once, as DINO-WM does). The
-    # plans are the same either way; only peak memory and speed change.
-    chunk_size: Optional[int] = 100
 
     def __post_init__(self) -> None:
         """Reject invalid CEM counts early (e.g. topk=1 makes unbiased std return NaN)."""
@@ -110,5 +102,3 @@ class CEMConfig:
             raise ValueError(f"num_samples ({self.num_samples}) must be >= topk ({self.topk})")
         if self.var_scale <= 0:
             raise ValueError(f"var_scale must be > 0, got {self.var_scale}")
-        if self.chunk_size is not None and self.chunk_size < 1:
-            raise ValueError(f"chunk_size must be >= 1 or None, got {self.chunk_size}")
