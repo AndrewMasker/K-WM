@@ -1,0 +1,145 @@
+# General Architecture
+
+This guide explains how the repository is organized and how its pieces connect end to end. It assumes no prior familiarity with the codebase.
+
+## 1. Big picture: what exists today
+
+**K-WM** (Knowledge-State World Model) is a latent belief world model where an agent's belief is a set of continuous knowledge tokens **K** updated by three modules—**P** (predict), **C** (correct), and **F** (fold)—as designed in [method_overview.md](method_overview.md).
+
+Right now, the repository has two halves:
+
+- **Design (no code yet):** K-WM's method, subsystem specifications, and experiment proposals live in [method_overview.md](method_overview.md), [subsystems/](subsystems/README.md), and [experiments/](experiments/README.md).
+- **Working code (`kwm/`):** A model-agnostic training, evaluation, data, and simulator pipeline, plus a faithful port of the **DINO-WM** baseline on **Push-T** (ported from `gaoyuezhou/dino_wm@0a9492f` so its released checkpoint loads with `strict=True` and reproduces paper numbers).
+
+Future K-WM code is built to plug into this same pipeline without changing the training or evaluation runners.
+
+---
+
+## 2. How everything pipes together
+
+There are two main entry points—training (`python -m kwm.train`) and evaluation (`python -m kwm.eval`)—plus two utility scripts: [`kwm/download.py`](../kwm/download.py) to fetch the Push-T dataset and DINO-WM's released checkpoint from OSF, and [`kwm/data/cache.py`](../kwm/data/cache.py) to precompute frozen encoder tokens.
+
+### Training flow (`uv run python -m kwm.train`)
+
+```text
+configs/train.yaml + dataclass schemas + CLI overrides   (Hydra composes cfg)
+  -> kwm/train.py: train(cfg)
+     1. Seed RNGs, pick device/precision, create runs/<name>/<timestamp>/, write config.yaml
+     2. build_model(cfg.model)         via kwm/registry.py + kwm/components.py
+     3. model.configure_optimizers()   model picks its own optimizers and learning rates
+     4. model.train_window()           -> (num_frames, frameskip)
+     5. build_datasets(cfg.data, ...)  -> train/val PushTWindows + DataLoaders
+     6. Training loop:
+          batch -> model.loss(batch) -> backward -> step every optimizer
+          append train/val metrics to metrics.jsonl
+          atomically save checkpoints/last.pt (and periodic weights-only epoch_N.pt)
+```
+
+### Evaluation flow (`uv run python -m kwm.eval`)
+
+```text
+configs/eval.yaml + dataclass schemas + CLI overrides    (Hydra composes cfg)
+  -> kwm/eval.py: evaluate(cfg)
+     1. Obtain model:
+          - if run=<dir> is set: kwm/runs.py:load_run() loads <run>/config.yaml
+            and <run>/checkpoints/<checkpoint>, applying any CLI model.*/data.* tweaks
+          - otherwise: build_model(cfg.model) (e.g. DINO-WM's released model_latest.pth)
+     2. Look up the suite by name via get_suite(cfg.suite.name) ("plan" or "viz")
+     3. Suite runs:
+          a. Sample validation start states and action segments (same RNG order as DINO-WM)
+          b. Replay those segments in PushTEnv to get start frames and goal frames
+          c. Plan action sequences with CEM (open_loop) and/or receding-horizon MPC (mpc)
+          d. Execute plans in PushTEnv and score success and state distance
+          e. Save .npz episodes (plus .mp4 video and .png summary for viz) to results/<stem>/
+     4. Write summary JSON to results/<stem>.json
+```
+
+---
+
+## 3. How configs work (Hydra + typed schemas)
+
+The configuration system enforces one rule: **every setting, its type, and its default are defined once in a Python dataclass**, never duplicated in YAML files.
+
+1. **Dataclasses are the single source of truth** (kept `torch`-free so Hydra schemas load without importing PyTorch or model code):
+   - Top-level train/eval, data, env, and suite schemas live in [`kwm/config/schema.py`](../kwm/config/schema.py): `TrainSchema`, `TrainSettings`, `EvalSchema`, `PushTDataConfig`, `PushTEnvConfig`, `PlanSuiteConfig`, and `VizSuiteConfig`.
+   - DINO-WM and its CEM planner schemas live in [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py): `DinoWMConfig` and `CEMConfig`.
+2. **Schema registration:** `register_schemas()` in [`kwm/config/schema.py`](../kwm/config/schema.py) registers every dataclass into Hydra's `ConfigStore`. Both [`kwm/train.py`](../kwm/train.py) and [`kwm/eval.py`](../kwm/eval.py) call it at import time before `@hydra.main` composes the config.
+3. **YAML files in [`configs/`](../configs/README.md) only compose and link groups:**
+   - Entry configs ([`configs/train.yaml`](../configs/train.yaml), [`configs/eval.yaml`](../configs/eval.yaml)) pick default config groups (`data`, `model`, `planner`, `suite`, `experiment`) and Hydra output paths.
+   - Each group YAML lists its registered schema first in `defaults:` (above `_self_`), so Hydra validates YAML entries and CLI overrides against the dataclass. Misspelled keys (e.g. `model.dpeth=4`) or wrong types (e.g. `train.batch_size=lots`) fail immediately at startup.
+   - Cross-group references use OmegaConf `${...}` interpolations—for example, [`configs/model/dino_wm.yaml`](../configs/model/dino_wm.yaml) links `action_dim`, `frameskip`, `proprio_dim`, `n_patches`, and `visual_dim` directly to `data.*` so the model and dataset cannot disagree.
+   - Experiment files under [`configs/experiment/`](../configs/experiment/README.md) use `# @package _global_` to set experiment-wide overrides (such as `name`).
+4. **Overrides when evaluating a saved run:** When `run=<dir>` is passed to [`kwm/eval.py`](../kwm/eval.py), `run_overrides()` intercepts CLI `model.*` and `data.*` overrides and passes them into `load_run()` so they merge onto the run's saved `config.yaml` (swapping an entire `model=` or `data=` group with `run=` raises an error).
+
+---
+
+## 4. Plugin architecture: registry and model contract
+
+[`kwm/train.py`](../kwm/train.py) and [`kwm/eval.py`](../kwm/eval.py) never branch on model or suite names.
+
+- **Name-based registries ([`kwm/registry.py`](../kwm/registry.py)):** Holds `MODELS` and `SUITES` dictionaries populated via `@register_model("name")` and `@register_suite("name")`.
+- **Component registration ([`kwm/components.py`](../kwm/components.py)):** Imported automatically before every lookup so all registering modules are loaded. Model builders lazy-import heavy model modules inside the builder function so importing the registry stays lightweight.
+- **Duck-typed model contract:** Training and checkpointing expect any registered model to provide:
+  - `from_config(cfg)` — validate the resolved config dict against the model's dataclass and construct the model.
+  - `loss(batch) -> (loss, parts)` — scalar loss for backpropagation plus a dict of named scalar loss components for logging (used for both train and validation).
+  - `configure_optimizers() -> list[Optimizer]` — `train.py` zeros, backpropagates into, and steps every returned optimizer.
+  - `train_window() -> (frames, frameskip)` — tells the dataset how to cut trajectory windows.
+  - `trainable_state_dict()` *(optional)* — excludes frozen pretrained weights (such as DINOv2) from saved checkpoints; `load_model_state()` allows missing keys on load only if they belong to that excluded set.
+- **Step-by-step world-model interface:** `init_belief`, `predict`, `correct`, and `decode` implement the predict/correct belief loop described in [method_overview.md](method_overview.md).
+
+---
+
+## 5. Subsystems at a glance
+
+### Data, preprocessing, and token caching (`kwm/data/`)
+- [`kwm/data/pusht.py`](../kwm/data/pusht.py) holds `PUSHT_STATS` (DINO-WM's fixed normalization means, stds, and `action_scale`) and pure-PyTorch image transforms (`preprocess_frames`: resize short side, center-crop, map `[0, 255]` to `[-1, 1]` with mean/std `0.5`, avoiding `torchvision`).
+- [`kwm/data/datasets.py`](../kwm/data/datasets.py) provides `PushTTrajectories` (loads a `train/` or `val/` split, normalizes actions and proprio, keeps raw states for evaluation, lazily reads frames via PyAV or memory-mapped `.npy` token caches) and `PushTWindows` (cuts overlapping windows of `num_frames` spaced `frameskip` env steps apart, flattening consecutive env actions into chunked model actions).
+- [`kwm/data/cache.py`](../kwm/data/cache.py) precomputes frozen DINOv2 patch tokens into per-episode float16 `.npy` files so training can skip running the vision encoder (`data.use_cache=true model.load_encoder=false`).
+- [`kwm/download.py`](../kwm/download.py) uses only the Python standard library to query OSF's JSON API and download/extract DINO-WM's Push-T dataset and released checkpoint.
+
+### DINO-WM baseline (`kwm/models/dino_wm/`)
+Detailed equations and design comparison live in [subsystems/dino_wm_baseline.md](subsystems/dino_wm_baseline.md); settings and defaults live in [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py).
+- [`encoder.py`](../kwm/models/dino_wm/encoder.py) (`DinoV2Encoder`): frozen DINOv2 ViT-S/14 via `torch.hub`. Resizes incoming frames from `img_size` down to `(img_size // 16) * 14` before DINOv2 to match DINO-WM's patch grid, and overrides `.train()` so it always stays in eval mode.
+- [`embeddings.py`](../kwm/models/dino_wm/embeddings.py) (`ProprioceptiveEmbedding`): `Conv1d` with `kernel_size=1` (a per-step linear layer whose `patch_embed` weight shape matches the released checkpoint) for action chunks and proprioception.
+- [`predictor.py`](../kwm/models/dino_wm/predictor.py) (`ViTPredictor`): frame-causal Transformer over flattened `(frames * n_patches)` tokens (`[visual | proprio_emb | action_emb]`), with bidirectional attention within each frame, causal attention across frames, and optional `F.scaled_dot_product_attention`.
+- [`model.py`](../kwm/models/dino_wm/model.py) (`DinoWM`): wraps encoder, embeddings, and predictor; implements teacher-forced MSE `loss`, autoregressive `rollout`, the `init_belief`/`predict`/`correct`/`decode` interface, and `load_released_checkpoint` (which uses a custom unpickler with `_StandIn` shells to extract state dicts from DINO-WM's pickled modules without requiring the original repository on `sys.path`).
+- [`planning.py`](../kwm/models/dino_wm/planning.py): DINO-WM's `plan_cem` (Cross-Entropy Method in normalized action space minimizing final-frame feature MSE) and `plan_mpc` (receding-horizon MPC restarting from the latest single observation, with sticky success).
+
+### Push-T simulator (`kwm/envs/`)
+- [`kwm/envs/pusht.py`](../kwm/envs/pusht.py) (`PushTEnv`): exact PyMunk + Pygame port of DINO-WM's Push-T world (512 × 512 board, 7-D state `[agent x, agent y, T x, T y, T angle, agent vx, agent vy]`, relative PD controller, rendered RGB frames, and DINO-WM's `eval_state` success test).
+- [`kwm/envs/base.py`](../kwm/envs/base.py): `BatchEnv` protocol, `SerialBatchEnv` (steps a batch of independent boards in-process and stacks results along axis 0), and `make_env()`.
+
+### Evaluation suites, saved episodes, runs, and progress (`kwm/suites/`, `kwm/runs.py`, `kwm/progress.py`)
+- [`kwm/suites/suites.py`](../kwm/suites/suites.py): registers `suite=plan` (`plan_suite`), reproducing DINO-WM's Push-T planning protocol (`open_loop` and `mpc`). Hosts `ReplayFromStart` (replays all executed actions from `init_states` on every step, matching DINO-WM's evaluator) and the boundary unit helpers `model_obs` and `denormalize_actions`.
+- [`kwm/suites/viz.py`](../kwm/suites/viz.py): registers `suite=viz` (`viz_suite`), reusing the plan suite's goal sampling and execution for a single `goal_index` and writing side-by-side `.mp4` videos and `.png` summaries.
+- [`kwm/suites/episodes.py`](../kwm/suites/episodes.py): writes and loads compact `.npz` episode files (states, actions, CEM plans, env settings) and deterministically replays them in `PushTEnv`.
+- [`kwm/runs.py`](../kwm/runs.py): manages `runs/<name>/<timestamp>/` (`config.yaml`, `metrics.jsonl`, atomic `checkpoints/last.pt` and `epoch_N.pt`) and `load_run()`.
+- [`kwm/progress.py`](../kwm/progress.py): console progress bars and timed `stage()` context managers with zero GPU sync overhead.
+
+---
+
+## 6. Units at boundaries
+
+Values cross three unit systems across disk, simulator, and model:
+
+| Quantity | Dataset on disk | Simulator (`PushTEnv`) | Model (`DinoWM` / `CEM`) |
+| --- | --- | --- | --- |
+| **Visual** | `.mp4` uint8 RGB | uint8 RGB `(H, W, 3)` | float `(3, img_size, img_size)` in `[-1, 1]`, resized before DINOv2 to `(n_patches, visual_dim)` |
+| **Proprio** | sliced from `states` + `velocities` (board px) | raw board px | z-scored with `PUSHT_STATS` |
+| **Actions** | `rel_actions.pth`: relative px | dataset units (`px / action_scale`) | z-scored with `PUSHT_STATS`, then chunked over `frameskip` env steps |
+| **State** | `states.pth` + `velocities.pth` (board px) | raw board px | never fed to the model; used only by `eval_state` |
+
+Conversions between the simulator and model happen in `model_obs()` and `denormalize_actions()` in [`kwm/suites/suites.py`](../kwm/suites/suites.py).
+
+---
+
+## 7. Two checkpoint formats
+
+1. **Run checkpoints (`runs/.../checkpoints/last.pt`, `epoch_N.pt`):** Plain tensor state dicts written atomically by [`kwm/runs.py`](../kwm/runs.py) and loaded safely with `weights_only=True`. `last.pt` includes optimizer states for resuming (`train.resume=...`); periodic `epoch_N.pt` snapshots store trainable weights only.
+2. **DINO-WM's released checkpoint (`checkpoints/pusht/model_latest.pth`):** Pickled whole modules from the upstream repo, loaded via `load_released_checkpoint()` in [`kwm/models/dino_wm/model.py`](../kwm/models/dino_wm/model.py) (`model.checkpoint=...`).
+
+---
+
+## 8. Offline CPU testing (`tests/`)
+
+All tests run on CPU with zero network access (`uv run pytest`). [`tests/conftest.py`](../tests/conftest.py) supplies `fake_pusht` (renders a tiny dataset in `pusht_noise`'s exact layout using the real `PushTEnv`) and `fake_dino` (replaces `torch.hub.load` with a tiny patch-averaging stand-in). [`tests/test_pipeline.py`](../tests/test_pipeline.py) composes real Hydra configs with tiny overrides to exercise data loading, caching, training, checkpoint resuming, and both evaluation suites end to end.
