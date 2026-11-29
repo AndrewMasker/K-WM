@@ -62,17 +62,31 @@ class ProprioceptiveEmbedding(nn.Module):
     """
 
     def __init__(self, in_chans: int, emb_dim: int, tubelet_size: int = 1):
-        super().__init__()
-        self.in_chans = in_chans
-        self.emb_dim = emb_dim
-        self.tubelet_size = tubelet_size
+        """Build the embedding: one Conv1d with ``emb_dim`` filters, each ``tubelet_size`` steps long.
+
+        Args:
+            in_chans: input numbers per step (10 for actions, 4 for proprio).
+            emb_dim: output numbers per step (10 on Push-T).
+            tubelet_size: steps per kernel; 1 makes this a per-step linear layer.
+        """
+        super().__init__()  # nn.Module setup: must run before any submodule is assigned
+        self.in_chans = in_chans  # kept only for reference / printing
+        self.emb_dim = emb_dim  # read by nobody else, but handy when debugging shapes
+        self.tubelet_size = tubelet_size  # 1 in every DINO-WM config
         # Conv1d weight is (out_channels, in_channels, kernel) = (emb_dim, in_chans, 1).
         # The attribute is called ``patch_embed`` because that is the name in the
         # released checkpoint's state dict; renaming it would break loading.
         self.patch_embed = nn.Conv1d(in_chans, emb_dim, kernel_size=tubelet_size, stride=tubelet_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """x: (b, t, in_chans) -> (b, t, emb_dim)."""
+        """Embed every time step.
+
+        Args:
+            x: (b, t, in_chans) normalized actions or proprio.
+
+        Returns:
+            (b, t, emb_dim). With tubelet_size 1, output step i depends only on input step i.
+        """
         # Conv1d wants channels before time: (b, t, c) -> (b, c, t).
         # It slides along the last axis (time), then we swap back to (b, t, emb_dim).
         return self.patch_embed(x.transpose(1, 2)).transpose(1, 2)

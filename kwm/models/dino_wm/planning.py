@@ -102,11 +102,13 @@ def objective_last(z_obs_pred: Mapping[str, torch.Tensor], z_obs_goal: Mapping[s
     not how it gets there).
     """
     def mse(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Squared error between a (n, ...) and b (n, ...), averaged per row: returns (n,)."""
         # Mean over every axis except the batch axis 0, so one number per candidate.
         return ((a - b) ** 2).mean(dim=tuple(range(1, a.dim())))
 
     # [:, -1:] keeps the time axis (size 1) so it lines up with the goal's T = 1.
     loss_visual = mse(z_obs_pred["visual"][:, -1:], z_obs_goal["visual"])
+    # (B,): proprio-embedding error at the end of the plan
     loss_proprio = mse(z_obs_pred["proprio"][:, -1:], z_obs_goal["proprio"])
     return loss_visual + alpha * loss_proprio
 
@@ -124,9 +126,11 @@ def _score(model: DinoWM, obs_0, z_goal, i: int, action: torch.Tensor, cfg: CEMC
     Returns (N,) costs. Splitting into chunks changes nothing but peak memory:
     each candidate's rollout is independent of the others.
     """
-    costs = []
+    costs = []  # one (chunk,) tensor of costs per chunk
     for a in action.split(cfg.chunk_size or len(action)):  # chunks of (<= chunk_size, horizon, A)
+        # imagine every candidate in the chunk from goal i's start frame
         z_obs, _ = model.rollout(_repeat(obs_0, i, len(a)), a)
+        # compare each final frame with goal i
         costs.append(objective_last(z_obs, _repeat(z_goal, i, len(a)), cfg.alpha))
     return torch.cat(costs)
 
@@ -153,41 +157,46 @@ def plan_cem(
     Returns the means (B, horizon, A), normalized actions, and the best cost
     found at each iteration, averaged over the batch.
     """
-    cfg = cfg or CEMConfig()
+    cfg = cfg or CEMConfig()  # DINO-WM's Push-T settings unless the caller passes others
     model.eval()  # dropout off, so rollouts are deterministic
-    device = next(model.parameters()).device
+    device = next(model.parameters()).device  # run the search wherever the model lives (CPU or GPU)
     a_dim = model.cfg.model_action_dim  # 10
     n_evals = obs_0["proprio"].shape[0]  # B, the number of start/goal pairs
 
     # init_mu_sigma: mean is the warm start padded with zeros, std var_scale.
     # mu, sigma: (B, horizon, A). Zero is the dataset's average action, since actions are z-scored.
     mu = torch.zeros(n_evals, 0, a_dim, device=device) if init_actions is None else init_actions.to(device)
+    # a warm start is shorter than the horizon (MPC executed part of the old plan)
     if mu.shape[1] < cfg.horizon:
+        # pad the missing steps with the average action, 0
         mu = torch.cat([mu, torch.zeros(n_evals, cfg.horizon - mu.shape[1], a_dim, device=device)], dim=1)
+    # the std is always reset to var_scale, even with a warm start
     sigma = cfg.var_scale * torch.ones(n_evals, cfg.horizon, a_dim, device=device)
 
     # Encode the goal once: {"visual": (B, 1, P, 384), "proprio": (B, 1, 10)}.
     z_goal = model.encode_obs(obs_goal)
-    history: list[float] = []
-    for _ in range(cfg.opt_steps):
-        best = []
+    history: list[float] = []  # best cost per iteration, for logging and tests
+    for _ in range(cfg.opt_steps):  # CEM iterations (30)
+        best = []  # best cost of each goal in this iteration
         for i in range(n_evals):  # each goal is planned on its own, as in DINO-WM
             # 1. Sample candidates around the current Gaussian: (N, horizon, A).
             noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
-            action = noise * sigma[i] + mu[i]
+            action = noise * sigma[i] + mu[i]  # reparameterize: N(0, 1) -> N(mu, sigma^2); (N, horizon, A)
             action[0] = mu[i]  # keep the current mean among the candidates
             # 2. Score every candidate by imagining it with the world model.
             cost = _score(model, obs_0, z_goal, i, action, cfg)
             # 3. Keep the topk cheapest (the "elites").
             top = torch.argsort(cost)[: cfg.topk]
-            best.append(cost[top[0]].item())
+            best.append(cost[top[0]].item())  # top[0] is the single cheapest candidate
             # 4. Refit the Gaussian to the elites. torch.std is the unbiased
             #    (n - 1) estimate, matching DINO-WM.
             mu[i] = action[top].mean(dim=0)
+            # (horizon, A): the spread of the elites, so the search narrows as they agree
             sigma[i] = action[top].std(dim=0)
-        history.append(float(np.mean(best)))
+        history.append(float(np.mean(best)))  # average over goals
+        # optional: ask the real simulator whether the current means already succeed
         if early_stop is not None and early_stop(mu):
-            break
+            break  # stop optimizing; mu is the plan
     return mu, history
 
 
@@ -247,15 +256,17 @@ def plan_mpc(
     one frame, so what K-WM has inferred so far (e.g. an occluded object or
     friction) carries over between replans.
     """
-    cfg = cfg or CEMConfig()
-    n_evals = obs_0["proprio"].shape[0]
-    is_success = np.zeros(n_evals, dtype=bool)
+    cfg = cfg or CEMConfig()  # same defaults as plan_cem
+    n_evals = obs_0["proprio"].shape[0]  # B, the number of episodes
+    is_success = np.zeros(n_evals, dtype=bool)  # nobody has succeeded yet
+    # inf = "has not succeeded"; replaced by the replan count when it does
     replans_to_success = np.full(n_evals, np.inf)
     # memo: the part of the last plan that was not executed, used as the next warm start.
     cur_obs, memo = obs_0, None
     zero_action = _normalized_zero_action(model)  # (10,)
 
-    it = 0
+    it = 0  # replans run so far
+    # stop when all succeed or the cap is reached
     while not is_success.all() and (max_replans is None or it < max_replans):
         # DINO-WM restarts from the latest single observation every time (no belief carried over).
         actions, _ = plan_cem(model, cur_obs, obs_goal, cfg, init_actions=memo, generator=generator, early_stop=early_stop)
@@ -263,11 +274,11 @@ def plan_mpc(
         # Episodes that already succeeded stand still (boolean-mask indexing over the batch).
         taken[torch.as_tensor(is_success, device=taken.device)] = zero_action.to(taken.device)
         memo = actions[:, n_taken_actions:]  # empty when the whole plan is executed (Push-T)
-        cur_obs = env.execute(taken)
-        newly = env.success() & ~is_success
-        replans_to_success[newly] = it + 1
+        cur_obs = env.execute(taken)  # act in the real simulator; get the new one-frame observation
+        newly = env.success() & ~is_success  # episodes that pass the test now and had not before
+        replans_to_success[newly] = it + 1  # record when they first succeeded (1-based)
         is_success |= newly  # sticky: once solved, always solved
-        it += 1
+        it += 1  # one more replan done
     return {"success": is_success, "replans_to_success": replans_to_success, "replans": it}
 
 
@@ -275,7 +286,7 @@ def _normalized_zero_action(model: DinoWM) -> torch.Tensor:
     """A zero env action in model units: (0 - mean) / std, repeated frameskip times."""
     # Because actions are z-scored, "don't move" is not 0 in model units.
     per_step = (0.0 - PUSHT_STATS["action_mean"]) / PUSHT_STATS["action_std"]
-    if per_step.numel() != model.cfg.action_dim:
+    if per_step.numel() != model.cfg.action_dim:  # the Push-T statistics are for 2-D actions only
         # Not Push-T sized (e.g. a tiny test model): fall back to zeros.
         per_step = torch.zeros(model.cfg.action_dim)
     return per_step.repeat(model.cfg.frameskip)  # (2,) -> (10,): the same zero action for each of the 5 env steps

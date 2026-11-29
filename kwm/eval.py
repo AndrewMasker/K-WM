@@ -36,29 +36,32 @@ from kwm.registry import build_model, get_suite
 from kwm.runs import load_run
 from kwm.train import pick_device, seed_everything
 
-register_schemas()
+register_schemas()  # before Hydra composes configs/eval.yaml
 
 
 def evaluate(cfg: DictConfig) -> dict:
     """Build or load the model, run the suite named in ``cfg.suite.name``, save and return its results."""
-    seed_everything(cfg.seed)
-    device = pick_device(cfg.device)
-    if cfg.run is not None:
+    seed_everything(cfg.seed)  # reproducible evaluation
+    device = pick_device(cfg.device)  # cuda if available
+    if cfg.run is not None:  # evaluate a model trained by kwm.train
+        # The saved config and the model with that run's weights
         run_cfg, model = load_run(cfg.run, cfg.checkpoint)
         with open_dict(cfg):  # the run decides what the model and its data are
-            cfg.model, cfg.data = run_cfg.model, run_cfg.data
+            cfg.model, cfg.data = run_cfg.model, run_cfg.data  # record what was really evaluated
     else:
+        # From the config, e.g. the released DINO-WM checkpoint
         model = build_model(OmegaConf.to_container(cfg.model, resolve=True))
-    model = model.to(device).eval()
+    model = model.to(device).eval()  # evaluation mode: dropout off
 
     # Every suite has the signature (whole eval config, model, device) -> dict of results.
     results = get_suite(cfg.suite.name)(cfg, model, device)
     # Record what was evaluated next to the numbers.
     results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
                "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint, **results}
+    # E.g. results/dino_wm_pusht_plan_20261129_150000.json
     out = Path(cfg.results_dir) / f"{cfg.name}_{cfg.suite.name}_{time.strftime('%Y%m%d_%H%M%S')}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(results, indent=2))
+    out.parent.mkdir(parents=True, exist_ok=True)  # make results/ if needed
+    out.write_text(json.dumps(results, indent=2))  # human-readable JSON
     print(f"results written to {out}")
     return results
 
@@ -66,8 +69,8 @@ def evaluate(cfg: DictConfig) -> dict:
 @hydra.main(version_base=None, config_path="../configs", config_name="eval")
 def main(cfg: DictConfig) -> None:
     """``python -m kwm.eval``: Hydra builds ``cfg`` from configs/eval.yaml and the command line."""
-    evaluate(cfg)
+    evaluate(cfg)  # tests call evaluate() directly
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # run as `python -m kwm.eval`
     main()

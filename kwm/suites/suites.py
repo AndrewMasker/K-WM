@@ -66,15 +66,16 @@ def sample_goal_segments(trajs: PushTTrajectories, n_goals: int, traj_len: int, 
     Returns start states (n, 7) in board units and the normalized dataset
     actions (n, goal_h * frameskip, 2) between start and goal.
     """
-    if max(trajs.seq_lengths) < traj_len:
+    if max(trajs.seq_lengths) < traj_len:  # otherwise the loop below would never end
         raise ValueError("no validation episode is long enough for the goal horizon")
-    states, actions = [], []
+    states, actions = [], []  # one entry per goal
     # The order of random calls (episode, then offset, per goal) must match
     # DINO-WM's exactly, or a different goal set comes out of seed 99.
     for _ in range(n_goals):
-        max_offset = -1
+        max_offset = -1  # forces at least one draw
         while max_offset < 0:  # resample episodes that are too short
-            traj_id = random.randint(0, len(trajs) - 1)
+            traj_id = random.randint(0, len(trajs) - 1)  # a random validation episode (inclusive bounds)
+            # Latest start that still fits 26 steps; negative if too short
             max_offset = trajs.seq_lengths[traj_id] - traj_len
         offset = random.randint(0, max_offset)  # inclusive at both ends
         states.append(trajs.states[traj_id, offset].numpy())  # (7,) raw board units
@@ -87,7 +88,7 @@ def sample_goal_segments(trajs: PushTTrajectories, n_goals: int, traj_len: int, 
 
 def denormalize_actions(actions: torch.Tensor, frameskip: int) -> np.ndarray:
     """Model actions (B, T, frameskip * 2) -> env actions (B, T * frameskip, 2), dataset units."""
-    b, t, _ = actions.shape
+    b, t, _ = actions.shape  # batch, model steps, 10
     # Unchunk: each 10-dim model action is 5 consecutive 2-dim env actions.
     a = actions.detach().cpu().reshape(b, t * frameskip, -1)
     # Undo the z-score; the /100 is undone later by the env itself (action_scale).
@@ -96,7 +97,7 @@ def denormalize_actions(actions: torch.Tensor, frameskip: int) -> np.ndarray:
 
 def model_obs(env_obs: dict[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
     """Env obs {"visual": (B, H, W, 3) uint8, "proprio": (B, 4)} -> one-frame model obs."""
-    proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)
+    proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)  # (B, 4) raw board units
     proprio = (proprio - PUSHT_STATS["proprio_mean"]) / PUSHT_STATS["proprio_std"]  # same z-score as the dataset
     visual = preprocess_frames(torch.as_tensor(env_obs["visual"]))  # (B, 3, 224, 224) in [-1, 1]
     # [:, None] adds the time axis the model expects: one frame, t = 1.
@@ -112,19 +113,23 @@ class ReplayFromStart:
     """
 
     def __init__(self, env: BatchEnv, seeds, init_states, goal_states, frameskip, device):
+        """Args: the batch env, per-episode seeds, start states (B, 7), goal states (B, 7), frameskip and the model's device."""
+        # Fixed for the whole episode
         self.env, self.seeds, self.init_states, self.goal_states = env, seeds, init_states, goal_states
-        self.frameskip, self.device = frameskip, device
+        self.frameskip, self.device = frameskip, device  # for unit conversion and model inputs
         self.actions = np.zeros((env.n, 0, 2), dtype=np.float32)  # nothing executed yet
-        self.cur_states = init_states
+        self.cur_states = init_states  # (B, 7): where each episode is now
 
     def execute(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
         """Append (B, t, 10) normalized model actions and replay everything from the start states.
 
         Returns the latest frame as a one-frame model observation.
         """
+        # Append along time: (B, T_so_far + 5t, 2)
         self.actions = np.concatenate([self.actions, denormalize_actions(actions, self.frameskip)], axis=1)
+        # Replay everything from the start, as DINO-WM does
         obs, states = self.env.rollout(self.seeds, self.init_states, self.actions)
-        self.cur_states = states[:, -1]
+        self.cur_states = states[:, -1]  # the state after the last action
         # Only the last frame matters to the planner: {k: (B, ...)} -> model obs.
         return model_obs({k: v[:, -1] for k, v in obs.items()}, self.device)
 
@@ -139,6 +144,7 @@ class ReplayFromStart:
         (``suite.sim_early_stop``). Runs the plan from ``cur_states`` without
         changing them.
         """
+        # Try the plan in the simulator
         _, states = self.env.rollout(self.seeds, self.cur_states, denormalize_actions(mu, self.frameskip))
         return bool(self.env.eval_state(self.goal_states, states[:, -1])["success"].all())
 
@@ -155,7 +161,7 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     kwm/eval.py writes it to a JSON file.
     """
     s, p = cfg.suite, cfg.planner  # configs/suite/plan.yaml and configs/planner/dino_wm_cem.yaml
-    if p.name != "dino_wm_cem":
+    if p.name != "dino_wm_cem":  # the shared planner is not wired into this suite yet
         raise ValueError("the plan suite currently runs DINO-WM's own planner (planner=dino_wm_cem)")
     frameskip = model.cfg.frameskip  # 5 env steps per model step
     goal_h = s.env.goal_horizon      # 5 model steps between start and goal
@@ -163,8 +169,8 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
 
     # DINO-WM's utils.seed(99): python, numpy and torch.
     random.seed(s.seed)
-    np.random.seed(s.seed)
-    torch.manual_seed(s.seed)
+    np.random.seed(s.seed)  # NumPy
+    torch.manual_seed(s.seed)  # torch: CEM's noise
 
     # Steps 1 and 2 of the protocol: pick 50 (start state, 25 actions) segments
     # from the validation split, then replay them in the simulator.
@@ -172,41 +178,49 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     # traj_len = 26: a start frame plus 25 env steps after it must fit in the episode.
     init_states, data_actions = sample_goal_segments(val, n, frameskip * goal_h + 1, frameskip, goal_h)
     seeds = [s.seed * i + 1 for i in range(n)]  # plan.py:132
-    env = make_env(s.env, n)
+    env = make_env(s.env, n)  # one Push-T board per goal
     # (n, 25, 2) -> (n, 5, 10) so denormalize_actions can unchunk it -> (n, 25, 2) env units.
     obs, states = env.rollout(seeds, init_states, denormalize_actions(data_actions.reshape(n, goal_h, -1), frameskip))
     goal_states = states[:, -1]  # (n, 7): the success test compares against these
     obs_0 = model_obs({k: v[:, 0] for k, v in obs.items()}, device)   # first frame: where planning starts
     obs_g = model_obs({k: v[:, -1] for k, v in obs.items()}, device)  # last frame: the goal image
 
+    # Planner config -> CEMConfig
     cem = CEMConfig(horizon=p.horizon, topk=p.topk, num_samples=p.num_samples, var_scale=p.var_scale,
                     opt_steps=p.opt_steps, alpha=p.alpha, chunk_size=p.get("chunk_size", 100))
-    model.eval()
-    results: dict[str, Any] = {"n_goals": n, "seed": s.seed, "planner": dict(p)}
+    model.eval()  # no dropout while planning
+    results: dict[str, Any] = {"n_goals": n, "seed": s.seed, "planner": dict(p)}  # filled in per mode below
 
     # Step 3. Each mode gets a fresh ReplayFromStart, so both start from the same states.
 
     if "open_loop" in s.modes:
-        t0 = time.time()
+        t0 = time.time()  # wall-clock timing for this mode
+        # Fresh: no actions executed yet
         runner = ReplayFromStart(env, seeds, init_states, goal_states, frameskip, device)
+        # Off by default: it uses the simulator's ground truth
         early = runner.early_stop if s.sim_early_stop else None
         mu, _ = plan_cem(model, obs_0, obs_g, cem, early_stop=early)  # one plan, (n, 5, 10)
         runner.execute(mu)  # run all 25 env steps of it
+        # Success and state distance per goal, judged on the final state
         m = env.eval_state(goal_states, runner.cur_states)
+        # Success rate, mean distance, per-goal lists, time
         results["open_loop"] = _summary(m, time.time() - t0)
         print(f"open-loop success {results['open_loop']['success_rate']:.3f}")
 
-    if "mpc" in s.modes:
-        t0 = time.time()
+    if "mpc" in s.modes:  # replan from each new observation
+        t0 = time.time()  # timing for MPC
+        # Fresh again, from the same start states
         runner = ReplayFromStart(env, seeds, init_states, goal_states, frameskip, device)
+        # The whole MPC loop
         out = plan_mpc(model, runner, obs_0, obs_g, cem, n_taken_actions=s.chunks_per_replan,
                        max_replans=s.max_replans, early_stop=runner.early_stop if s.sim_early_stop else None)
-        m = env.eval_state(goal_states, runner.cur_states)
+        m = env.eval_state(goal_states, runner.cur_states)  # distances at the final state
         m["success"] = out["success"]  # sticky: success at any replan counts
-        res = _summary(m, time.time() - t0)
-        res["replans"] = out["replans"]
+        res = _summary(m, time.time() - t0)  # same summary as open-loop
+        res["replans"] = out["replans"]  # how many replans ran in total
+        # JSON has no inf: None = never succeeded
         res["replans_to_success"] = [None if np.isinf(r) else int(r) for r in out["replans_to_success"]]
-        results["mpc"] = res
+        results["mpc"] = res  # store
         print(f"MPC success {res['success_rate']:.3f} after {out['replans']} replans")
     return results
 
@@ -214,11 +228,11 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
 def _summary(metrics: dict[str, np.ndarray], seconds: float) -> dict[str, Any]:
     """Per-goal metrics -> JSON-friendly summary (plain floats and lists, no NumPy types)."""
     return {
-        "success_rate": float(np.mean(metrics["success"])),
-        "mean_state_dist": float(np.mean(metrics["state_dist"])),
-        "success": [bool(x) for x in metrics["success"]],
-        "state_dist": [float(x) for x in metrics["state_dist"]],
-        "seconds": seconds,
+        "success_rate": float(np.mean(metrics["success"])),  # the primary metric
+        "mean_state_dist": float(np.mean(metrics["state_dist"])),  # the secondary metric
+        "success": [bool(x) for x in metrics["success"]],  # per goal
+        "state_dist": [float(x) for x in metrics["state_dist"]],  # per goal
+        "seconds": seconds,  # wall-clock time of the mode
     }
 
 

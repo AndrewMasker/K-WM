@@ -40,7 +40,8 @@ TINY_CEM = ["planner.num_samples=6", "planner.topk=2", "planner.opt_steps=2"]
 
 def compose_cfg(config_name: str, overrides: list[str]):
     """Compose configs/<config_name>.yaml with command-line style overrides, without running Hydra's main."""
-    register_schemas()
+    register_schemas()  # the typed schemas must be in the ConfigStore before composing
+    # Point Hydra at configs/ for this block
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base=None):
         return compose(config_name=config_name, overrides=overrides)
 
@@ -51,10 +52,12 @@ def compose_cfg(config_name: str, overrides: list[str]):
 def test_env_is_deterministic_and_renders_224():
     """Same start state and actions give identical states and frames, whatever the seed, and the T moves."""
     env = PushTEnv()
-    init = np.array([256.0, 230.0, 256.0, 300.0, 0.3, 0.0, 0.0])
-    acts = np.tile([[0.05, 0.3]], (20, 1))
-    obs1, states1 = env.rollout(1, init, acts)
+    init = np.array([256.0, 230.0, 256.0, 300.0, 0.3, 0.0, 0.0])  # pusher just above the T
+    acts = np.tile([[0.05, 0.3]], (20, 1))  # 20 steps of pushing down (5 px right, 30 px down each)
+    obs1, states1 = env.rollout(1, init, acts)  # seed 1...
+    # ...and seed 5 on a new env: the physics must not depend on either
     obs2, states2 = PushTEnv().rollout(5, init, acts)
+    # 20 actions -> 21 frames
     assert obs1["visual"].shape == (21, 224, 224, 3) and obs1["visual"].dtype == np.uint8
     assert obs1["proprio"].shape == (21, 4) and states1.shape == (21, 7)
     assert np.array_equal(states1, states2) and np.array_equal(obs1["visual"], obs2["visual"])
@@ -63,7 +66,7 @@ def test_env_is_deterministic_and_renders_224():
 
 def test_success_test_matches_dino_wm():
     """eval_state: position norm < 20 and angle < pi / 9, with angles wrapping around 2 pi."""
-    g = np.array([100.0, 100.0, 200.0, 200.0, 0.1, 0.0, 0.0])
+    g = np.array([100.0, 100.0, 200.0, 200.0, 0.1, 0.0, 0.0])  # a goal state
     ok = g + np.array([5, 5, 5, 5, 0.3, 50, 50])  # pos norm 10, angle 0.3 < pi/9, velocity ignored
     far = g + np.array([15, 15, 0, 0, 0, 0, 0])   # pos norm 21.2
     turned = g.copy(); turned[4] = 0.1 + 0.4      # angle > pi/9
@@ -76,12 +79,12 @@ def test_success_test_matches_dino_wm():
 
 def test_batch_env_rollout_matches_single():
     """SerialBatchEnv stacks per-episode results along a new batch axis, unchanged."""
-    env = make_env({"name": "pusht"}, 2)
+    env = make_env({"name": "pusht"}, 2)  # a batch of 2 boards
     init = np.array([[200.0, 200, 256, 300, 0, 0, 0], [300.0, 300, 256, 300, 1, 0, 0]])
-    acts = np.random.default_rng(0).normal(0, 0.2, (2, 5, 2))
+    acts = np.random.default_rng(0).normal(0, 0.2, (2, 5, 2))  # (B, T, A) random pushes
     obs, states = env.rollout([1, 2], init, acts)
-    _, single = PushTEnv().rollout(2, init[1], acts[1])
-    assert obs["visual"].shape == (2, 6, 224, 224, 3)
+    _, single = PushTEnv().rollout(2, init[1], acts[1])  # episode 1 on its own, for comparison
+    assert obs["visual"].shape == (2, 6, 224, 224, 3)  # (B, T + 1, H, W, 3)
     assert np.array_equal(states[1], single)
 
 
@@ -91,9 +94,10 @@ def test_batch_env_rollout_matches_single():
 def test_dataset_normalizes_like_dino_wm(fake_pusht):
     """Actions are /100 then z-scored, and proprio z-scores back to the raw agent position."""
     trajs = PushTTrajectories(fake_pusht / "train")
-    raw_states = torch.load(fake_pusht / "train" / "states.pth")
+    raw_states = torch.load(fake_pusht / "train" / "states.pth")  # straight from disk, unnormalized
     raw_acts = torch.load(fake_pusht / "train" / "rel_actions.pth")
     assert trajs.states.shape[-1] == 7 and trajs.proprio.shape[-1] == 4
+    # The normalization, by hand
     expected = (raw_acts / 100 - PUSHT_STATS["action_mean"]) / PUSHT_STATS["action_std"]
     assert torch.allclose(trajs.actions, expected)
     assert torch.allclose(trajs.proprio[..., :2] * PUSHT_STATS["proprio_std"][:2] + PUSHT_STATS["proprio_mean"][:2],
@@ -103,27 +107,30 @@ def test_dataset_normalizes_like_dino_wm(fake_pusht):
 def test_windows_from_video(fake_pusht):
     """Window count, shapes, and that frame i's action is env actions 5i..5i+4 concatenated."""
     trajs = PushTTrajectories(fake_pusht / "train")
-    windows = PushTWindows(trajs, num_frames=4, frameskip=5)
+    windows = PushTWindows(trajs, num_frames=4, frameskip=5)  # DINO-WM's window: 4 frames, 5 steps apart
     assert len(windows) == 3 * (40 - 20 + 1)  # 3 episodes x (length - span + 1) start offsets
-    item = windows[0]
-    assert item["obs"]["visual"].shape == (4, 3, 224, 224)
+    item = windows[0]  # episode 0, starting at env step 0
+    assert item["obs"]["visual"].shape == (4, 3, 224, 224)  # images, since there is no cache
     assert item["action"].shape == (4, 10)
     # The 10-dim action of frame 0 is env actions 0..4 concatenated.
     assert torch.allclose(item["action"][0], trajs.actions[0, 0:5].reshape(-1))
-    assert torch.equal(item["state"], trajs.states[0, [0, 5, 10, 15]])
+    assert torch.equal(item["state"], trajs.states[0, [0, 5, 10, 15]])  # frames are every 5th env step
 
 
 def test_cache_round_trip(fake_pusht, tmp_path):
     """Cached tokens equal encoding the video on the fly (up to float16 rounding), and reruns skip done episodes."""
-    enc = DinoV2Encoder(backbone=FakeDino())
-    assert build_cache(fake_pusht, tmp_path, enc, batch_size=16) == 5
+    enc = DinoV2Encoder(backbone=FakeDino())  # the real encoder wrapper around the fake backbone
+    assert build_cache(fake_pusht, tmp_path, enc, batch_size=16) == 5  # 3 train + 2 val episodes written
     assert build_cache(fake_pusht, tmp_path, enc) == 0  # already cached
-    tokens = torch.load(tmp_path / "val" / "episode_00001.pt")
+    tokens = torch.load(tmp_path / "val" / "episode_00001.pt")  # one cached episode
+    # Every env step, 196 patches, FakeDino width, half precision
     assert tokens.shape == (40, 196, 8) and tokens.dtype == torch.float16
 
+    # Window 3 from the cache...
     from_cache = PushTWindows(PushTTrajectories(fake_pusht / "val", cache_dir=tmp_path))[3]
-    from_video = PushTWindows(PushTTrajectories(fake_pusht / "val"))[3]
+    from_video = PushTWindows(PushTTrajectories(fake_pusht / "val"))[3]  # ...and the same window from video
     assert from_cache["obs"]["visual"].shape == (4, 196, 8)
+    # Equal up to float16 rounding
     assert torch.allclose(from_cache["obs"]["visual"], enc(from_video["obs"]["visual"]), atol=1e-2)
 
 
@@ -133,13 +140,14 @@ def test_cache_round_trip(fake_pusht, tmp_path):
 def test_goal_sampling_follows_dino_wm_random_order(fake_pusht):
     """Goals use Python's random in DINO-WM's order: episode id, then offset, per goal."""
     trajs = PushTTrajectories(fake_pusht / "val")
-    random.seed(99)
+    random.seed(99)  # DINO-WM's planning seed
+    # The function under test
     states, actions = sample_goal_segments(trajs, n_goals=3, traj_len=26, frameskip=5, goal_h=5)
-    random.seed(99)
+    random.seed(99)  # replay the same random stream by hand
     expected = []
     for _ in range(3):
-        tid = random.randint(0, 1)
-        off = random.randint(0, 40 - 26)
+        tid = random.randint(0, 1)  # episode (the fake val split has 2)
+        off = random.randint(0, 40 - 26)  # offset, so 26 steps fit in a 40-step episode
         expected.append(trajs.states[tid, off].numpy())
     assert np.allclose(states, np.stack(expected)) and actions.shape == (3, 25, 2)
 
@@ -147,8 +155,10 @@ def test_goal_sampling_follows_dino_wm_random_order(fake_pusht):
 def test_denormalize_inverts_dataset_normalization(fake_pusht):
     """Model actions -> env units recovers rel_actions / 100 exactly."""
     trajs = PushTTrajectories(fake_pusht / "train")
-    a = trajs.actions[0, :10]
+    a = trajs.actions[0, :10]  # 10 normalized env actions, (10, 2)
+    # As 2 model steps of 10 dims, then back
     env_units = denormalize_actions(a.reshape(1, 2, 10), frameskip=5)[0]
+    # Pixels -> dataset units
     raw = torch.load(fake_pusht / "train" / "rel_actions.pth")[0, :10].numpy() / 100
     assert np.allclose(env_units, raw, atol=1e-6)
 
@@ -170,35 +180,35 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
     cfg = compose_cfg("train", ["experiment=dino_wm_pusht", f"data.root={fake_pusht}", "train.steps=3",
                                 "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
                                 "train.log_every=1", "train.device=cpu", *TINY_MODEL])
-    out = train(cfg)
+    out = train(cfg)  # 3 optimizer steps, then validation and a checkpoint
     assert np.isfinite(out["val_z_loss"])
     assert (tmp_path / "config.yaml").exists() and (tmp_path / "checkpoints" / "last.pt").exists()
-    lines = (tmp_path / "metrics.jsonl").read_text().splitlines()
+    lines = (tmp_path / "metrics.jsonl").read_text().splitlines()  # one JSON object per line
     assert json.loads(lines[0])["step"] == 1
-    saved = torch.load(tmp_path / "checkpoints" / "last.pt")
+    saved = torch.load(tmp_path / "checkpoints" / "last.pt")  # the run checkpoint
     assert not any(k.startswith("encoder.") for k in saved["model"])  # frozen DINOv2 is not saved
 
     ecfg = compose_cfg("eval", [f"run={tmp_path}", "suite=plan", "planner=dino_wm_cem", "suite.n_goals=2",
                                 "suite.max_replans=2", f"results_dir={tmp_path / 'results'}", "device=cpu", *TINY_CEM])
-    res = evaluate(ecfg)
-    for mode in ("open_loop", "mpc"):
+    res = evaluate(ecfg)  # rebuilds the model from the run folder, then runs the plan suite
+    for mode in ("open_loop", "mpc"):  # both modes ran and gave sane numbers
         assert 0.0 <= res[mode]["success_rate"] <= 1.0
         assert len(res[mode]["success"]) == 2
-    assert 1 <= res["mpc"]["replans"] <= 2
-    assert list((tmp_path / "results").glob("*.json"))
+    assert 1 <= res["mpc"]["replans"] <= 2  # the cap of 2 was respected
+    assert list((tmp_path / "results").glob("*.json"))  # a results file was written
 
 
 def test_train_from_cache(fake_pusht, tmp_path, monkeypatch):
     """Training reads cached tokens and runs with no encoder at all (model.load_encoder=false)."""
     from kwm.train import train
 
-    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
-    monkeypatch.chdir(tmp_path)
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))  # make the cache first
+    monkeypatch.chdir(tmp_path)  # the run folder (config, metrics, checkpoint) is written into tmp_path
     cfg = compose_cfg("train", ["experiment=dino_wm_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
                                 f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.steps=2",
                                 "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
                                 "train.device=cpu", *TINY_MODEL])
-    assert np.isfinite(train(cfg)["val_z_loss"])
+    assert np.isfinite(train(cfg)["val_z_loss"])  # trains without ever building an encoder
 
 
 def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
@@ -208,17 +218,17 @@ def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", f"data.root={fake_pusht}", "suite.n_goals=2",
                                "suite.modes=[open_loop]", "suite.sim_early_stop=true", f"results_dir={tmp_path}",
                                "device=cpu", *TINY_MODEL, *TINY_CEM])
-    res = evaluate(cfg)
-    assert "open_loop" in res and "mpc" not in res
+    res = evaluate(cfg)  # model from the config, no run folder
+    assert "open_loop" in res and "mpc" not in res  # only the requested mode ran
 
 
 def test_configs_compose_with_dino_wm_defaults():
     """experiment=dino_wm_pusht yields DINO-WM's planner, model and suite settings; the schema rejects bad types."""
-    cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan"])
+    cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan"])  # no overrides: the real defaults
     assert OmegaConf.to_container(cfg.planner) == {"name": "dino_wm_cem", "horizon": 5, "num_samples": 300, "topk": 30,
                                                      "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0,
                                                      "chunk_size": 100}
     assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.action_chunk == 5
     assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # a non-integer batch size must be rejected
         compose_cfg("train", ["experiment=dino_wm_pusht", "train.batch_size=lots"])  # typed by the schema
