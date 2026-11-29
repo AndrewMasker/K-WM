@@ -26,6 +26,31 @@ Changes from the original, none of which change the maths:
 - The mask is passed in explicitly instead of through module-level globals.
 - ``einops.rearrange`` is replaced by reshape/transpose so we need no extra
   dependency.
+
+Shapes through one forward pass (Push-T, 3 frames of history)::
+
+    x                       (b, 588, 404)    588 = 3 frames x 196 patches
+    + pos_embedding         (1, 588, 404)    one learned vector per (frame, patch) position
+    6 x [Attention + MLP]   (b, 588, 404)    residual blocks; attention masked frame-causally
+    final LayerNorm         (b, 588, 404)
+    reshape in model.py  -> (b, 3, 196, 404) output frame i = prediction of frame i + 1
+
+How this compares with K-WM's prediction model P
+-------------------------------------------------
+This predictor plays the role P plays in K-WM: it moves the state forward one
+step given an action. The differences are the point of the comparison
+(docs/experiments/dino_wm_comparison.md):
+
+- DINO-WM's state is *ordered* (a positional embedding per patch and frame);
+  K-WM's K is an unordered set, so P must use attention **without**
+  positional embeddings (kwm/modules/attention.py).
+- DINO-WM is deterministic and averages over uncertain outcomes; K-WM's P
+  also outputs slots Q and probabilities pi_hat so a rollout can branch.
+- DINO-WM attends over 588 tokens per step; K-WM's P attends over N_k = 64,
+  which is why K-WM can afford more candidate rollouts per plan.
+
+The building blocks below (pre-norm attention, MLP, residuals) are the same
+kind K-WM's P, C, F and D will be made of, so they are a good template.
 """
 
 from __future__ import annotations
@@ -42,23 +67,44 @@ def frame_causal_mask(n_patches: int, n_frames: int) -> torch.Tensor:
     frame see each other fully (attention within a frame is bidirectional),
     and see every token of earlier frames. Same result as the original
     ``generate_mask_matrix``, without the leading (1, 1) batch and head dims.
+
+    Example with 2 patches and 3 frames (rows = queries, columns = keys)::
+
+        frame:  0 0 1 1 2 2
+        0      [1 1 0 0 0 0]
+        0      [1 1 0 0 0 0]
+        1      [1 1 1 1 0 0]
+        1      [1 1 1 1 0 0]
+        2      [1 1 1 1 1 1]
+        2      [1 1 1 1 1 1]
     """
+    # The frame each flat token belongs to: [0]*P + [1]*P + ... + [F-1]*P.
     frame_idx = torch.arange(n_frames).repeat_interleave(n_patches)
+    # Broadcast (1, N) against (N, 1): entry [i, j] is frame(j) <= frame(i),
+    # i.e. key j is in the same frame as query i or an earlier one.
     return (frame_idx[None, :] <= frame_idx[:, None]).float()
 
 
 class FeedForward(nn.Module):
-    """Pre-norm MLP block. ``net`` indices (0 LN, 1 Linear, 4 Linear) match the checkpoint."""
+    """Pre-norm MLP block. ``net`` indices (0 LN, 1 Linear, 4 Linear) match the checkpoint.
+
+    LayerNorm -> Linear(dim, hidden) -> GELU -> Dropout -> Linear(hidden, dim) -> Dropout.
+    Applied to each token independently; the residual add is done by ``Transformer``.
+
+    Shapes: (b, n, dim) -> (b, n, dim).
+    """
 
     def __init__(self, dim: int, hidden_dim: int, dropout: float = 0.0):
         super().__init__()
+        # The order of layers matters: the checkpoint names weights by index,
+        # e.g. "net.1.weight" and "net.4.weight". GELU and Dropout have no weights.
         self.net = nn.Sequential(
-            nn.LayerNorm(dim),
-            nn.Linear(dim, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, dim),
-            nn.Dropout(dropout),
+            nn.LayerNorm(dim),               # net.0: "pre-norm", normalize before the sublayer
+            nn.Linear(dim, hidden_dim),      # net.1: 404 -> 2048 on Push-T
+            nn.GELU(),                       # net.2
+            nn.Dropout(dropout),             # net.3
+            nn.Linear(hidden_dim, dim),      # net.4: 2048 -> 404
+            nn.Dropout(dropout),             # net.5
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -71,29 +117,47 @@ class Attention(nn.Module):
     Note the inner width: ``heads * dim_head`` = 16 * 64 = 1024, wider than the
     404-dim tokens. The original keeps lucidrains' default ``dim_head = 64``
     rather than splitting ``dim`` across heads.
+
+    Args:
+        dim: token width (404 on Push-T).
+        mask: (N, N) 0/1 tensor from ``frame_causal_mask``, N = frames * patches.
+        heads: number of attention heads.
+        dim_head: width of each head's queries, keys and values.
+        dropout: dropout on the attention weights and on the output projection.
+        fused: use ``F.scaled_dot_product_attention`` instead of the explicit
+            softmax. Same weights and same result up to rounding.
+
+    Shapes: (b, n, dim) -> (b, n, dim), with n <= N.
     """
 
     def __init__(self, dim: int, mask: torch.Tensor, heads: int = 8, dim_head: int = 64, dropout: float = 0.0,
                  fused: bool = False):
         super().__init__()
         self.fused = fused
-        inner_dim = dim_head * heads
+        inner_dim = dim_head * heads  # 1024 on Push-T
+        # lucidrains skips the output projection only when it would be a no-op
+        # (one head of exactly the token width). Never the case here.
         project_out = not (heads == 1 and dim_head == dim)
 
         self.heads = heads
-        self.scale = dim_head**-0.5
+        self.scale = dim_head**-0.5  # 1 / sqrt(d_head): keeps the dot products from growing with width
         self.norm = nn.LayerNorm(dim)
-        self.attend = nn.Softmax(dim=-1)
+        self.attend = nn.Softmax(dim=-1)  # softmax over keys (the last axis)
         self.dropout = nn.Dropout(dropout)
+        # One Linear produces queries, keys and values together: dim -> 3 * inner_dim.
+        # No bias, as in the original (the checkpoint has no to_qkv.bias).
         self.to_qkv = nn.Linear(dim, inner_dim * 3, bias=False)
         self.to_out = (
             nn.Sequential(nn.Linear(inner_dim, dim), nn.Dropout(dropout)) if project_out else nn.Identity()
         )
+        # A buffer moves with .to(device) like a parameter but gets no gradient.
+        # persistent=False keeps it out of the state dict, matching the checkpoint.
         self.register_buffer("mask", mask, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b, n, _ = x.shape
-        x = self.norm(x)
+        b, n, _ = x.shape  # n = (frames given) * n_patches; can be fewer than `history` frames
+        x = self.norm(x)  # pre-norm
+        # (b, n, 3 * h * d) split into three (b, n, h * d) tensors.
         q, k, v = self.to_qkv(x).chunk(3, dim=-1)
         # (b, n, h * d) -> (b, h, n, d)
         q, k, v = (t.reshape(b, n, self.heads, -1).transpose(1, 2) for t in (q, k, v))
@@ -102,27 +166,39 @@ class Attention(nn.Module):
             # Same computation through PyTorch's fused kernel, which on GPU can
             # avoid materializing the (b, heads, n, n) attention matrix. Equal
             # to the path below up to float rounding (tests/test_dino_wm.py).
+            # Dropout on the attention weights only while training, as nn.Dropout does.
             p = self.dropout.p if self.training else 0.0
+            # A boolean attn_mask means True = may attend, the same convention as our 0/1 mask.
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=self.mask[:n, :n] != 0, dropout_p=p, scale=self.scale)
             return self.to_out(out.transpose(1, 2).reshape(b, n, -1))
 
+        # Attention scores: every query against every key, per head. (b, h, n, d) @ (b, h, d, n) -> (b, h, n, n).
         dots = torch.matmul(q, k.transpose(-1, -2)) * self.scale
         # Slicing the mask to n tokens lets the same predictor run on fewer
         # than `history` frames, e.g. a rollout that starts from one frame.
+        # A score of -inf becomes a weight of exactly 0 after the softmax, so
+        # a token never attends to a later frame.
         dots = dots.masked_fill(self.mask[:n, :n] == 0, float("-inf"))
-        attn = self.dropout(self.attend(dots))
+        attn = self.dropout(self.attend(dots))  # (b, h, n, n), each row sums to 1
 
+        # Weighted sum of values, then merge heads: (b, h, n, d) -> (b, n, h, d) -> (b, n, h * d).
         out = torch.matmul(attn, v).transpose(1, 2).reshape(b, n, -1)
-        return self.to_out(out)
+        return self.to_out(out)  # project back to the token width: (b, n, dim)
 
 
 class Transformer(nn.Module):
-    """``depth`` residual (attention, MLP) pairs, then a final LayerNorm."""
+    """``depth`` residual (attention, MLP) pairs, then a final LayerNorm.
+
+    Every layer gets the same mask (passed down from ``ViTPredictor``).
+    Shapes: (b, n, dim) -> (b, n, dim).
+    """
 
     def __init__(self, dim: int, depth: int, heads: int, dim_head: int, mlp_dim: int, mask: torch.Tensor, dropout: float = 0.0,
                  fused_attention: bool = False):
         super().__init__()
         self.norm = nn.LayerNorm(dim)
+        # layers[i] = [Attention, FeedForward]; the nested ModuleList gives the
+        # checkpoint names "layers.<i>.0.*" (attention) and "layers.<i>.1.*" (MLP).
         self.layers = nn.ModuleList(
             [
                 nn.ModuleList(
@@ -137,6 +213,9 @@ class Transformer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for attn, ff in self.layers:
+            # Residual connections: each sublayer adds a correction to x
+            # instead of replacing it. K-WM's P uses the same idea at the level
+            # of the whole step ("nothing changes" is the default update).
             x = attn(x) + x
             x = ff(x) + x
         return self.norm(x)
@@ -153,6 +232,19 @@ class ViTPredictor(nn.Module):
     ``n_frames * n_patches`` positions, so it encodes both where a patch is in
     the image and which history slot its frame occupies. Because of that the
     released checkpoint only works with exactly 196 patches per frame.
+
+    Args (keyword only):
+        num_patches: patches per frame (196).
+        num_frames: the most frames the predictor reads at once (history, 3).
+        dim: token width (404).
+        depth, heads, mlp_dim, dim_head: transformer sizes.
+        dropout: inside attention and the MLP.
+        emb_dropout: on the input after adding the positional embedding (0).
+        fused_attention: see ``Attention``.
+
+    Shapes:
+        input  (b, t * num_patches, dim) with t <= num_frames, frames in time order
+        output the same shape; output frame i predicts input frame i + 1
     """
 
     def __init__(
@@ -172,8 +264,10 @@ class ViTPredictor(nn.Module):
         super().__init__()
         self.num_patches = num_patches
         self.num_frames = num_frames
+        # Built once at full size (3 * 196 square); Attention slices it when fewer frames are given.
         mask = frame_causal_mask(num_patches, num_frames)
         # torch.randn init, as in the original (no truncated-normal scaling).
+        # Shape (1, frames * patches, dim): the leading 1 broadcasts over the batch.
         self.pos_embedding = nn.Parameter(torch.randn(1, num_frames * num_patches, dim))
         self.dropout = nn.Dropout(emb_dropout)
         self.transformer = Transformer(dim, depth, heads, dim_head, mlp_dim, mask, dropout, fused_attention)
@@ -183,6 +277,8 @@ class ViTPredictor(nn.Module):
         n = x.shape[1]
         if n > self.pos_embedding.shape[1]:
             raise ValueError(f"got {n} tokens, predictor holds at most {self.pos_embedding.shape[1]}")
+        # With t < num_frames frames, the first t frames' position vectors are used.
+        # So a one-frame rollout start is "history slot 0", the second step slots 0-1, etc.
         x = x + self.pos_embedding[:, :n]
         x = self.dropout(x)
         return self.transformer(x)
