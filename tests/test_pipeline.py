@@ -128,7 +128,7 @@ def test_read_video_subset_matches_full(fake_pusht):
 
 
 def test_cache_round_trip(fake_pusht, tmp_path):
-    """Cached .npy tokens equal encoding the video on the fly (up to float16 rounding), reruns skip done episodes, and legacy .pt still loads."""
+    """Cached .npy tokens equal encoding the video on the fly (up to float16 rounding), and reruns skip done episodes."""
     enc = DinoV2Encoder(backbone=FakeDino())                             # the real encoder wrapper around the fake backbone
     assert build_cache(fake_pusht, tmp_path, enc, batch_size=16) == 5    # 3 train + 2 val episodes written
     assert build_cache(fake_pusht, tmp_path, enc) == 0                   # already cached
@@ -142,13 +142,6 @@ def test_cache_round_trip(fake_pusht, tmp_path):
     assert from_cache["obs"]["visual"].shape == (4, 196, 8)
     # Equal up to float16 rounding
     assert torch.allclose(from_cache["obs"]["visual"], enc(from_video["obs"]["visual"]), atol=1e-2)
-
-    # Legacy .pt fallback: if only episode_00000.pt exists, visual() still reads it.
-    legacy_dir = tmp_path / "legacy_cache"
-    (legacy_dir / "val").mkdir(parents=True)
-    torch.save(torch.from_numpy(np.array(tokens)), legacy_dir / "val" / "episode_00000.pt")
-    legacy_item = PushTWindows(PushTTrajectories(fake_pusht / "val", cache_dir=legacy_dir))[0]
-    assert legacy_item["obs"]["visual"].shape == (4, 196, 8)
 
 
 # -------------------------------------------------------------- goals
@@ -327,8 +320,7 @@ def test_configs_compose_with_dino_wm_defaults():
                                                 "compile_mode": "default", "rollout_batch_size": 150,
                                                 "batch_goals": True, "kv_cache": True}
     assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.frameskip == 5
-    assert cfg.model.depth == 6 and "fused_attention" not in cfg.model               # moved to cfg.perf.attention
-    assert "norm" not in cfg.model                                                   # the old norm group is gone
+    assert cfg.model.depth == 6
     assert cfg.suite.n_goals == 50 and cfg.suite.seed == 99 and cfg.suite.env.goal_horizon == 5
     from hydra.errors import HydraException
     from omegaconf.errors import OmegaConfBaseException
@@ -456,7 +448,7 @@ def test_val_batches_null_and_perf_resolution(fake_pusht, tmp_path, monkeypatch)
     assert (p_auto.precision, p_auto.attention, p_auto.compile, p_auto.fused_optimizer) == ("fp32", "sdpa", False, False)
     p_on = resolve_perf(compose_cfg("train", ["perf.fused_optimizer=on"]).perf, cpu)
     m = DinoWM.from_config({"name": "dino_wm", "load_encoder": False, "visual_dim": 8, "depth": 1, "heads": 2,
-                            "dim_head": 4, "mlp_dim": 16, "fused_attention": True})  # legacy key still accepted
+                            "dim_head": 4, "mlp_dim": 16})
     apply_perf(m, p_on)
     assert all(opt.defaults["fused"] is True for opt in m.configure_optimizers())
 

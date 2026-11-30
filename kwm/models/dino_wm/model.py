@@ -77,11 +77,6 @@ from .embeddings import ProprioceptiveEmbedding
 from .encoder import DinoV2Encoder
 from .predictor import ViTPredictor
 
-# Model-config keys that older run folders carry (before DinoWMConfig or before
-# perf settings moved to kwm/perf.py); DinoWM.from_config drops them cleanly.
-LEGACY_KEYS = ("modalities", "action_chunk", "norm", "fused_attention")
-
-
 @dataclass
 class DinoWMBelief:
     """DINO-WM's "belief": the latest frames of 404-dim patch tokens.
@@ -188,13 +183,8 @@ class DinoWM(nn.Module):
         does not have or a value of the wrong type is an error here, not
         silently ignored. ``kwargs`` go to ``__init__`` (e.g. a ready-made ``encoder``).
         """
-        # Run folders saved before DinoWMConfig / kwm/perf.py existed may carry
-        # these keys; drop them so old runs still load cleanly.
-        values = {k: v for k, v in dict(cfg).items() if k not in LEGACY_KEYS}
-        if "frameskip" not in values and "action_chunk" in cfg:  # very old configs named it only action_chunk
-            values["frameskip"] = cfg["action_chunk"]
         # Merge onto the dataclass schema: unknown keys raise ConfigKeyError, bad types ValidationError.
-        config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(DinoWMConfig), values))
+        config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(DinoWMConfig), dict(cfg)))
         model = cls(config, **kwargs)                    # cls is DinoWM (or a subclass)
         if config.checkpoint:                            # None or "" mean random weights
             load_released_checkpoint(model, config.checkpoint)  # overwrite the random weights with DINO-WM's
