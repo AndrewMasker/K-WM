@@ -107,7 +107,7 @@ def load_checkpoint(path: str | Path, model: torch.nn.Module, optimizers: Sequen
             raise RuntimeError(f"checkpoint {path} has {len(payload['optimizers'])} optimizers, model has {len(optimizers)}")
         for opt, state in zip(optimizers, payload["optimizers"], strict=True):
             opt.load_state_dict(state)
-    return int(payload.get("epoch", 0)), int(payload.get("step", 0))
+    return int(payload["epoch"]), int(payload["step"])  # save_checkpoint always writes both
 
 
 def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str = "cpu",

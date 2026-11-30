@@ -160,15 +160,11 @@ class PushTTrajectories:
         """Visual input for the given env-step indices: tokens if cached, else preprocessed images."""
         if self.cache_dir is not None:  # cached tokens
             path = self.cache_path(idx)
-            if path.exists():
-                # Memory-mapped .npy: pages in only the requested frames instead of the whole episode.
-                arr = np.load(path, mmap_mode="r")[frames]
-                return torch.from_numpy(np.array(arr, dtype=np.float32))
-            # Backward compatibility with older .pt caches written before the mmap .npy format.
-            legacy = path.with_suffix(".pt")
-            if legacy.exists():
-                return torch.load(legacy, weights_only=True)[frames].float()
-            raise FileNotFoundError(f"cached tokens not found at {path} (or legacy {legacy})")
+            if not path.exists():
+                raise FileNotFoundError(f"cached tokens not found at {path}")
+            # Memory-mapped .npy: pages in only the requested frames instead of the whole episode.
+            arr = np.load(path, mmap_mode="r")[frames]
+            return torch.from_numpy(np.array(arr, dtype=np.float32))
         # Decode only through frames[-1] and convert only the window's frames to RGB24 -> (len(frames), 3, 224, 224).
         video = read_video(self.video_path(idx), frames=frames)
         return preprocess_frames(torch.from_numpy(video))

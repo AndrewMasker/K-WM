@@ -377,14 +377,10 @@ def test_config_builds_the_push_t_model():
     assert (c.depth, c.heads, c.mlp_dim, c.dropout) == (6, 16, 2048, 0.1)
 
 
-def test_from_config_rejects_unknown_keys_but_loads_old_run_configs():
-    """from_config checks keys against DinoWMConfig, except the few that old run folders carry."""
+def test_from_config_rejects_unknown_keys():
+    """from_config checks keys against DinoWMConfig: a key the model does not have is an error."""
     with pytest.raises(Exception, match="dpeth"):                # a typo is an error, not silently dropped
         DinoWM.from_config({**TINY, "load_encoder": False, "dpeth": 4})
-    # A run folder saved before the schema: extra keys the model never read, frameskip only as action_chunk.
-    old = {**{k: v for k, v in TINY.items() if k != "frameskip"}, "load_encoder": False,
-           "modalities": {"image": {"n_tokens": 4, "dim": 8}}, "action_chunk": 5, "norm": {"name": "identity"}}
-    assert DinoWM.from_config(old).cfg.frameskip == 5
 
 
 def test_checkpoint_with_objects_built_from_arguments(tmp_path):
