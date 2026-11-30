@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 
-from kwm.progress import Progress, fmt_time, stage
+from kwm.progress import Progress, fmt_rate, fmt_time, stage
 from kwm.suites.suites import PlanReporter
 
 
@@ -116,6 +116,80 @@ def test_plan_reporter_start_event_warms_first_plan_only(monkeypatch, capsys):
 
     lines = [line for line in capsys.readouterr().out.splitlines() if "CEM " in line]
     assert "20s elapsed" in lines[0] and "ETA" not in lines[0]
-    assert "23s elapsed, ETA 6s" in lines[1]
-    assert "3s elapsed, ETA 9s" in lines[3]               # lines[2] is replan 1's "CEM done in ..."
+    assert "23s elapsed, ETA 6s (3.0s/goal)" in lines[1]
+    assert "3s elapsed, ETA 9s (3.0s/goal)" in lines[3]   # lines[2] is replan 1's "CEM done in ..."
+
+
+def test_fmt_rate():
+    """Slow rates display as s/unit; sub-second rates display as unit/s."""
+    assert fmt_rate(2.34, "it") == "2.3s/it"
+    assert fmt_rate(1.0, "goal") == "1.0s/goal"
+    assert fmt_rate(0.25, "it") == "4.0it/s"
+
+
+def test_progress_ema_adapts_quickly_when_steps_slow_down(monkeypatch):
+    """When GPU clocks throttle mid-run, EMA ETA tracks the slower recent rate instead of lagging on early speed."""
+    now = [0.0]
+    monkeypatch.setattr("kwm.progress.time.time", lambda: now[0])
+    out = io.StringIO()
+    bar = Progress("[t] CEM", total=30, every=0.0, stream=out, warmup=1, smoothing=0.3)
+
+    now[0] = 20.0                                         # unit 1: 20s compile warmup
+    bar.update(1, "it 1/30")
+    for done in range(2, 5):                              # units 2..4: fast boost (1.5s/it)
+        now[0] += 1.5
+        bar.update(done, f"it {done}/30")
+    # Units 5..14: GPU throttles 4x to 6.0s/it; EMA should converge close to 6.0s/it (true remaining = 16 * 6 = 96s).
+    for done in range(5, 15):
+        now[0] += 6.0
+        bar.update(done, f"it {done}/30")
+
+    lines = out.getvalue().splitlines()
+    assert "ETA 42s (1.5s/it)" in lines[1]                # unit 2: 1.5 * 28 = 42s
+    assert "5.9s/it" in lines[-1]                         # EMA converged from 1.5s -> 5.9s within 10 steps
+    assert "ETA 1:34" in lines[-1]                        # ~94s vs true 96s (cumulative avg would be ~77s)
+
+
+def test_progress_ema_handles_simultaneous_multi_goal_chunks_after_warmup(monkeypatch):
+    """Simultaneous callbacks inside a multi-goal batch accumulate cleanly instead of dragging EMA to 0."""
+    now = [0.0]
+    monkeypatch.setattr("kwm.progress.time.time", lambda: now[0])
+    out = io.StringIO()
+    bar = Progress("[t] CEM", total=20, every=0.0, stream=out, warmup=1, smoothing=0.5, unit="goal")
+
+    now[0] = 10.0                                         # warmup chunk: goals 1..4
+    for g in range(1, 5):
+        bar.update(g, f"goal {g}")
+    now[0] = 12.0                                         # chunk 2: goals 5..8 in 2s (0.5s/goal)
+    for g in range(5, 9):
+        bar.update(g, f"goal {g}")
+    now[0] = 14.0                                         # chunk 3: goals 9..12 in 2s -> d_done=4, dt=2s -> 0.5s/goal
+    for g in range(9, 13):
+        bar.update(g, f"goal {g}")
+    now[0] = 16.0                                         # chunk 4: goals 13..16 in 2s -> d_done=4, dt=2s -> 0.5s/goal
+    for g in range(13, 17):
+        bar.update(g, f"goal {g}")
+
+    # Rate should converge toward 0.5s/goal (2.0goal/s), never dragged near 0s by microsecond sibling ticks.
+    assert bar._sec_per_unit is not None
+    assert 0.5 <= bar._sec_per_unit <= 1.0
+
+
+def test_progress_smoothing_zero_uses_cumulative_average(monkeypatch):
+    """smoothing=0.0 disables EMA and uses the all-time post-warmup cumulative average."""
+    now = [0.0]
+    monkeypatch.setattr("kwm.progress.time.time", lambda: now[0])
+    out = io.StringIO()
+    bar = Progress("[t] CEM", total=10, every=0.0, stream=out, warmup=1, smoothing=0.0)
+
+    now[0] = 10.0
+    bar.update(1, "it 1")
+    now[0] = 12.0                                         # unit 2: 2s
+    bar.update(2, "it 2")
+    now[0] = 18.0                                         # unit 3: 6s -> cumulative avg = 8 / 2 = 4s/it -> 7 * 4 = 28s
+    bar.update(3, "it 3")
+
+    lines = out.getvalue().splitlines()
+    assert "ETA 28s (4.0s/it)" in lines[2]
+
 
