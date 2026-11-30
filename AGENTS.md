@@ -20,6 +20,7 @@ These exist because earlier sessions broke them; follow them even when a task se
 - **Ask on open design questions.** When implementation hits an open question or `Decide` item in `docs/`, ask Andrew instead of silently picking an answer.
 - **The defaults must run.** `uv run python -m kwm.train` and `uv run python -m kwm.eval` with no arguments run the default experiment end to end. Do not make anything the default until it runs.
 - **Comments teach.** Andrew reads this code to learn it: keep the existing style of docstrings and trailing comments that explain shapes, units and why, not just what (`docs/style.md` describes it). Align trailing comments into one column per function/block, and do not run `ruff format` or rewrap comment lines (`pyproject.toml` ignores `E501`/`E702` for this reason).
+- **Spelling** Try to keep spelling American for the most part, except for the word grey which should always be spelled with an e.
 - **Check before handing back.** Run `uv run ruff check .` and `uv run pytest` (matching `.github/workflows/ci.yml`). Always run commands through `uv run`, and refresh `uv.lock` whenever `pyproject.toml` changes (CI runs `uv sync --frozen`). For changes to entry points or configs, also run the command line (`uv run python -m kwm.train` / `kwm.eval` with small overrides, redirecting `hydra.run.dir` / `results_dir` to a temp dir or cleaning up `runs/` and `results/` afterward), because the tests call `train()` and `evaluate()` directly and skip Hydra's command-line handling.
 
 ## How the pieces plug in
