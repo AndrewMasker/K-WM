@@ -25,7 +25,7 @@ There are two main entry points—training (`python -m kwm.train`) and evaluatio
 configs/train.yaml + dataclass schemas + CLI overrides   (Hydra composes cfg)
   -> kwm/train.py: train(cfg)
      1. Seed RNGs, pick device/precision, create runs/<name>/<timestamp>/, write config.yaml
-     2. build_model(cfg.model)         via kwm/registry.py + kwm/components.py
+     2. build_model(cfg.model)         kwm/registry.py: kwm/models/<name>/build(cfg)
      3. model.configure_optimizers()   model picks its own optimizers and learning rates
      4. model.train_window()           -> (num_frames, frameskip)
      5. build_datasets(cfg.data, ...)  -> train/val PushTWindows + DataLoaders
@@ -73,13 +73,12 @@ The configuration system enforces one rule: **every setting, its type, and its d
 
 ---
 
-## 4. Plugin architecture: registry and model contract
+## 4. Plugin architecture: names are modules, and the model contract
 
 [`kwm/train.py`](../kwm/train.py) and [`kwm/eval.py`](../kwm/eval.py) never branch on model or suite names.
 
-- **Name-based registries ([`kwm/registry.py`](../kwm/registry.py)):** Holds `MODELS` and `SUITES` dictionaries populated via `@register_model("name")` and `@register_suite("name")`.
-- **Component registration ([`kwm/components.py`](../kwm/components.py)):** Imported automatically before every lookup so all registering modules are loaded. Model builders lazy-import heavy model modules inside the builder function so importing the registry stays lightweight.
-- **Duck-typed model contract:** Training and checkpointing expect any registered model to provide:
+- **A name is a module ([`kwm/registry.py`](../kwm/registry.py)):** `build_model(cfg.model)` imports `kwm/models/<name>/` and calls the `build(cfg)` its `__init__.py` exports; `get_suite(name)` imports `kwm/suites/<name>.py` and returns its `run(cfg, model, device)`. There is no registration step: adding a model or suite means adding its module. Only the module asked for is imported, so importing the registry stays lightweight and a broken model cannot break the others.
+- **Duck-typed model contract:** Training and checkpointing expect any model to provide:
   - `from_config(cfg)` — validate the resolved config dict against the model's dataclass and construct the model.
   - `loss(batch) -> (loss, parts)` — scalar loss for backpropagation plus a dict of named scalar loss components for logging (used for both train and validation).
   - `configure_optimizers() -> list[Optimizer]` — `train.py` zeros, backpropagates into, and steps every returned optimizer.
@@ -111,8 +110,9 @@ Detailed equations and design comparison live in [subsystems/dino_wm_baseline.md
 - [`kwm/envs/base.py`](../kwm/envs/base.py): `BatchEnv` protocol, `SerialBatchEnv` (steps a batch of independent boards in-process and stacks results along axis 0), and `make_env()`.
 
 ### Evaluation suites, saved episodes, runs, and progress (`kwm/suites/`, `kwm/runs.py`, `kwm/progress.py`)
-- [`kwm/suites/suites.py`](../kwm/suites/suites.py): registers `suite=plan` (`plan_suite`), reproducing DINO-WM's Push-T planning protocol (`open_loop` and `mpc`). Hosts `ReplayFromStart` (replays all executed actions from `init_states` on every step, matching DINO-WM's evaluator) and the boundary unit helpers `model_obs` and `denormalize_actions`.
-- [`kwm/suites/viz.py`](../kwm/suites/viz.py): registers `suite=viz` (`viz_suite`), reusing the plan suite's goal sampling and execution for a single `goal_index` and writing side-by-side `.mp4` videos and `.png` summaries.
+- [`kwm/suites/plan.py`](../kwm/suites/plan.py): `suite=plan`, reproducing DINO-WM's Push-T planning protocol (`open_loop` and `mpc`).
+- [`kwm/suites/common.py`](../kwm/suites/common.py): the helpers both suites share, including `ReplayFromStart` (replays all executed actions from `init_states` on every step, matching DINO-WM's evaluator) and the boundary unit helpers `model_obs` and `denormalize_actions`.
+- [`kwm/suites/viz.py`](../kwm/suites/viz.py): `suite=viz`, reusing the plan suite's goal sampling and execution for a single `goal_index` and writing side-by-side `.mp4` videos and `.png` summaries.
 - [`kwm/suites/episodes.py`](../kwm/suites/episodes.py): writes and loads compact `.npz` episode files (states, actions, CEM plans, env settings) and deterministically replays them in `PushTEnv`.
 - [`kwm/runs.py`](../kwm/runs.py): manages `runs/<name>/<timestamp>/` (`config.yaml`, `metrics.jsonl`, atomic `checkpoints/last.pt` and `epoch_N.pt`) and `load_run()`.
 - [`kwm/progress.py`](../kwm/progress.py): console progress bars and timed `stage()` context managers with zero GPU sync overhead.
@@ -130,7 +130,7 @@ Values cross three unit systems across disk, simulator, and model:
 | **Actions** | `rel_actions.pth`: relative px | dataset units (`px / action_scale`) | z-scored with `PUSHT_STATS`, then chunked over `frameskip` env steps |
 | **State** | `states.pth` + `velocities.pth` (board px) | raw board px | never fed to the model; used only by `eval_state` |
 
-Conversions between the simulator and model happen in `model_obs()` and `denormalize_actions()` in [`kwm/suites/suites.py`](../kwm/suites/suites.py).
+Conversions between the simulator and model happen in `model_obs()` and `denormalize_actions()` in [`kwm/suites/common.py`](../kwm/suites/common.py).
 
 ---
 

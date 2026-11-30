@@ -1,48 +1,56 @@
-"""Name-based registries that build each swappable component from its config (models in kwm/components.py, suites in kwm/suites/).
+"""Find a model or an eval suite from its config ``name``: the name is the module's name.
 
-Every config group entry has a ``name``. Train and eval never branch on that
-name; they look it up here. To add a method, write a builder that takes the
-group's config dict and returns the component, and register it::
+Train and eval never branch on a component's name. They hand it to this
+module, which imports the module of that name and returns one function from
+it. There is no table to register in: the folder layout is the registry::
 
-    @register_model("my_model")
-    def build(cfg: dict) -> nn.Module: ...
+    model.name: dino_wm   ->  kwm/models/dino_wm/   build(cfg) -> model
+    suite.name: plan      ->  kwm/suites/plan.py    run(cfg, model, device) -> results dict
+    suite.name: viz       ->  kwm/suites/viz.py     run(cfg, model, device) -> results dict
 
-``kwm/components.py`` imports every module that registers something, so
-importing it fills the registries.
+To add a model, add a package under kwm/models/ whose ``__init__.py``
+exports ``build``; to add a suite, add a module under kwm/suites/ that
+defines ``run``. Nothing else has to change.
 
-How a decorator registers something: ``register_model("dino_wm")`` returns
-the function ``wrap``; Python then calls ``wrap(build)`` on the function
-below the decorator, which stores it in ``MODELS["dino_wm"]`` and gives it
-back unchanged. Later, ``build_model({"name": "dino_wm", ...})`` looks the
-name up and calls the stored builder with the whole config dict.
+Only the module that is asked for gets imported, so naming a model does not
+pull in the code (or torch.hub) of the others, and a half-written model
+cannot break the ones that work.
 """
 
 from __future__ import annotations
 
 import importlib
-from typing import Callable , Any
+from typing import Any, Callable
 
-def _load(package: str , name: str , attr: str):
-    """Import <package.name> and return <attr>. For example: package = kwm.models , name = dino_wm , attr = build -> return kwm.models.dino_wm.build"""
-    if not name.isidentifier():
-        raise KeyError(f"name {name!r} is not a valid component name")
-    module_name = f"{package}.{name}"
+
+def _load(package: str, name: str, attr: str) -> Any:
+    """``package.name``'s ``attr``, e.g. ("kwm.models", "dino_wm", "build") -> kwm.models.dino_wm.build.
+
+    Raises ``KeyError`` when ``name`` is not a plain identifier, when there
+    is no module ``package.name``, or when that module has no ``attr``. An
+    import error from *inside* the module (a missing dependency, a typo in
+    one of its imports) is raised as it is, so it is not mistaken for a
+    missing component.
+    """
+    if not name.isidentifier():                     # "dino_wm.model" or "../x" must not reach other modules
+        raise KeyError(f"{name!r} is not a valid component name (letters, digits and _ only)")
+    module_name = f"{package}.{name}"               # e.g. kwm.models.dino_wm
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as e:
-        if e.name != module_name: # One of the module's imports failed
+        if e.name != module_name:                   # the module exists but one of its own imports failed
             raise
-        raise KeyError(f"no module named {module_name}") from None
-    if not hasattr(module , attr):
-        raise KeyError(f"module {module_name} has no attribute {attr}")
-    return getattr(module , attr)
+        raise KeyError(f"no {module_name}: is there a {module_name.replace('.', '/')} module or package?") from None
+    if not hasattr(module, attr):                   # the module exists but does not follow the convention
+        raise KeyError(f"{module_name} has no {attr}()")
+    return getattr(module, attr)
 
 
 def build_model(cfg: dict) -> Any:
-    """Build the model named by ``cfg["name"]`` (the resolved ``model`` config group)."""
-    return _load("kwm.models", cfg["name"] , "build")(cfg)
+    """Build the model named by ``cfg["name"]`` (the resolved ``model`` config group) with its ``build(cfg)``."""
+    return _load("kwm.models", cfg["name"], "build")(cfg)
 
 
 def get_suite(name: str) -> Callable[..., dict]:
-    """The eval suite registered under ``name`` (``cfg.suite.name``)."""
-    return _load("kwm.suites" , name , "run")
+    """The ``run(cfg, model, device)`` of the eval suite named ``name`` (``cfg.suite.name``)."""
+    return _load("kwm.suites", name, "run")

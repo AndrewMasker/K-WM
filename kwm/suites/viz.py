@@ -3,7 +3,8 @@
     python -m kwm.eval suite=viz suite.goal_index=7 \
         model.checkpoint=checkpoints/pusht/model_latest.pth
 
-It runs exactly what the plan suite runs for one goal: the same DINO-WM goal
+kwm/registry.py calls ``run`` for ``suite=viz``. It runs exactly what the
+plan suite (kwm/suites/plan.py) runs for one goal: the same DINO-WM goal
 sampling (seed 99, so ``goal_index=i`` is goal i of the plan suite's 50), the
 same start and goal frames, the same planner and the same success test.
 Nothing is recorded during planning. ``ReplayFromStart`` replays the whole
@@ -38,8 +39,7 @@ import torch
 from omegaconf import OmegaConf
 
 from kwm.progress import log, stage
-from kwm.registry import register_suite
-from kwm.suites.suites import cem_config, out_stem, run_mode, save_episodes, setup_goals
+from kwm.suites.common import cem_config, out_stem, run_mode, save_episodes, setup_goals
 
 HEADER = 40              # px of header bar above the panels, after scaling
 WHITE = (255, 255, 255)  # RGB
@@ -47,7 +47,7 @@ GREEN = (60, 200, 90)    # header text on success
 RED = (230, 70, 70)      # header text on failure
 
 
-def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
+def run(cfg, model, device: torch.device) -> dict[str, Any]:
     """Plan goal ``suite.goal_index`` in each of ``suite.modes`` and write a video and a summary image per mode."""
     s = cfg.suite                                            # configs/suite/viz.yaml
     i = int(s.goal_index)

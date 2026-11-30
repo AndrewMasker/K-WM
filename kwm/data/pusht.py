@@ -26,7 +26,7 @@ import torch.nn.functional as F
 # agent vx, agent vy]; proprio is [agent x, agent y, agent vx, agent vy].
 # Actions here are in dataset units (env units / 100).
 #
-# How they are used (kwm/data/datasets.py and kwm/suites/suites.py):
+# How they are used (kwm/data/datasets.py and kwm/suites/common.py):
 #   normalized action  = (rel_action_pixels / action_scale - action_mean) / action_std
 #   normalized proprio = (proprio - proprio_mean) / proprio_std
 # "state_*" is listed for completeness; the raw state is never normalized

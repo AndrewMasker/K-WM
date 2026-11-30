@@ -26,7 +26,7 @@ from kwm.envs.base import make_env
 from kwm.envs.pusht import PushTEnv
 from kwm.data.pusht import PUSHT_STATS
 from kwm.models.dino_wm.encoder import DinoV2Encoder
-from kwm.suites.suites import denormalize_actions, sample_goal_segments
+from kwm.suites.common import denormalize_actions, sample_goal_segments
 
 from .conftest import ROOT, FakeDino
 
@@ -290,7 +290,7 @@ def test_viz_suite_writes_video_for_one_goal(fake_pusht, fake_dino, tmp_path):
     import cv2
 
     from kwm.eval import evaluate
-    from kwm.suites.suites import setup_goals
+    from kwm.suites.common import setup_goals
 
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=viz", f"data.root={fake_pusht}", "suite.goal_index=1",
                                "suite.modes=[open_loop,mpc]", "suite.max_replans=2", "suite.hold_seconds=0.5",
@@ -374,6 +374,38 @@ def test_defaults_run_dino_wm_without_naming_an_experiment():
     assert (t.name, t.model.name, t.data.name, t.train.batch_size) == ("dino_wm_pusht", "dino_wm", "pusht", 32)
     e = compose_cfg("eval", [])
     assert (e.model.name, e.planner.name, e.suite.name) == ("dino_wm", "dino_wm_cem", "plan")
+
+
+@pytest.mark.parametrize("group", ["model", "suite"])
+def test_every_model_and_suite_config_names_a_module_the_registry_finds(group):
+    """configs/<group>/<x>.yaml's name is a module under kwm/<group>s/ with build() (models) or run() (suites)."""
+    from kwm.registry import _load
+
+    attr = {"model": "build", "suite": "run"}[group]          # what kwm/registry.py calls for each group
+    stems = sorted(p.stem for p in (ROOT / "configs" / group).glob("*.yaml"))
+    assert stems                                              # the glob found the configs
+    for stem in stems:
+        name = compose_cfg("eval", [f"{group}={stem}"])[group].name
+        assert callable(_load(f"kwm.{group}s", name, attr)), f"configs/{group}/{stem}.yaml"
+
+
+def test_registry_errors_name_the_problem(tmp_path, monkeypatch):
+    """Unknown names, dotted names and modules without the function raise KeyError; a module's own broken import is raised as it is."""
+    from kwm.registry import _load, build_model, get_suite
+
+    with pytest.raises(KeyError, match="no kwm.models.nope"):
+        build_model({"name": "nope"})
+    with pytest.raises(KeyError, match="not a valid component name"):
+        build_model({"name": "dino_wm.model"})                # would otherwise reach kwm.models.dino_wm.model
+    with pytest.raises(KeyError, match=r"kwm.suites.common has no run\(\)"):
+        get_suite("common")                                   # the shared helpers are not a suite
+    # A module that exists but imports something missing: that error, not "no such component".
+    (tmp_path / "fakepkg").mkdir()
+    (tmp_path / "fakepkg" / "__init__.py").write_text("")
+    (tmp_path / "fakepkg" / "broken.py").write_text("import kwm_no_such_dependency\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(ModuleNotFoundError, match="kwm_no_such_dependency"):
+        _load("fakepkg", "broken", "run")
 
 
 def test_run_overrides_follow_the_run_model():
@@ -511,7 +543,7 @@ def test_plan_rejects_unknown_mode_and_viz_rejects_negative_goal(fake_pusht, fak
 
 def test_model_obs_without_velocity():
     """model_obs slices PUSHT_STATS to match 2-dim proprio when with_velocity is off."""
-    from kwm.suites.suites import model_obs
+    from kwm.suites.common import model_obs
 
     env_obs = {"visual": np.zeros((2, 224, 224, 3), dtype=np.uint8), "proprio": np.zeros((2, 2), dtype=np.float32)}
     out = model_obs(env_obs, torch.device("cpu"))

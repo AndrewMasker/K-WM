@@ -1,7 +1,8 @@
 """The DINO-WM baseline, ported from gaoyuezhou/dino_wm (MIT licence, see LICENSE_DINO_WM).
 
 - config.py     DinoWMConfig and CEMConfig: every setting and its default
-- model.py      DinoWM behind the WorldModel interface, plus released-checkpoint loading
+- model.py      DinoWM behind the WorldModel interface, released-checkpoint loading,
+                and build(), which kwm/registry.py calls for model=dino_wm
 - predictor.py  the frame-causal ViT predictor
 - embeddings.py the action and proprio embeddings
 - encoder.py    frozen DINOv2 ViT-S/14 and DINO-WM's image preprocessing

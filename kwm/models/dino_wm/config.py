@@ -37,7 +37,7 @@ class DinoWMConfig:
     """
 
     # How to build it (read by the registry and DinoWM.from_config, not by the network)
-    name: str = "dino_wm"               # registry name (kwm/components.py)
+    name: str = "dino_wm"               # the package kwm/registry.py imports (kwm/models/dino_wm/)
     checkpoint: Optional[str] = None    # DINO-WM's released model_latest.pth, or None for random weights
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 

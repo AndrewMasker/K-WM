@@ -2,7 +2,7 @@
 
 Simulator interface and the Push-T environment.
 
-Everything crossing this package's boundary uses the environment's own units (for Push-T: board pixels for states/proprio and `pixels / action_scale` for relative actions). Model normalization lives outside in [`kwm/data/pusht.py`](../data/pusht.py) and [`kwm/suites/suites.py`](../suites/suites.py).
+Everything crossing this package's boundary uses the environment's own units (for Push-T: board pixels for states/proprio and `pixels / action_scale` for relative actions). Model normalization lives outside in [`kwm/data/pusht.py`](../data/pusht.py) and [`kwm/suites/common.py`](../suites/common.py).
 
 ## Contents
 

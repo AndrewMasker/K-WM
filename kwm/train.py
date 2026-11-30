@@ -15,7 +15,7 @@ optionally ``trainable_state_dict()`` for what to save.
 What happens when you run it::
 
     configs/train.yaml + experiment + overrides        (Hydra composes one config)
-      -> build_model(cfg.model)                         registry: name -> model (kwm/components.py)
+      -> build_model(cfg.model)                         kwm/registry.py: name -> kwm/models/<name>/build()
       -> model.configure_optimizers()
       -> model.train_window() -> build_datasets(...)    windows of (frames, frameskip)
       -> for each epoch: for each batch:
