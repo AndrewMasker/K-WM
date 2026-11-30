@@ -8,6 +8,7 @@ Project: This is a latent knowledge belief world model project.
 - Docs for each subsystem are in `docs/subsystems/` (index: `docs/subsystems/README.md`)
 - Experiment proposals are in `docs/experiments/`
 - Code layout: `README.md`
+- Code and docs style (naming, docstrings, comments, types, errors, tests, Markdown, commits): `docs/style.md`. Read it before writing or editing code or docs.
 
 ## Rules for every change
 These exist because earlier sessions broke them; follow them even when a task seems to call for an exception, and say so if it truly does.
@@ -18,7 +19,7 @@ These exist because earlier sessions broke them; follow them even when a task se
 - **Design lives in the docs, the code describes itself.** `docs/method_overview.md` is the one place for K-WM's design numbers until K-WM code exists; then each number moves to that code's config and the overview points to it. Subsystem docs explain and point to the overview instead of repeating its numbers. Comments and docstrings describe the code as it is, not code that is planned.
 - **Ask on open design questions.** When implementation hits an open question or `Decide` item in `docs/`, ask Andrew instead of silently picking an answer.
 - **The defaults must run.** `uv run python -m kwm.train` and `uv run python -m kwm.eval` with no arguments run the default experiment end to end. Do not make anything the default until it runs.
-- **Comments teach.** Andrew reads this code to learn it: keep the existing style of docstrings and trailing comments that explain shapes, units and why, not just what. Align trailing comments into one column per function/block, and do not run `ruff format` or rewrap comment lines (`pyproject.toml` ignores `E501`/`E702` for this reason).
+- **Comments teach.** Andrew reads this code to learn it: keep the existing style of docstrings and trailing comments that explain shapes, units and why, not just what (`docs/style.md` describes it). Align trailing comments into one column per function/block, and do not run `ruff format` or rewrap comment lines (`pyproject.toml` ignores `E501`/`E702` for this reason).
 - **Check before handing back.** Run `uv run ruff check .` and `uv run pytest` (matching `.github/workflows/ci.yml`). Always run commands through `uv run`, and refresh `uv.lock` whenever `pyproject.toml` changes (CI runs `uv sync --frozen`). For changes to entry points or configs, also run the command line (`uv run python -m kwm.train` / `kwm.eval` with small overrides, redirecting `hydra.run.dir` / `results_dir` to a temp dir or cleaning up `runs/` and `results/` afterward), because the tests call `train()` and `evaluate()` directly and skip Hydra's command-line handling.
 
 ## How the pieces plug in
