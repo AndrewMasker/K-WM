@@ -375,7 +375,6 @@ def save_episodes(folder: Path, cfg, g: GoalSet, runner: ReplayFromStart, m: dic
 # ------------------------------------------------------------------ suites
 
 
-@register_suite("plan")
 def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     """Run DINO-WM's Push-T planning eval. ``cfg`` is the whole eval config.
 

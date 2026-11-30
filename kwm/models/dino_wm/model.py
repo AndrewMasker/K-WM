@@ -498,8 +498,10 @@ class DinoWM(nn.Module):
         # everything under "encoder." is DINOv2.
         return {k: v for k, v in self.state_dict().items() if not k.startswith("encoder.")}
 
+
 def build(cfg: dict) -> "DinoWM":
     return DinoWM.from_config(cfg)
+
 
 # ---------------------------------------------------------------------------
 # Loading DINO-WM's released checkpoint

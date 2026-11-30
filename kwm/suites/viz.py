@@ -47,7 +47,6 @@ GREEN = (60, 200, 90)    # header text on success
 RED = (230, 70, 70)      # header text on failure
 
 
-@register_suite("viz")
 def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
     """Plan goal ``suite.goal_index`` in each of ``suite.modes`` and write a video and a summary image per mode."""
     s = cfg.suite                                            # configs/suite/viz.yaml

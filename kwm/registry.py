@@ -20,7 +20,7 @@ name up and calls the stored builder with the whole config dict.
 from __future__ import annotations
 
 import importlib
-from typing_extensions import Callable , Any
+from typing import Callable , Any
 
 def _load(package: str , name: str , attr: str):
     """Import <package.name> and return <attr>. For example: package = kwm.models , name = dino_wm , attr = build -> return kwm.models.dino_wm.build"""
@@ -32,7 +32,7 @@ def _load(package: str , name: str , attr: str):
     except ModuleNotFoundError as e:
         if e.name != module_name: # One of the module's imports failed
             raise
-        raise KeyError(f"no module named {module_name}")
+        raise KeyError(f"no module named {module_name}") from None
     if not hasattr(module , attr):
         raise KeyError(f"module {module_name} has no attribute {attr}")
     return getattr(module , attr)
@@ -45,4 +45,4 @@ def build_model(cfg: dict) -> Any:
 
 def get_suite(name: str) -> Callable[..., dict]:
     """The eval suite registered under ``name`` (``cfg.suite.name``)."""
-    return _load("kwm.suites" , name)
+    return _load("kwm.suites" , name , "run")

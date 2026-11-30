@@ -26,5 +26,5 @@ __all__ = [
     "objective_last",
     "plan_cem",
     "plan_mpc",
-    "all",
+    "build",
 ]
