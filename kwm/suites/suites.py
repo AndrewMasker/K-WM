@@ -297,7 +297,8 @@ class PlanReporter:
         self.close()
         r = d.get("replan")
         where = "" if r is None else f" replan {r}" + (f"/{self.max_replans}" if self.max_replans else "")
-        self.bar = Progress(f"{self.prefix}{where} | CEM", d["iters"] * d["goals"], warmup=warmup)
+        unit = "goal" if d["goals"] > 1 else "it"
+        self.bar = Progress(f"{self.prefix}{where} | CEM", d["iters"] * d["goals"], warmup=warmup, unit=unit)
         self.replan, self.first_cost = r, None
 
     def __call__(self, d: dict) -> None:
