@@ -163,7 +163,7 @@ Two exact algebraic shortcuts remove ~31% of total FLOPs with **zero** change to
 | Step 5 (`3` frames) | `3 × 6 = 18` | `3 × 5 + 1 = 16` (final layer trimmed) |
 | **Total** | **72** | **50 (~31% fewer FLOPs, exact same outputs)** |
 
-- **Trade-off:** Uses ~1.4 GB of transient VRAM during steps 1–3 at `rollout_batch_size=300` in `bf16` (freed before steps 4–5). All three forward paths (`full`, `cached`, `last_only`) route through `Transformer.forward`, so in-place `self.transformer.compile()` compiles every path automatically with identical `state_dict` keys.
+- **Trade-off:** Transient KV-cache VRAM during steps 1–3 scales linearly with `perf.rollout_batch_size` (freed before steps 4–5). Keeping `rollout_batch_size` sized to fit comfortably in VRAM avoids CUDA allocator thrashing and driver paging on 12–16 GB GPUs. All three forward paths (`full`, `cached`, `last_only`) route through `Transformer.forward`, so in-place `self.transformer.compile()` compiles every path automatically with identical `state_dict` keys.
 
 ---
 

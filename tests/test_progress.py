@@ -49,3 +49,73 @@ def test_plan_reporter_opens_one_line_per_replan(capsys):
     assert out.count("CEM done in") == 2
     assert "[t] mpc replan 1: 1/2 solved (+1 this replan)" in out
     assert "[t] mpc replan 2/2 | CEM" in out
+
+
+def test_progress_warmup_skips_compile_spike_in_eta(monkeypatch):
+    """warmup=1 hides ETA on unit 1 and estimates steady-state ETA from (done - 1) afterward."""
+    now = [100.0]
+    monkeypatch.setattr("kwm.progress.time.time", lambda: now[0])
+    out = io.StringIO()
+    bar = Progress("[t] CEM", total=10, every=0.0, stream=out, warmup=1)
+
+    now[0] = 120.0                                        # unit 1 took 20s (e.g. torch.compile warmup)
+    bar.update(1, "it 1/10")
+    now[0] = 122.0                                        # unit 2 took 2s steady-state -> 8 left * 2s = 16s
+    bar.update(2, "it 2/10")
+    now[0] = 124.0                                        # unit 3 took 2s steady-state -> 7 left * 2s = 14s
+    bar.update(3, "it 3/10")
+
+    lines = out.getvalue().splitlines()
+    assert "20s elapsed" in lines[0] and "ETA" not in lines[0]   # warmup unit: elapsed only, no skewed ETA
+    assert "22s elapsed, ETA 16s" in lines[1]                    # (122 - 120) / (2 - 1) * (10 - 2) = 16s
+    assert "24s elapsed, ETA 14s" in lines[2]                    # (124 - 120) / (3 - 1) * (10 - 3) = 14s
+
+
+def test_progress_warmup_advances_across_simultaneous_batch_goals(monkeypatch):
+    """When several goals finish together inside the warmup batch, ETA waits for the next batch."""
+    now = [10.0]
+    monkeypatch.setattr("kwm.progress.time.time", lambda: now[0])
+    out = io.StringIO()
+    bar = Progress("[t] CEM", total=8, every=0.0, stream=out, warmup=1)
+
+    now[0] = 30.0                                         # goals 1 and 2 finish together after 20s warmup
+    bar.update(1, "goal 1")
+    bar.update(2, "goal 2")                               # same timestamp -> still part of the warmup chunk
+    now[0] = 32.0                                         # goal 3 takes 2s -> 5 left * 2s = 10s
+    bar.update(3, "goal 3")
+
+    lines = out.getvalue().splitlines()
+    assert "ETA" not in lines[0] and "ETA" not in lines[1]
+    assert "22s elapsed, ETA 10s" in lines[2]
+
+
+def test_plan_reporter_start_event_warms_first_plan_only(monkeypatch, capsys):
+    """PlanReporter skips unit 1 in ETA on plan 1 (compile warmup) and includes it on later replans."""
+    now = [100.0]
+    monkeypatch.setattr("kwm.progress.time.time", lambda: now[0])
+    rep = PlanReporter("[t] mpc", max_replans=2)
+
+    # Replan 1: start event opens bar with warmup=1, so unit 1 omits ETA and unit 2 uses steady-state rate.
+    rep({"start": True, "iters": 2, "goals": 2, "replan": 1})
+    assert rep.bar is not None and rep.bar.warmup == 1
+    rep.bar.every = 0.0                                   # print every update for inspection
+    now[0] = 120.0                                        # 20s compile warmup on goal 1
+    rep({"iter": 1, "iters": 2, "goal": 1, "goals": 2, "best": 1.0, "prev_cost": None, "replan": 1})
+    now[0] = 123.0                                        # 3s steady-state on goal 2 -> 2 left * 3s = 6s
+    rep({"iter": 1, "iters": 2, "goal": 2, "goals": 2, "best": 0.9, "prev_cost": None, "replan": 1})
+    rep({"replan_done": 1, "solved": 1, "newly": 1, "goals": 2})
+
+    # Replan 2: already compiled, so start event opens bar with warmup=0 and unit 1 already shows exact ETA.
+    now[0] = 200.0
+    rep({"start": True, "iters": 2, "goals": 2, "replan": 2})
+    assert rep.bar is not None and rep.bar.warmup == 0
+    rep.bar.every = 0.0
+    now[0] = 203.0                                        # 3s on goal 1 -> 3 left * 3s = 9s
+    rep({"iter": 1, "iters": 2, "goal": 1, "goals": 2, "best": 0.8, "prev_cost": None, "replan": 2})
+    rep.close()
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if "CEM " in line]
+    assert "20s elapsed" in lines[0] and "ETA" not in lines[0]
+    assert "23s elapsed, ETA 6s" in lines[1]
+    assert "3s elapsed, ETA 9s" in lines[3]               # lines[2] is replan 1's "CEM done in ..."
+
