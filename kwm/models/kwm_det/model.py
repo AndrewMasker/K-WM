@@ -61,13 +61,13 @@ class KWMDet(nn.Module):
         predictor        the ViT in predictor.py
     """
 
-    def __init__(self, cfg: DinoWMConfig | None = None, encoder: nn.Module | None = None,
+    def __init__(self, cfg: KWMDetConfig | None = None, encoder: nn.Module | None = None,
                  load_encoder: bool | None = None, attention: str = "sdpa", kv_cache: bool = True):
         """Build the four submodules from ``cfg`` (see the class docstring for the arguments)."""
         super().__init__()
         # `cfg or DinoWMConfig()`: use the defaults when no config is given. Stored
         # on self so every method can read the sizes.
-        self.cfg = cfg = cfg or DinoWMConfig()
+        self.cfg = cfg = cfg or KWMDetConfig()
         self._fused_optimizer = False                                    # toggled by configure_perf()
         self._kv_cache = kv_cache                                        # prefix KV cache + last-layer trim in rollout()
         # The encoder is optional: with cached tokens it is never needed, and
