@@ -68,7 +68,25 @@ Bold capitals are sets of tokens. A hat marks what P produces before the observa
 
 **Sizes.** N_k knowledge tokens in ℝ^d, and N_s sample slots, each with n_g groups of n_c options. N_k and N_s are independent. The starting sizes are N_k = 64, N_s = 16, n_g = 8 and n_c = 16, all tunable.
 
-**Time convention.** **K**ₜ is the knowledge after seeing **O**ₜ, aₜ is the action at step t, and **O**ₜ₊₁ is the observation that follows it. εₜ₊₁ is the noise that seeds the slots for that step. Without the hat, π is C's version, made once the observation arrives.
+### Time convention
+
+Each time step runs **O**ₜ → **K**ₜ → aₜ: the agent sees, knows, then acts. **K**ₜ is the knowledge after seeing **O**ₜ, aₜ is the action chosen from it, and **O**ₜ₊₁ is the observation that follows that action:
+
+```
+O₀ K₀ a₀ | O₁ K₁ a₁ | O₂ K₂ a₂ | ...
+```
+
+One filter step crosses a boundary between steps. P predicts from **K**ₜ and a candidate action aₜ, and C corrects that prediction, for the action actually taken, with the observation that followed it:
+
+```
+Kₜ ──P(·, aₜ, εₜ₊₁)──▶ K̂ₜ₊₁, Qₜ₊₁, π̂ₜ₊₁ ──C(·, Oₜ₊₁)──▶ πₜ₊₁ ──sample, F──▶ Kₜ₊₁
+```
+
+- **An action carries the index of the step it is chosen in.** A policy reads π(aₜ | **K**ₜ), as in RL, and planning from **K**ₜ searches over aₜ, …, aₜ₊ₕ₋₁ and executes aₜ. This matches the Push-T data, where the action stored with frame t is the one taken after seeing it.
+- **An observation carries the index of the step it shows.** **O**ₜ₊₁ is a picture of the world at t+1, so the knowledge about t+1 includes it.
+- **The first step has no action.** Nothing leads into **O**₀, so **K**₀ is the learned start corrected with **O**₀.
+
+εₜ₊₁ is the noise that seeds the slots for the step that ends at t+1. Without the hat, π is C's version, made once the observation arrives.
 
 ## Knowledge state K
 
