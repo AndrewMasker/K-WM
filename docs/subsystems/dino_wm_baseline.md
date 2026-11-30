@@ -142,7 +142,7 @@ To download by hand instead, unzip `pusht_noise.zip` so that `data/pusht_noise/t
 uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 ```
 
-This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`, plus a folder of the same name holding one small `.npz` per goal and mode (`goal07_mpc.npz`, about 6 KB each). Each file has the start and goal states, the executed actions, the state at every frame, and each replan's plan, so any episode can be replayed exactly or drawn without rerunning the planner; `kwm/suites/episodes.py` lists the keys and has `load_episode` and `replay`. The paper reports 0.86 open-loop and 0.90 MPC (Table 8). To match DINO-WM's own setup exactly, add `suite.max_replans=null suite.sim_early_stop=true`. That removes the replan cap and turns on DINO-WM's simulator early stop, which is off by default because it uses ground truth. Use `suite.modes=[open_loop]` to run open-loop only.
+This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`, plus a folder of the same name holding one small `.npz` per goal and mode (`goal07_mpc.npz`, about 6 KB each). Each file has the start and goal states, the executed actions, the state at every frame, and each replan's plan, so any episode can be replayed exactly or drawn without rerunning the planner; `kwm/suites/episodes.py` lists the keys and has `load_episode` and `replay`. Beside each `.npz` it also writes the viz suite's mp4 and PNG for that goal and mode (`goal07_mpc.mp4`, `goal07_mpc.png`; described under *Watching one goal* below); add `suite.visualize=false` to skip them. The paper reports 0.86 open-loop and 0.90 MPC (Table 8). To match DINO-WM's own setup exactly, add `suite.max_replans=null suite.sim_early_stop=true`. That removes the replan cap and turns on DINO-WM's simulator early stop, which is off by default because it uses ground truth. Use `suite.modes=[open_loop]` to run open-loop only.
 
 **Watching one goal.** `suite=viz` plans a single goal and saves it as a video, instead of scoring all 50:
 
@@ -150,7 +150,7 @@ This runs both modes and writes `results/dino_wm_pusht_plan_<time>.json`, plus a
 uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth
 ```
 
-It uses the plan suite's seed, goal sampling, planner and success test, so `goal_index=i` is goal i of the 50. For each mode in `suite.modes` (open-loop by default; `suite.modes=[open_loop,mpc]` for both) it writes an mp4 of the executed episode beside the goal image, with the step, replan and outcome in a header, a PNG of the start, final and goal frames, and the same `.npz` episode the plan suite saves. All three go in the folder next to the JSON. One goal is a fiftieth of the plan suite's planning, so it is quick on a GPU.
+It uses the plan suite's seed, goal sampling, planner and success test, so `goal_index=i` is goal i of the 50. For each mode in `suite.modes` (open-loop by default; `suite.modes=[open_loop,mpc]` for both) it writes an mp4 of the executed episode beside the goal image, with the step, replan and outcome in a header, a PNG of the start, final and goal frames, and the same `.npz` episode the plan suite saves. All three go in the folder next to the JSON, with the same names the plan suite gives goal i. One goal is a fiftieth of the plan suite's planning, so it is quick on a GPU.
 
 **Watching it run.** The plan and viz suites report as they go: each setup stage with its duration, one status line per CEM plan (iteration, goal, best cost, the goals' mean cost so far, elapsed time and ETA), a line after each MPC replan with how many goals are solved, and the outcome with a per-goal strip (`✓` solved, `·` not). In a terminal the CEM line updates in place; redirected to a file it prints a line every 10 seconds instead.
 
@@ -184,7 +184,7 @@ Each frame costs 150 KB at float16. The full dataset is 18,500 episodes of 100�
 | Token cache | `kwm/data/cache.py` | new |
 | Train loop | `kwm/train.py` | `train.py` (optimizers and loss only) |
 | Plan suite: goals, open-loop, MPC | `kwm/suites/suites.py` | `plan.py`, `planning/evaluator.py`, `planning/mpc.py` |
-| Viz suite: one goal as a video | `kwm/suites/viz.py` | new |
+| Viz suite: one goal as a video; the videos and images both suites write | `kwm/suites/viz.py` | new |
 | Saved episodes: format, loading, replay | `kwm/suites/episodes.py` | new |
 | Eval entry point and run folders | `kwm/eval.py`, `kwm/runs.py` | new |
 | Model and planner registry | `kwm/registry.py`, `kwm/components.py` | new |
