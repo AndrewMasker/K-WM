@@ -1,4 +1,4 @@
-# DINO-WM's protocol: 50 goals from the validation split, seed 99 (see kwm/suites/suites.py).
+# DINO-WM's protocol: 50 goals from the validation split, seed 99 (see kwm/suites/plan.py).
 # Every setting, its type and its default is in PlanSuiteConfig / PushTEnvConfig (kwm/config/schema.py).
 # The success test (within 20 px and pi / 9) is DINO-WM's and fixed in PushTEnv.eval_state.
 # Each goal and mode also gets the viz suite's mp4 and PNG (kwm/suites/viz.py); suite.visualize=false skips them.

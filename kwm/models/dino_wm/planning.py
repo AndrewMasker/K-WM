@@ -293,7 +293,7 @@ class PlanningEnv(Protocol):
     Push-T itself is not in this package: DINO-WM's env/pusht needs pymunk
     and its own wrapper, and kwm/envs/ is where an env belongs.
 
-    The plan suite's ``ReplayFromStart`` (kwm/suites/suites.py) is the
+    The plan suite's ``ReplayFromStart`` (kwm/suites/common.py) is the
     implementation used for Push-T. A ``Protocol`` is structural typing: any
     class with these two methods counts, no inheritance needed.
     """

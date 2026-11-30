@@ -183,7 +183,7 @@ class DinoWM(nn.Module):
     def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "DinoWM":
         """Build from the resolved ``model`` config (DinoWMConfig's fields) and load ``checkpoint`` if set.
 
-        This is what the registry calls (kwm/components.py). ``cfg`` is a
+        This is what ``build`` (below) calls for the registry. ``cfg`` is a
         plain dict. It is checked against ``DinoWMConfig``, so a key the model
         does not have or a value of the wrong type is an error here, not
         silently ignored. ``kwargs`` go to ``__init__`` (e.g. a ready-made ``encoder``).
@@ -500,6 +500,9 @@ class DinoWM(nn.Module):
 
 
 def build(cfg: dict) -> "DinoWM":
+    """``model=dino_wm`` -> DinoWM: what kwm/registry.py calls for this package (exported in ``__init__.py``)."""
+    # cfg is checked against DinoWMConfig inside from_config. With cached
+    # tokens set model.load_encoder=false and DINOv2 is never downloaded.
     return DinoWM.from_config(cfg)
 
 

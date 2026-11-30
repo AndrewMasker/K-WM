@@ -32,7 +32,7 @@ The DINO-WM baseline and the pipeline it runs on are implemented. K-WM itself is
 kwm/
   train.py  eval.py      entry points (python -m kwm.train / kwm.eval)
   perf.py                precision, attention backend, torch.compile, fused AdamW
-  registry.py            models and suites chosen by name; components.py registers them
+  registry.py            finds a model or suite from its config name (name = module name)
   runs.py                run folders: config, metrics, checkpoints
   progress.py            console status lines
   download.py            DINO-WM's dataset and checkpoint from OSF
@@ -41,7 +41,7 @@ kwm/
   envs/                  base.py (batch env), pusht.py (the simulator)
   models/dino_wm/        DINO-WM, ported from its released code: config.py (every setting and its default),
                          model.py, predictor.py, embeddings.py, encoder.py, planning.py
-  suites/                suites.py (plan), viz.py (one goal as a video), episodes.py (saved episodes)
+  suites/                plan.py, viz.py (one goal as a video), common.py (shared helpers), episodes.py (saved episodes)
 configs/                 train.yaml, eval.yaml, and groups data/ model/ planner/ suite/ experiment/
 tests/                   test_dino_wm.py, test_pipeline.py, test_download.py, test_progress.py
 ```

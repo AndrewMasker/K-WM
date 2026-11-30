@@ -130,10 +130,10 @@ Once Hydra hands `cfg` to `train(cfg)` or `evaluate(cfg)`, the code dispatches o
 | Config key | What consumes it |
 | --- | --- |
 | `cfg.name` | Names the training run directory (`runs/${name}/...`) and evaluation output stem (`results/<name>_<suite>_<time>`) |
-| `cfg.model.name` | `build_model()` ([`kwm/registry.py`](../kwm/registry.py)) looks up the builder registered in [`kwm/components.py`](../kwm/components.py) and passes the resolved `cfg.model` dict to `Model.from_config(...)` |
+| `cfg.model.name` | `build_model()` ([`kwm/registry.py`](../kwm/registry.py)) imports `kwm/models/<name>/` and passes the resolved `cfg.model` dict to its `build(cfg)`, which calls `Model.from_config(...)` |
 | `cfg.data.name` | `build_datasets()` ([`kwm/data/datasets.py`](../kwm/data/datasets.py)) validates `cfg.data` against `PushTDataConfig` and builds `train`/`val` datasets |
-| `cfg.suite.name` | `get_suite()` ([`kwm/registry.py`](../kwm/registry.py)) looks up the evaluation suite (`plan` or `viz`) |
-| `cfg.planner.name` | Checked by `cem_config()` ([`kwm/suites/suites.py`](../kwm/suites/suites.py)) before constructing `CEMConfig` |
+| `cfg.suite.name` | `get_suite()` ([`kwm/registry.py`](../kwm/registry.py)) imports `kwm/suites/<name>.py` (`plan` or `viz`) and returns its `run` |
+| `cfg.planner.name` | Checked by `cem_config()` ([`kwm/suites/common.py`](../kwm/suites/common.py)) before constructing `CEMConfig` |
 
 When evaluating a previously trained run (`python -m kwm.eval run=runs/...`), [`kwm/eval.py`](../kwm/eval.py) loads `cfg.model` and `cfg.data` from that run's saved `<run>/config.yaml` via `load_run()`. Any `model.*` or `data.*` overrides passed on the command line are intercepted by `run_overrides()` and merged on top of the run's saved config; swapping a whole group (`model=...` or `data=...`) alongside `run=` raises an error.
 

@@ -50,13 +50,13 @@ Andrew reads this code to learn it. Most of the conventions below come from that
 | Config dataclasses | `<Thing>Config` for a config group, `<Thing>Schema` for a top-level entry config, `<Thing>Settings` for a block inside one | `DinoWMConfig`, `PushTDataConfig`, `TrainSchema`, `TrainSettings`, `EvalPerfSettings` |
 | Functions and methods | `snake_case`, usually a verb phrase | `build_model`, `load_run`, `sample_goal_segments`, `denormalize_actions` |
 | Factory classmethods | `from_<source>` | `DinoWM.from_config` |
-| Private helpers | a leading underscore; module-private ones too | `_atomic_save`, `_lookup`, `_tile`, `_StandIn`, `_STAND_INS` |
+| Private helpers | a leading underscore; module-private ones too | `_atomic_save`, `_load`, `_tile`, `_StandIn`, `_STAND_INS` |
 | Constants | `UPPER_SNAKE_CASE` at module level, tuples for allowed values | `PUSHT_STATS`, `ATTENTION_MODES`, `CHECKPOINT_MODULES`, `OSF_NODE`, `PRECISIONS` |
 | Variables | descriptive `snake_case`; short names for tensors and their sizes (see [Tensors](#7-tensors-shapes-and-units)) | `run_dir`, `goal_states`, `z_obs`, `obs_0`, `obs_g`, `b, t, p, d` |
 | Counts | `n_<things>` for new names; `num_<things>` only where a library or DINO-WM already uses it | `n_goals`, `n_patches`, `n_episodes`; `num_workers`, `num_samples`, `num_frames` |
 | Booleans | a state or a choice, not `is_` by default | `use_cache`, `load_encoder`, `with_velocity`, `keep_epoch`, `batch_goals`, `sim_early_stop` |
 | Config keys | `snake_case`, the same name as the dataclass field | `train.batch_size`, `model.load_encoder`, `suite.goal_index` |
-| Registry, group and file names | `snake_case` strings; a group's schema is `<name>_schema` | `"dino_wm"`, `"plan"`, `configs/model/dino_wm.yaml`, `dino_wm_schema` |
+| Component, group and file names | `snake_case` strings; a model or suite's `name` is its module's name (`kwm/registry.py`); a group's schema is `<name>_schema` | `"dino_wm"` (`kwm/models/dino_wm/`), `"plan"` (`kwm/suites/plan.py`), `configs/model/dino_wm.yaml`, `dino_wm_schema` |
 | Tests | `test_<what must hold>`, phrased as the claim | `test_loss_does_not_depend_on_last_action`, `test_predictor_is_causal_over_frames` |
 | Branches | `bot/<topic>` (bot account), `docs/<topic>` (docs only) | `bot/rollout-kv-cache`, `docs/time-convention` |
 
@@ -69,7 +69,7 @@ Names that come from DINO-WM, a checkpoint or a library keep their original spel
 A module reads top to bottom in this order:
 
 1. **Module docstring** (see [Docstrings](#4-docstrings)).
-2. `from __future__ import annotations` in every module with code. Package `__init__.py` files and `kwm/components.py` are the exceptions so far.
+2. `from __future__ import annotations` in every module with code. Package `__init__.py` files are the exception so far.
 3. **Imports**, in three groups separated by a blank line: standard library, third party, then this package. Inside `kwm/models/dino_wm/`, sibling modules are imported relatively (`from .config import DinoWMConfig`); everything else uses absolute `kwm.` imports. Order within a group is roughly alphabetical, but no sorter is run.
 4. **Module constants**, each with a trailing comment saying what it is:
    ```python
@@ -199,16 +199,16 @@ A comment block can also be a small primer on a mechanism the reader may not kno
 
 ### Lint suppressions
 
-`# noqa: <code>` with the code named, plus the reason when it is not obvious: `import kwm.suites.suites  # noqa: F401,E402  (registers the eval suites)`. Late imports after `os.environ.setdefault(...)` carry `# noqa: E402`; an assigned lambda carries `# noqa: E731`.
+`# noqa: <code>` with the code named, plus the reason when it is not obvious: `from torch.nn.attention.flex_attention import create_block_mask, flex_attention  # noqa: F401` (kwm/perf.py, an import that only checks FlexAttention is available). Late imports after `os.environ.setdefault(...)` carry `# noqa: E402`; an assigned lambda carries `# noqa: E731`.
 
 ## 6. Types, dataclasses and interfaces
 
-- **Annotate public signatures** (arguments and return type). Arguments that are a whole Hydra config, a model or an env are sometimes left bare (`def plan_suite(cfg, model, device: torch.device)`); local variables are annotated only when the type is not obvious (`totals: dict[str, float] = {}`).
+- **Annotate public signatures** (arguments and return type). Arguments that are a whole Hydra config, a model or an env are sometimes left bare (`def run(cfg, model, device: torch.device)` in `kwm/suites/plan.py`); local variables are annotated only when the type is not obvious (`totals: dict[str, float] = {}`).
 - **Modern syntax:** `X | None`, `str | Path`, and built-in generics (`dict[str, Any]`, `tuple[int, int]`, `list[str]`). Use `Mapping` and `Sequence` from `typing` for read-only inputs.
 - **`Optional[...]` only in Hydra schema dataclasses** (`kwm/config/schema.py`, `kwm/models/*/config.py`), where OmegaConf reads the annotations.
 - **Dataclasses** for config schemas and plain records (`DinoWMBelief`, `GoalSet`, `RemoteFile`); `@dataclass(frozen=True)` for resolved settings that must not change (`ResolvedPerf`). Mutable defaults use `field(default_factory=...)`. Validation goes in `__post_init__` (`CEMConfig`). Derived values are `@property` methods with a docstring (`DinoWMConfig.token_dim`).
 - **Duck typing over base classes.** Interfaces are `typing.Protocol`s (`BatchEnv`, `PlanningEnv`) or documented method contracts (the model contract in `AGENTS.md`); optional hooks are looked up with `getattr(model, "trainable_state_dict", None)`. Do not add abstract base classes.
-- **Registries** for swappable components: `@register_model("name")` / `@register_suite("name")`, never `if cfg.name == ...` in `train.py` or `eval.py`.
+- **Swappable components are found by name** (`kwm/registry.py`): a model package exports `build(cfg)` and a suite module defines `run(cfg, model, device)`. Never `if cfg.name == ...` in `train.py` or `eval.py`.
 - `zip(..., strict=True)` whenever the inputs must have the same length (bugbear `B905`).
 
 ## 7. Tensors, shapes and units
@@ -226,7 +226,7 @@ A comment block can also be a small primer on a mechanism the reader may not kno
   | `n`, `h` | starting frames, history (or plan horizon) | `rollout`, CEM |
 
   Unpack sizes into the same short names: `b, t, p, d = z.shape  # batch, frames, patches per frame, token width`.
-- **Units at boundaries** (board pixels, dataset units `pixels / 100`, z-scored model units, chunked 10-dim model actions) are written out wherever a value crosses one, and a module that converts between them keeps a units table in its docstring (`kwm/suites/suites.py`, `kwm/envs/pusht.py`).
+- **Units at boundaries** (board pixels, dataset units `pixels / 100`, z-scored model units, chunked 10-dim model actions) are written out wherever a value crosses one, and a module that converts between them keeps a units table in its docstring (`kwm/suites/common.py`, `kwm/envs/pusht.py`).
 - **Never modify a caller's tensor in place.** Clone first and say so: `z = belief.z.clone()  # never modify the caller's belief in place`.
 - **Feature slices** that have meaning get a named property or variable (`self._visual`, `self._proprio`, `no_act`) rather than bare numbers.
 
@@ -282,7 +282,7 @@ A comment block can also be a small primer on a mechanism the reader may not kno
 
 ## 12. Ported DINO-WM code
 
-`kwm/models/dino_wm/`, `kwm/envs/pusht.py`, and parts of `kwm/data/` and `kwm/suites/suites.py` port `gaoyuezhou/dino_wm@0a9492f`.
+`kwm/models/dino_wm/`, `kwm/envs/pusht.py`, and parts of `kwm/data/` and `kwm/suites/` (`common.py`, `plan.py`) port `gaoyuezhou/dino_wm@0a9492f`.
 
 - The module docstring names the source files and the licence: `Ported from gaoyuezhou/dino_wm@0a9492f, models/vit.py (MIT licence, see LICENSE_DINO_WM in this folder)`.
 - It lists every change from the original and states that none of them changes the maths or the outputs.

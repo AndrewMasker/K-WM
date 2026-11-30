@@ -1,11 +1,11 @@
-"""Console progress (kwm/progress.py) and the planner's progress updates (kwm/suites/suites.py: PlanReporter)."""
+"""Console progress (kwm/progress.py) and the planner's progress updates (kwm/suites/common.py: PlanReporter)."""
 
 from __future__ import annotations
 
 import io
 
 from kwm.progress import Progress, fmt_rate, fmt_time, stage
-from kwm.suites.suites import PlanReporter
+from kwm.suites.common import PlanReporter
 
 
 def test_fmt_time():

@@ -105,7 +105,7 @@ Every model setting and its default is in `DinoWMConfig` (`kwm/models/dino_wm/co
 
 **DINO-WM stops early by checking the simulator.** After every CEM iteration, DINO-WM's evaluator runs the current mean in the real environment and stops optimizing once every episode succeeds (`planning/cem.py:113â€“121`). That uses ground truth during planning. The port offers it as the optional `early_stop` callback, off by default. Turn it on only to reproduce DINO-WM's own numbers exactly.
 
-`plan_mpc` needs an environment with two methods, `execute(actions)` and `success()`. The plan suite (`kwm/suites/suites.py`) provides one over the Push-T simulator in `kwm/envs/pusht.py`.
+`plan_mpc` needs an environment with two methods, `execute(actions)` and `success()`. The plan suite (`kwm/suites/plan.py`, with its helpers in `kwm/suites/common.py`) provides one over the Push-T simulator in `kwm/envs/pusht.py`.
 
 ## Running it
 
@@ -183,11 +183,11 @@ Each frame costs 150 KB at float16. The full dataset is 18,500 episodes of 100â€
 | Dataset: trajectories, normalization, 4-frame windows | `kwm/data/datasets.py` | `datasets/pusht_dset.py`, `traj_dset.py` |
 | Token cache | `kwm/data/cache.py` | new |
 | Train loop | `kwm/train.py` | `train.py` (optimizers and loss only) |
-| Plan suite: goals, open-loop, MPC | `kwm/suites/suites.py` | `plan.py`, `planning/evaluator.py`, `planning/mpc.py` |
+| Plan suite: goals, open-loop, MPC | `kwm/suites/plan.py`, `kwm/suites/common.py` | `plan.py`, `planning/evaluator.py`, `planning/mpc.py` |
 | Viz suite: one goal as a video; the videos and images both suites write | `kwm/suites/viz.py` | new |
 | Saved episodes: format, loading, replay | `kwm/suites/episodes.py` | new |
 | Eval entry point and run folders | `kwm/eval.py`, `kwm/runs.py` | new |
-| Model and planner registry | `kwm/registry.py`, `kwm/components.py` | new |
+| Finding models and suites by name | `kwm/registry.py` | new |
 
 How each piece was checked:
 

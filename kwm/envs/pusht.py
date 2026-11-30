@@ -38,7 +38,7 @@ Units, which trip people up
   loader divides by 100 (kwm/data/datasets.py).
 - The model never sees these units directly: it sees z-scored actions and
   proprio (PUSHT_STATS in kwm/data/pusht.py). The plan suite
-  converts between the two (kwm/suites/suites.py: denormalize_actions,
+  converts between the two (kwm/suites/common.py: denormalize_actions,
   model_obs).
 - Rendered frames are 224 x 224 x 3 uint8, drawn at 512 px and resized.
 

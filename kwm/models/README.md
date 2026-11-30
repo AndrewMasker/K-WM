@@ -1,6 +1,6 @@
 # `kwm/models`
 
-World model implementations registered via `@register_model` in [`kwm/components.py`](../components.py).
+World model implementations. Each folder is one model, and its name is the model's `name` in the config: [`kwm/registry.py`](../registry.py) imports `kwm/models/<name>/` and calls the `build(cfg)` its `__init__.py` exports.
 
 Each model package defines its own `torch`-free config dataclass (registered in [`kwm/config/schema.py`](../config/schema.py)) and implements the duck-typed model contract used by [`kwm/train.py`](../train.py) and [`kwm/runs.py`](../runs.py) (`from_config`, `loss`, `configure_optimizers`, `train_window`, and optional `trainable_state_dict`).
 
