@@ -15,7 +15,8 @@ For each mode in ``suite.modes`` it writes, into the folder
 ``results/<name>_viz_<time>/`` beside the results JSON:
 
 - ``goal<i>_<mode>.npz``: the saved episode (kwm/suites/episodes.py), the
-  same file the plan suite writes for every goal.
+  same file the plan suite writes for every goal (as it does the mp4 and PNG
+  below, unless ``suite.visualize=false``).
 - ``goal<i>_<mode>.mp4``: the executed episode beside the
   goal image, with the step, the replan (MPC) and the outcome in a header.
   The last frame is held for ``hold_seconds``.
@@ -68,15 +69,10 @@ def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
         runner, m = run_mode(mode, cfg, model, g, cem, device)
         frames = runner.last_obs["visual"][0]                # (T + 1, 224, 224, 3): start, then every env step
         success, dist = bool(m["success"][0]), float(m["state_dist"][0])
-        # Env steps per replan, to label MPC frames; open loop is one "replan".
-        per_replan = s.chunks_per_replan * model.cfg.frameskip if mode == "mpc" else len(frames)
 
         episode = save_episodes(out_dir, cfg, g, runner, m, mode, [i], model.cfg.frameskip)[0]
-        stem = out_dir / f"goal{i:02d}_{mode}"
         with stage(f"[viz] {mode}: writing a {len(frames)}-frame video and summary image"):
-            video = write_video(stem.with_suffix(".mp4"), frames, goal, mode, success, dist, per_replan,
-                                fps=s.fps, scale=s.scale, hold_seconds=s.hold_seconds)
-            image = write_summary(stem.with_suffix(".png"), frames[0], frames[-1], goal, success, dist, scale=s.scale)
+            video, image = write_goal_media(out_dir, i, mode, frames, goal, success, dist, s, model.cfg.frameskip)
         res = {"success": success, "state_dist": dist, "env_steps": len(frames) - 1,
                "video": str(video), "image": str(image), "episode": episode}
         if mode == "mpc":
@@ -85,6 +81,24 @@ def viz_suite(cfg, model, device: torch.device) -> dict[str, Any]:
         log(f"[viz] goal {i} {mode}: {'SUCCESS' if success else 'FAIL'} (state dist {dist:.1f})")
         log(f"[viz]   video   {video}\n[viz]   image   {image}\n[viz]   episode {episode}")
     return results
+
+
+def write_goal_media(folder: Path, goal_index: int, mode: str, frames: np.ndarray, goal: np.ndarray, success: bool,
+                     dist: float, s, frameskip: int) -> tuple[Path, Path]:
+    """Write one goal's ``goal<i>_<mode>.mp4`` and ``.png`` into ``folder``. Returns (video, image) paths.
+
+    Shared by the viz suite (one goal) and the plan suite (every goal).
+    ``frames`` is (T + 1, 224, 224, 3) uint8, the start then every env step;
+    ``goal`` is the (224, 224, 3) goal image; ``s`` is the suite config (fps,
+    scale, hold_seconds, chunks_per_replan).
+    """
+    # Env steps per replan, to label MPC frames; open loop is one "replan".
+    per_replan = s.chunks_per_replan * frameskip if mode == "mpc" else len(frames)
+    stem = folder / f"goal{goal_index:02d}_{mode}"
+    video = write_video(stem.with_suffix(".mp4"), frames, goal, mode, success, dist, per_replan,
+                        fps=s.fps, scale=s.scale, hold_seconds=s.hold_seconds)
+    image = write_summary(stem.with_suffix(".png"), frames[0], frames[-1], goal, success, dist, scale=s.scale)
+    return video, image
 
 
 # ---------------------------------------------------------------- drawing

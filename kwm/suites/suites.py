@@ -21,6 +21,11 @@ The plan suite reproduces DINO-WM's Push-T planning protocol
 Every execution replays all actions so far from the episode's start state, as
 DINO-WM's evaluator does, so the simulator sees exactly the same sequence.
 
+For every goal and mode the suite saves the episode as an ``.npz``
+(kwm/suites/episodes.py) and, unless ``suite.visualize`` is false, the viz
+suite's ``.mp4`` and ``.png`` of it (kwm/suites/viz.py), all in the folder
+beside the results JSON.
+
 Units at each boundary (the most common source of bugs here)::
 
     dataset actions     normalized, (n, 25, 2)        from PushTTrajectories
@@ -400,6 +405,8 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
         res = _summary(m, time.time() - t0)                 # success rate, mean distance, per-goal lists, time
         with stage(f"[plan] saving {s.n_goals} {mode} episodes to {folder}"):
             save_episodes(folder, cfg, g, runner, m, mode, range(s.n_goals), model.cfg.frameskip)
+        if s.visualize:
+            _write_media(folder, g, runner, m, mode, s, model.cfg.frameskip)
         if mode == "mpc":
             res["replans"] = m["replans"]                   # how many replans ran in total
             # JSON has no inf: None = never succeeded
@@ -408,6 +415,19 @@ def plan_suite(cfg, model, device: torch.device) -> dict[str, Any]:
         extra = f" after {m['replans']} replans" if mode == "mpc" else ""
         log(f"[plan] {mode} success {res['success_rate']:.3f}{extra}, in {fmt_time(res['seconds'])}")
     return results
+
+
+def _write_media(folder: Path, g: GoalSet, runner: ReplayFromStart, m: dict[str, Any], mode: str, s,
+                 frameskip: int) -> None:
+    """Write the viz suite's mp4 and PNG for every goal of this mode, beside its .npz episode."""
+    from kwm.suites.viz import write_goal_media              # here, not at the top: viz.py imports this module
+
+    frames = runner.last_obs["visual"]                       # (B, T + 1, 224, 224, 3): start, then every env step
+    goals = g.obs["visual"][:, -1]                           # (B, 224, 224, 3) uint8: the goal images
+    with stage(f"[plan] writing {len(frames)} {mode} videos and summary images ({frames.shape[1]} frames each)"):
+        for j in range(len(frames)):                         # batch element j is goal j of the plan suite
+            write_goal_media(folder, j, mode, frames[j], goals[j], bool(m["success"][j]),
+                             float(m["state_dist"][j]), s, frameskip)
 
 
 def _summary(metrics: dict[str, np.ndarray], seconds: float) -> dict[str, Any]:

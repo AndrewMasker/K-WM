@@ -226,6 +226,15 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
     assert sorted(p.name for p in folder.glob("*.npz")) == [f"goal{i:02d}_{m}.npz" for i in (0, 1) for m in ("mpc", "open_loop")]
     check_saved_episode(folder / "goal01_mpc.npz", res["mpc"], 1, frameskip=5)
     check_saved_episode(folder / "goal00_open_loop.npz", res["open_loop"], 0, frameskip=5)
+    # ...and the viz suite's video and summary image beside each one, the same size as suite=viz's.
+    import av
+    import cv2
+    for ext in ("mp4", "png"):
+        assert sorted(p.name for p in folder.glob(f"*.{ext}")) == [f"goal{i:02d}_{m}.{ext}" for i in (0, 1) for m in ("mpc", "open_loop")]
+    with av.open(str(folder / "goal01_open_loop.mp4")) as f:  # the video decodes: start + 25 env steps + 1 s held at 10 fps
+        frames = list(f.decode(video=0))
+    assert (frames[0].width, frames[0].height) == (2 * 2 * 224, 2 * 224 + 40) and len(frames) == 25 + 1 + 10
+    assert cv2.imread(str(folder / "goal00_mpc.png")).shape == (2 * 224 + 40, 3 * 2 * 224, 3)  # start | final | goal
 
 
 def check_saved_episode(path: Path, res: dict, i: int, frameskip: int) -> None:
@@ -266,10 +275,13 @@ def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
     from kwm.eval import evaluate
 
     cfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", f"data.root={fake_pusht}", "suite.n_goals=2",
-                               "suite.modes=[open_loop]", "suite.sim_early_stop=true", f"results_dir={tmp_path}",
-                               "device=cpu", *TINY_MODEL, *TINY_CEM])
+                               "suite.modes=[open_loop]", "suite.sim_early_stop=true", "suite.visualize=false",
+                               f"results_dir={tmp_path}", "device=cpu", *TINY_MODEL, *TINY_CEM])
     res = evaluate(cfg)                             # model from the config, no run folder
     assert "open_loop" in res and "mpc" not in res  # only the requested mode ran
+    folder = Path(res["episodes_dir"])
+    assert len(list(folder.glob("*.npz"))) == 2     # episodes are always saved...
+    assert not list(folder.glob("*.mp4")) and not list(folder.glob("*.png"))  # ...videos and images only if visualize
 
 
 def test_viz_suite_writes_video_for_one_goal(fake_pusht, fake_dino, tmp_path):

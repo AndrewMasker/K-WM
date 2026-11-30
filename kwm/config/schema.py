@@ -141,13 +141,16 @@ class PushTEnvConfig:
 
 @dataclass
 class _BasePlanSuiteConfig:
-    """Shared planning-protocol settings inherited by both the plan and viz suites."""
+    """Shared planning-protocol and video settings inherited by both the plan and viz suites."""
 
     seed: int = 99                                                 # DINO-WM's planning seed
     max_replans: Optional[int] = 4                                 # proposed cap (100 env steps); null = uncapped
     chunks_per_replan: int = 5                                     # model steps executed per MPC replan
     sim_early_stop: bool = False                                   # true: stop CEM early using simulator ground truth
     env: PushTEnvConfig = field(default_factory=PushTEnvConfig)    # simulator + goal horizon settings
+    fps: int = 10                                                  # video rate; Push-T control rate (10 Hz = real time)
+    scale: int = 2                                                 # enlarge the 224 px frames this many times
+    hold_seconds: float = 1.0                                      # hold the last frame so the outcome can be read
 
 
 @dataclass
@@ -157,6 +160,7 @@ class PlanSuiteConfig(_BasePlanSuiteConfig):
     name: str = "plan"
     n_goals: int = 50                                              # validation goals sampled with seed 99
     modes: list[str] = field(default_factory=lambda: ["open_loop", "mpc"])
+    visualize: bool = True                                         # also write each goal's mp4 and PNG (kwm/suites/viz.py)
 
 
 @dataclass
@@ -166,9 +170,6 @@ class VizSuiteConfig(_BasePlanSuiteConfig):
     name: str = "viz"
     goal_index: int = 0                                            # which goal (0-49 matches the plan suite)
     modes: list[str] = field(default_factory=lambda: ["open_loop"])
-    fps: int = 10                                                  # Push-T control rate (10 Hz = real time)
-    scale: int = 2                                                 # enlarge the 224 px frames this many times
-    hold_seconds: float = 1.0                                      # hold the last frame so the outcome can be read
 
 
 def register_schemas() -> None:
