@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-class MultiHeadAttentionBlock(nn.Module):
+class MultiHeadAttention(nn.Module):
     def __init__(self , d_x_q: int , d_x_kv: int , dim: int , n_heads: int):
         super().__init__()
         self.n_heads = n_heads
@@ -36,3 +36,16 @@ class MultiHeadAttentionBlock(nn.Module):
 
         out = out.transpose(1 , 2).reshape(B , n_q , -1) # Reshape out of having head dimensions
         return self.to_out(out) , attn                   # Map out back to the dimension of the query tokens
+
+class TransformerMLP(nn.Module):
+    def __init__(self , dim: int , hidden_ratio: float = 4.0 , dropout: float = 0.0):
+        super().__init__()
+        self.d_hidden = int(round(dim * hidden_ratio))
+        self.expand = nn.Linear(dim , self.d_hidden)
+        self.contract = nn.Linear(self.d_hidden , dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self , x: torch.Tensor) -> torch.Tensor:
+        x = F.gelu(self.expand(x))
+        x = self.dropout(x)
+        return self.dropout(self.contract(x))
