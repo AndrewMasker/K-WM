@@ -2,7 +2,7 @@
 Project: This is a latent knowledge belief world model project.
 
 ## Always loaded context
-- Method Overview: @docs/method_overview.md (read `docs/method_overview.md` directly if your agent does not expand `@` includes)
+- Deterministic Method Overview: @docs/det_method_overview.md (read `docs/det_method_overview.md` directly if your agent does not expand `@` includes)
 
 ## Reference (read when relevant)
 - Docs for each subsystem are in `docs/subsystems/` (index: `docs/subsystems/README.md`)
