@@ -57,7 +57,33 @@ Bold capitals are sets of tokens. A hat marks what P produces before the observa
 
 **Sizes.** N_k knowledge tokens in ℝ^d, with the starting value given in the [method overview](method_overview.md#notation).
 
-**Time convention.** **K**ₜ is the knowledge after seeing **O**ₜ, aₜ is the action at step t, and **O**ₜ₊₁ is the observation that follows it.
+### Time convention
+
+Each time step runs **O**ₜ → **K**ₜ → aₜ: the agent sees, knows, then acts. **K**ₜ is the knowledge after seeing **O**ₜ, aₜ is the action chosen from it, and **O**ₜ₊₁ is the observation that follows that action:
+
+```
+O₀ K₀ a₀ | O₁ K₁ a₁ | O₂ K₂ a₂ | ...
+```
+
+One filter step crosses a boundary between steps. P predicts from **K**ₜ and a candidate action aₜ, and C corrects that prediction, for the action actually taken, with the observation that followed it:
+
+```
+Kₜ ──P(·, aₜ)──▶ K̂ₜ₊₁ ──C(·, Oₜ₊₁)──▶ Kₜ₊₁ = norm(K̂ₜ₊₁ + Δₜ₊₁)
+```
+
+- **An action carries the index of the step it is chosen in.** A policy chooses aₜ from **K**ₜ, as in RL, and planning from **K**ₜ over a horizon of H steps searches over aₜ, …, aₜ₊H₋₁ and executes aₜ. This matches the Push-T data, where the action stored with frame t is the one taken after seeing it.
+- **An observation carries the index of the step it shows.** **O**ₜ₊₁ is a picture of the world at t+1, so the knowledge about t+1 includes it.
+- **The first step has no action.** Nothing leads into **O**₀, so **K**₀ is the learned start corrected with **O**₀.
+- **The other common convention draws the boundaries differently.** Robotics filtering texts such as *Probabilistic Robotics* index an action by the step it leads into, so each step runs aₜ → **O**ₜ → **K**ₜ. The events are the same; only the actions are relabeled, and their aₜ₊₁ is this aₜ:
+
+  ```
+  This doc:  O₀ K₀ a₀ | O₁ K₁ a₁ | O₂ K₂ a₂ | ...
+  Other:     O₀ K₀ | a₁ O₁ K₁ | a₂ O₂ K₂ | ...
+  ```
+
+  This doc keeps the action in the step it is chosen in, which is what RL and the Push-T data use. The cost is that a filter step mixes indices: aₜ is labeled with the step it was chosen in, and **O**ₜ₊₁ with the step it shows.
+
+The convention is the same as the [method overview's](method_overview.md#time-convention).
 
 ## Knowledge state K
 
