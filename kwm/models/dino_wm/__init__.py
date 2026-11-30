@@ -14,7 +14,7 @@ a state, the loss and the predict/correct methods), then planning.py (how the
 model is used to choose actions).
 """
 
-from .model import DinoWM, DinoWMBelief, DinoWMConfig, load_released_checkpoint
+from .model import DinoWM, DinoWMBelief, DinoWMConfig, build, load_released_checkpoint
 from .planning import CEMConfig, objective_last, plan_cem, plan_mpc
 
 __all__ = [
@@ -26,4 +26,5 @@ __all__ = [
     "objective_last",
     "plan_cem",
     "plan_mpc",
+    "all",
 ]

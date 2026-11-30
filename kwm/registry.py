@@ -19,50 +19,30 @@ name up and calls the stored builder with the whole config dict.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+import importlib
+from typing_extensions import Callable , Any
 
-# name -> builder(cfg dict) -> model
-MODELS: dict[str, Callable[[dict], Any]] = {}
-# name -> suite(eval cfg, model, device) -> results dict
-SUITES: dict[str, Callable[..., dict]] = {}
-
-
-def _register(table: dict, name: str):
-    """A decorator that stores the decorated function in ``table[name]``; registering a name twice is an error."""
-    def wrap(fn):
-        """Store ``fn`` under ``name`` and hand it back unchanged, so the decorated name still works."""
-        if name in table:  # two components claiming one name is a bug
-            raise KeyError(f"{name!r} is already registered")
-        table[name] = fn   # store the builder
-        return fn
-
-    return wrap
-
-
-def register_model(name: str):
-    """Decorator: ``@register_model("name")`` above a builder ``fn(cfg: dict) -> model``."""
-    return _register(MODELS, name)
-
-
-def register_suite(name: str):
-    """Decorator: ``@register_suite("name")`` above ``fn(cfg, model, device) -> dict``."""
-    return _register(SUITES, name)
-
-
-def _lookup(table: dict, kind: str, name: str):
-    """``table[name]``, after making sure every registering module has been imported."""
-    import kwm.components  # noqa: F401  (fills the tables)
-
-    if name not in table:  # unknown name: list the valid ones in the error
-        raise KeyError(f"no {kind} named {name!r}; registered: {sorted(table)}")
-    return table[name]
+def _load(package: str , name: str , attr: str):
+    """Import <package.name> and return <attr>. For example: package = kwm.models , name = dino_wm , attr = build -> return kwm.models.dino_wm.build"""
+    if not name.isidentifier():
+        raise KeyError(f"name {name!r} is not a valid component name")
+    module_name = f"{package}.{name}"
+    try:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError as e:
+        if e.name != module_name: # One of the module's imports failed
+            raise
+        raise KeyError(f"no module named {module_name}")
+    if not hasattr(module , attr):
+        raise KeyError(f"module {module_name} has no attribute {attr}")
+    return getattr(module , attr)
 
 
 def build_model(cfg: dict) -> Any:
     """Build the model named by ``cfg["name"]`` (the resolved ``model`` config group)."""
-    return _lookup(MODELS, "model", cfg["name"])(cfg)
+    return _load("kwm.models", cfg["name"] , "build")(cfg)
 
 
 def get_suite(name: str) -> Callable[..., dict]:
     """The eval suite registered under ``name`` (``cfg.suite.name``)."""
-    return _lookup(SUITES, "suite", name)
+    return _load("kwm.suites" , name)
