@@ -82,7 +82,7 @@ One filter step crosses a boundary between steps. P predicts from **K**ₜ and a
 Kₜ ──P(·, aₜ, εₜ₊₁)──▶ K̂ₜ₊₁, Qₜ₊₁, π̂ₜ₊₁ ──C(·, Oₜ₊₁)──▶ πₜ₊₁ ──sample, F──▶ Kₜ₊₁
 ```
 
-- **An action carries the index of the step it is chosen in.** A policy reads π(aₜ | **K**ₜ), as in RL, and planning from **K**ₜ searches over aₜ, …, aₜ₊ₕ₋₁ and executes aₜ. This matches the Push-T data, where the action stored with frame t is the one taken after seeing it.
+- **An action carries the index of the step it is chosen in.** A policy chooses aₜ from **K**ₜ, as in RL, and planning from **K**ₜ over a horizon of H steps searches over aₜ, …, aₜ₊H₋₁ and executes aₜ. This matches the Push-T data, where the action stored with frame t is the one taken after seeing it.
 - **An observation carries the index of the step it shows.** **O**ₜ₊₁ is a picture of the world at t+1, so the knowledge about t+1 includes it.
 - **The first step has no action.** Nothing leads into **O**₀, so **K**₀ is the learned start corrected with **O**₀.
 
