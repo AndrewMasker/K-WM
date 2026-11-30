@@ -312,7 +312,7 @@ def test_configs_compose_with_dino_wm_defaults():
     assert OmegaConf.to_container(cfg.planner) == {"name": "dino_wm_cem", "horizon": 5, "num_samples": 300, "topk": 30,
                                                    "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0}
     assert OmegaConf.to_container(cfg.perf) == {"precision": "auto", "attention": "auto", "compile": "auto",
-                                                "compile_mode": "default", "rollout_batch_size": 300,
+                                                "compile_mode": "default", "rollout_batch_size": 150,
                                                 "batch_goals": True, "kv_cache": True}
     assert cfg.model.n_patches == 196 and cfg.model.proprio_dim == 4 and cfg.model.frameskip == 5
     assert cfg.model.depth == 6 and "fused_attention" not in cfg.model               # moved to cfg.perf.attention

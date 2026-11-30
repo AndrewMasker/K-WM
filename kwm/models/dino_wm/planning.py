@@ -179,13 +179,14 @@ def plan_cem(
     early_stop: called with the current means (B, horizon, A) after every
         iteration; returning True ends the search (DINO-WM's simulator check).
     generator: optional torch.Generator, so a test can make the noise repeatable.
-    progress: optional callback, not in DINO-WM. Called after each goal of
-        each iteration with {"iter", "iters", "goal", "goals", "best",
-        "prev_cost"}: 1-based counters, that goal's best cost this iteration
-        and the previous iteration's mean best cost (None in the first). Then
-        once more with {"early_stop": iter} if the simulator check ends the
-        search. Only plain Python numbers already computed are passed, so it
-        adds no GPU syncs.
+    progress: optional callback, not in DINO-WM. Called once before the first
+        iteration with {"start": True, "iters", "goals"} to start the timer,
+        then after each goal of each iteration with {"iter", "iters", "goal",
+        "goals", "best", "prev_cost"}: 1-based counters, that goal's best cost
+        this iteration and the previous iteration's mean best cost (None in
+        the first). Then once more with {"early_stop": iter} if the simulator
+        check ends the search. Only plain Python numbers already computed are
+        passed, so it adds no GPU syncs.
     rollout_batch_size: max candidates per ``model.rollout`` call (None = all
         at once). Bounds peak GPU memory without changing the math.
     batch_goals: if True, pack candidates across all B goals into shared
@@ -227,6 +228,8 @@ def plan_cem(
             obs_0 = {"visual": model.encode_obs(obs_0)["visual"], "proprio": obs_0["proprio"]}
         # Encode the goal once: {"visual": (B, 1, P, 384), "proprio": (B, 1, 10)}.
         z_goal = model.encode_obs(obs_goal)
+        if progress is not None:               # start the progress clock before Goal 1 runs
+            progress({"start": True, "iters": cfg.opt_steps, "goals": n_evals})
         history: list[float] = []              # best cost per iteration, for logging and tests
         for it in range(cfg.opt_steps):        # CEM iterations (30)
             if batch_goals:

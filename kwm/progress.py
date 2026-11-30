@@ -74,30 +74,58 @@ class Progress:
     """
 
     def __init__(self, prefix: str, total: int, every: float = 10.0, refresh: float = 0.1,
-                 stream: TextIO | None = None):
-        """Start the clock; nothing is printed until the first ``update``."""
+                 stream: TextIO | None = None, warmup: int = 0):
+        """Start the clock; nothing is printed until the first ``update``.
+
+        ``warmup``: ignore the first ``warmup`` completed units when computing
+        the ETA rate (e.g. ``warmup=1`` skips ``torch.compile`` warmup on step 1
+        and prevents off-by-one ETA jumps when the bar is opened lazily).
+        ``elapsed`` still measures from construction time.
+        """
         self.prefix, self.total = prefix, max(int(total), 1)
         self.every, self.refresh = every, refresh
         self.stream = stream or sys.stdout
         self.tty = hasattr(self.stream, "isatty") and self.stream.isatty()
+        self.warmup = max(int(warmup), 0)
         self.t0 = time.time()
-        self.last = 0.0      # when the last line was drawn
-        self.width = 0       # length of the last in-place line, to blank it fully
+        self._warm_done: int | None = None   # completed units at the end of warmup
+        self._warm_t: float | None = None    # timestamp at the end of warmup
+        self.last = 0.0                      # when the last line was drawn
+        self.width = 0                       # length of the last in-place line, to blank it fully
 
-    def _line(self, done: int, text: str) -> str:
+    def _record_warmup(self, done: int, now: float) -> None:
+        """Capture the steady-state clock once ``warmup`` units have completed."""
+        if self.warmup <= 0 or done < self.warmup:
+            return
+        # Also advance if multiple goals completed at the exact same timestamp inside the warmup batch.
+        if self._warm_done is None or (done > self._warm_done and now - self._warm_t < 1e-3):
+            self._warm_done, self._warm_t = done, now
+
+    def _eta(self, done: int, now: float) -> float | None:
+        """Estimated remaining seconds, or None while warming up or finished."""
+        if done <= 0 or done >= self.total:
+            return None
+        if self.warmup > 0:
+            if self._warm_done is None or done <= self._warm_done:
+                return None
+            return (now - self._warm_t) / (done - self._warm_done) * (self.total - done)
+        return (now - self.t0) / done * (self.total - done)
+
+    def _line(self, done: int, text: str, now: float) -> str:
         """The status text: prefix, percent done, the caller's text, then elapsed time and ETA."""
-        elapsed = time.time() - self.t0
-        eta = elapsed / done * (self.total - done) if done else None
-        timing = f"{fmt_time(elapsed)} elapsed" + (f", ETA {fmt_time(eta)}" if eta is not None and done < self.total else "")
+        elapsed = now - self.t0
+        eta = self._eta(done, now)
+        timing = f"{fmt_time(elapsed)} elapsed" + (f", ETA {fmt_time(eta)}" if eta is not None else "")
         return f"{self.prefix} {100 * done / self.total:3.0f}% | {text} | {timing}"
 
     def update(self, done: int, text: str = "") -> None:
         """Report ``done`` units finished. Cheap: returns at once unless a redraw is due."""
         now = time.time()
+        self._record_warmup(done, now)       # record before throttling so warmup end time is exact
         if now - self.last < (self.refresh if self.tty else self.every) and done < self.total:
             return
         self.last = now
-        line = self._line(done, text)
+        line = self._line(done, text, now)
         if self.tty:     # rewrite the same terminal line
             self.stream.write("\r" + line.ljust(self.width))
             self.stream.flush()

@@ -290,10 +290,23 @@ class PlanReporter:
         self.bar: Progress | None = None
         self.replan: int | None = None   # which replan the current bar belongs to
         self.first_cost: float | None = None
+        self._warmed = False             # first CEM plan may include torch.compile warmup on unit 1
+
+    def _open_bar(self, d: dict, warmup: int) -> None:
+        """Close any open bar and start a fresh ``Progress`` for this CEM plan."""
+        self.close()
+        r = d.get("replan")
+        where = "" if r is None else f" replan {r}" + (f"/{self.max_replans}" if self.max_replans else "")
+        self.bar = Progress(f"{self.prefix}{where} | CEM", d["iters"] * d["goals"], warmup=warmup)
+        self.replan, self.first_cost = r, None
 
     def __call__(self, d: dict) -> None:
         """Handle one update from plan_cem / plan_mpc."""
-        if "early_stop" in d:
+        if "start" in d:
+            # First plan skips unit 1 in ETA (torch.compile warmup); later MPC replans are already compiled.
+            self._open_bar(d, warmup=0 if self._warmed else 1)
+            self._warmed = True
+        elif "early_stop" in d:
             self.close(f"simulator early stop after iteration {d['early_stop']}")
         elif "replan_done" in d:
             self.close()
@@ -301,11 +314,9 @@ class PlanReporter:
                 + (f" (+{d['newly']} this replan)" if d["newly"] else ""))
         else:
             r = d.get("replan")
-            if self.bar is None or r != self.replan:  # a new CEM plan starts
-                self.close()
-                where = "" if r is None else f" replan {r}" + (f"/{self.max_replans}" if self.max_replans else "")
-                self.bar = Progress(f"{self.prefix}{where} | CEM", d["iters"] * d["goals"])
-                self.replan, self.first_cost = r, None
+            if self.bar is None or r != self.replan:  # fallback if caller skipped the "start" event
+                self._open_bar(d, warmup=1)           # warmup=1 also avoids off-by-one ETA when opened after unit 1
+                self._warmed = True
             prev = d["prev_cost"]
             if prev is not None and self.first_cost is None:
                 self.first_cost = prev                 # mean best cost after iteration 1

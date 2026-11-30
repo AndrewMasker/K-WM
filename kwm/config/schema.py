@@ -48,7 +48,7 @@ class TrainPerfSettings(PerfSettings):
 class EvalPerfSettings(PerfSettings):
     """The ``perf:`` block for ``kwm.eval``: shared speedups plus planning batching and rollout caching."""
 
-    rollout_batch_size: Optional[int] = 300  # max candidates per rollout forward pass (null = all at once)
+    rollout_batch_size: Optional[int] = 150  # max candidates per rollout forward pass (null = all at once)
     batch_goals: bool = True                 # pack candidates from multiple goals into one rollout batch
     kv_cache: bool = True                    # cache prefix K/V across rollout steps 1..history and trim final layer to last frame
 
