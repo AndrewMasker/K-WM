@@ -88,29 +88,27 @@ class KWMDet(nn.Module):
             n_proprio = cfg.n_proprio ,
             d_proprio = cfg.proprio_dim ,
         )
-        # Predictor: Takes K and an action a and predicts the next K as K_hat
+        # Predictor P: rolls K forward one step from a chunked action vector.
         self.predictor = Predictor(
-            d_K     = cfg.d_K , 
+            d_K     = cfg.d_K ,
             n_A     = cfg.n_A ,
-            d_a     = cfg.action_dim ,
+            d_a     = cfg.model_action_dim ,  # action_dim * frameskip: one model-step action chunk
             depth   = cfg.depth_predictor ,
-            n_heads = cfg.n_heads_predictor,
-            norm    = cfg.K_norm
+            n_heads = cfg.n_heads_predictor ,
+            norm    = cfg.K_norm ,
         )
 
     def configure_perf(self, perf: Any) -> None:
-        """Apply resolved runtime perf settings (attention backend, fused AdamW, KV cache, predictor compile)."""
-        self.predictor.set_attention(perf.attention)
+        """Apply resolved runtime perf settings (fused AdamW and predictor compile)."""
         self._fused_optimizer = bool(perf.fused_optimizer)
         self._kv_cache = bool(getattr(perf, "kv_cache", True))
         if perf.compile:
-            # Compile only the hot transformer stack in-place (leaves state_dict keys clean and
-            # avoids compiling the frozen DINOv2 encoder or rollout's Python loop).
-            self.predictor.compile_transformer(mode=perf.compile_mode)
+            # Compile only the hot transformer stack in-place so state_dict keys stay clean.
+            self.predictor.transformer.compile(mode=perf.compile_mode)
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "KWMDet":
-        """Build from the resolved ``model`` config (KWMDetConfig's fields) and load ``checkpoint`` if set.
+        """Build from the resolved ``model`` config (KWMDetConfig's fields).
 
         This is what ``build`` (below) calls for the registry. ``cfg`` is a
         plain dict. It is checked against ``KWMDetConfig``, so a key the model
@@ -119,10 +117,7 @@ class KWMDet(nn.Module):
         """
         # Merge onto the dataclass schema: unknown keys raise ConfigKeyError, bad types ValidationError.
         config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(KWMDetConfig), dict(cfg)))
-        model = cls(config, **kwargs)                    # cls is KWMDet (or a subclass)
-        if config.checkpoint:                            # None or "" mean random weights
-            load_released_checkpoint(model, config.checkpoint)  # overwrite the random weights with DINO-WM's
-        return model
+        return cls(config, **kwargs)                     # cls is KWMDet (or a subclass)
 
     # ------------------------------------------------------------------ slices
     # Index ranges of the three parts of a 404-dim token.
@@ -418,6 +413,11 @@ class KWMDet(nn.Module):
         kwm/runs.py saves this instead of the full state dict, so run
         checkpoints do not carry a copy of DINOv2's roughly 21M frozen parameters.
         """
-        # state_dict() keys look like "predictor.transformer.layers.0.0.to_qkv.weight";
+        # state_dict() keys look like "predictor.transformer.blocks.0.attention.to_q.weight";
         # everything under "encoder." is DINOv2.
         return {k: v for k, v in self.state_dict().items() if not k.startswith("encoder.")}
+
+
+def build(cfg: dict) -> "KWMDet":
+    """``model=kwm_det`` -> KWMDet: what kwm/registry.py calls for this package (exported in ``__init__.py``)."""
+    return KWMDet.from_config(cfg)
