@@ -6,9 +6,10 @@ import torch
 from torch import nn
 from .embeddings import Vec2TokensEmbedding
 from .blocks import Transformer
+from .norms import make_k_norm
 
 class Predictor(nn.Module):
-    def __init__(self , d_A: int , n_A: int , d_a: int , d_K: int , n_heads: int):
+    def __init__(self , d_A: int , n_A: int , d_a: int , d_K: int , n_heads: int , norm: str):
         super().__init__()
         self.n_A = n_A
 
@@ -19,8 +20,7 @@ class Predictor(nn.Module):
         nn.init.zeros_(self.out_proj.weight)
         nn.init_zeros_(self.out_proj.bias)
 
-        #some way of choosing self.norm based on config
-        self.norm = lambda x: x
+        self.norm = make_k_norm(norm)
 
     def forward(self , K , a): # K , a -> K_hat
         A = self.action_emb(a)
