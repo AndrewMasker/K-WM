@@ -111,8 +111,8 @@ class VisualEmbedding(nn.Module):
         return self.viz_proj(x) + self.position()                                                # what the patch shows + where it is and that it is visual
 
 
-class ProprioEmbedding(nn.Module):
-    """Splits the agent-state vector into ``n_proprio`` observation tokens at width ``d_obs``.
+class Vec2TokensEmbedding(nn.Module):
+    """Splits the agent-state or other vector into ``n_proprio`` observation tokens at width ``d_obs``.
 
     One linear layer maps the vector to all ``n_proprio`` tokens at once
     (``n_proprio * d_obs`` outputs), and ``forward`` reshapes the result into
@@ -131,15 +131,15 @@ class ProprioEmbedding(nn.Module):
         (B , d_proprio) -> (B , n_proprio , d_obs)
     """
 
-    def __init__(self , d_obs: int , n_proprio: int , d_proprio: int):
+    def __init__(self , d_token: int , n_tokens: int , d_vec: int):
         """Build the stacked projection and per-token modality embeddings (see the class docstring for the arguments)."""
         super().__init__()
-        self.d_obs = d_obs                                                                 # kept for the reshape in forward
-        self.n_proprio = n_proprio
+        self.d_obs = d_token                                                                 # kept for the reshape in forward
+        self.n_proprio = n_tokens
 
-        self.mod_emb = nn.Parameter(torch.randn(1 , n_proprio , d_obs) * .02)              # (1 , n_proprio , d_obs): per-token identity + modality offset
+        self.mod_emb = nn.Parameter(torch.randn(1 , n_tokens , d_token) * .02)              # (1 , n_proprio , d_obs): per-token identity + modality offset
 
-        self.proprio_proj_stacked = nn.Linear(d_proprio , d_obs * n_proprio , bias=False)  # (B , d_proprio) -> (B , n_proprio * d_obs), all tokens side by side
+        self.proprio_proj_stacked = nn.Linear(d_vec , d_token * n_tokens , bias=False)  # (B , d_proprio) -> (B , n_proprio * d_obs), all tokens side by side
 
     def forward(self , x: torch.Tensor) -> torch.Tensor:
         """(B , d_proprio) agent state -> (B , n_proprio , d_obs) observation tokens.
@@ -147,4 +147,4 @@ class ProprioEmbedding(nn.Module):
         The reshape cuts the stacked output into consecutive pieces of width
         ``d_obs``: token j is outputs j * d_obs up to (j + 1) * d_obs.
         """
-        return self.proprio_proj_stacked(x).reshape(x.shape[0] , self.n_proprio , self.d_obs) + self.mod_emb  # (B , n_proprio , d_obs)
+        return self.proprio_proj_stacked(x).reshape(x.shape[0] , self.n_tokens , self.d_token) + self.mod_emb  # (B , n_proprio , d_obs)
