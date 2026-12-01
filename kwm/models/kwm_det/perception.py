@@ -53,30 +53,25 @@ class PerceptionReadout(nn.Module):
     The attention output is returned as is, never added to K: R only reads
     the observation, and C's head decides what to do with what it read.
 
-    Args:
+    Args (keyword only, since they are nine plain ints that are easy to swap):
         d_obs: shared width every observation token is embedded to; the
             attention's key and value input width.
         n_glob: number of learned global queries.
         d_K: knowledge token width; also the attention's inner and output
             width, so it must be divisible by ``n_heads``.
         n_heads: attention heads.
-        visual_args: ``{"n_patches": ... , "d_pos": ... , "d_viz": ...}``,
-            passed on to ``VisualEmbedding``.
-        proprio_args: ``{"n_proprio": ... , "d_proprio": ...}``, passed on
-            to ``ProprioEmbedding``.
+        n_patches: visual tokens per frame, a square grid (``VisualEmbedding``).
+        d_pos: width of the sin-cos position code (``VisualEmbedding``).
+        d_viz: encoder feature width (``VisualEmbedding``).
+        n_proprio: tokens the agent state is split into (``ProprioEmbedding``).
+        d_proprio: agent-state width (``ProprioEmbedding``).
     """
 
-    def __init__(self , d_obs: int , n_glob: int , d_K: int , n_heads: int , visual_args: dict , proprio_args: dict):
+    def __init__(self , * , d_obs: int , n_glob: int , d_K: int , n_heads: int ,
+                 n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int):
         """Build both embeddings, the cross-attention and the global queries (see the class docstring for the arguments)."""
         super().__init__()
-        self.n_glob = n_glob                                     # global queries, not tied to any knowledge token
-
-        # Per-modality sizes (see VisualEmbedding and ProprioEmbedding in embeddings.py).
-        n_patches = visual_args["n_patches"]                     # visual tokens per frame, a square grid
-        d_pos     = visual_args["d_pos"]                         # width of the sin-cos position code
-        d_viz     = visual_args["d_viz"]                         # encoder feature width
-        n_proprio = proprio_args["n_proprio"]                    # tokens the agent state is split into
-        d_proprio = proprio_args["d_proprio"]                    # agent-state width
+        self.n_glob = n_glob  # global queries, not tied to any knowledge token
 
         self.visual_embedding = VisualEmbedding(n_patches , d_obs , d_pos , d_viz)  # (B , n_viz , d_viz) -> (B , n_viz , d_obs)
         self.proprio_embedding = ProprioEmbedding(d_obs , n_proprio , d_proprio)    # (B , d_proprio) -> (B , n_proprio , d_obs)

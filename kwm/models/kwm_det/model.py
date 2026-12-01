@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import pickle
-import types as _pytypes
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Mapping
 
 import torch
@@ -66,7 +63,7 @@ class KWMDet(nn.Module):
                  load_encoder: bool | None = None, attention: str = "sdpa", kv_cache: bool = True):
         """Build the four submodules from ``cfg`` (see the class docstring for the arguments)."""
         super().__init__()
-        # `cfg or DinoWMConfig()`: use the defaults when no config is given. Stored
+        # `cfg or KWMDetConfig()`: use the defaults when no config is given. Stored
         # on self so every method can read the sizes.
         self.cfg = cfg = cfg or KWMDetConfig()
         self._fused_optimizer = False                                    # toggled by configure_perf()
@@ -78,22 +75,17 @@ class KWMDet(nn.Module):
         if encoder is None and load_encoder:
             encoder = DinoV2Encoder(cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
         self.encoder = encoder                                           # may be None: then only cached tokens are accepted
-        visual_args = {
-            "n_patches": cfg.n_patches , 
-            "d_pos": cfg.d_pos ,
-            "d_viz": cfg.visual_dim
-        }
-        proprio_args = {
-            "n_proprio": cfg.n_proprio , 
-            "d_proprio": cfg.proprio_dim
-        }
+        # Perception readout R: K's tokens query the visual and proprio observation tokens.
         self.perception_readout = PerceptionReadout(
-            d_obs        = cfg.d_obs , 
-            n_glob       = cfg.n_glob , 
-            d_K          = cfg.d_K , 
-            n_heads      = cfg.n_heads_preception , 
-            visual_args  = visual_args ,
-            proprio_args = proprio_args
+            d_obs     = cfg.d_obs ,
+            n_glob    = cfg.n_glob ,
+            d_K       = cfg.d_K ,
+            n_heads   = cfg.n_heads_perception ,
+            n_patches = cfg.n_patches ,
+            d_pos     = cfg.d_pos ,
+            d_viz     = cfg.visual_dim ,
+            n_proprio = cfg.n_proprio ,
+            d_proprio = cfg.proprio_dim ,
         )
         # Action chunk (5 env actions x 2 = 10 numbers) -> 10-dim embedding.
         self.action_encoder = ProprioceptiveEmbedding(cfg.model_action_dim, cfg.action_emb_dim)
@@ -124,17 +116,17 @@ class KWMDet(nn.Module):
             self.predictor.compile_transformer(mode=perf.compile_mode)
 
     @classmethod
-    def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "DinoWM":
-        """Build from the resolved ``model`` config (DinoWMConfig's fields) and load ``checkpoint`` if set.
+    def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "KWMDet":
+        """Build from the resolved ``model`` config (KWMDetConfig's fields) and load ``checkpoint`` if set.
 
         This is what ``build`` (below) calls for the registry. ``cfg`` is a
-        plain dict. It is checked against ``DinoWMConfig``, so a key the model
+        plain dict. It is checked against ``KWMDetConfig``, so a key the model
         does not have or a value of the wrong type is an error here, not
         silently ignored. ``kwargs`` go to ``__init__`` (e.g. a ready-made ``encoder``).
         """
         # Merge onto the dataclass schema: unknown keys raise ConfigKeyError, bad types ValidationError.
-        config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(DinoWMConfig), dict(cfg)))
-        model = cls(config, **kwargs)                    # cls is DinoWM (or a subclass)
+        config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(KWMDetConfig), dict(cfg)))
+        model = cls(config, **kwargs)                    # cls is KWMDet (or a subclass)
         if config.checkpoint:                            # None or "" mean random weights
             load_released_checkpoint(model, config.checkpoint)  # overwrite the random weights with DINO-WM's
         return model
@@ -300,7 +292,7 @@ class KWMDet(nn.Module):
         return z_obs, z
 
     # ------------------------------------------------- WorldModel interface
-    def init_belief(self, obs: Mapping[str, torch.Tensor]) -> DinoWMBelief:
+    def init_belief(self, obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
         """Encode 1..history observed frames. Their action slots start at zero.
 
         obs: {"visual": (b, t, ...), "proprio": (b, t, 4)}; frames beyond the
@@ -313,9 +305,9 @@ class KWMDet(nn.Module):
         empty_act = z_obs["visual"].new_zeros(b, t, self.cfg.n_patches, self.cfg.action_emb_dim)
         # Same [visual | proprio | action] layout as encode(), with a blank action slot: (b, t, P, 404).
         z = torch.cat([z_obs["visual"], self._tile(z_obs["proprio"]), empty_act], dim=-1)
-        return DinoWMBelief(z=z)
+        return KWMDetBelief(z=z)
 
-    def predict(self, belief: DinoWMBelief, action: torch.Tensor) -> DinoWMBelief:
+    def predict(self, belief: KWMDetBelief, action: torch.Tensor) -> KWMDetBelief:
         """One imagined step. action: (b, frameskip * action_dim), normalized.
 
         Writes the action into the last frame's action slot, runs the
@@ -331,9 +323,9 @@ class KWMDet(nn.Module):
         z_next = self.predict_z(z[:, -self.cfg.history :])[:, -1:]  # (b, 1, P, 404)
         # Append and keep a sliding window of the last `history` frames.
         z = torch.cat([z, z_next], dim=1)[:, -self.cfg.history :]
-        return DinoWMBelief(z=z)
+        return KWMDetBelief(z=z)
 
-    def correct(self, belief: DinoWMBelief, obs: Mapping[str, torch.Tensor]) -> DinoWMBelief:
+    def correct(self, belief: KWMDetBelief, obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
         """Replace the predicted last frame with the encoded real observation.
 
         obs holds one frame: {"visual": (b, 1, ...), "proprio": (b, 1, proprio_dim)}.
@@ -349,9 +341,9 @@ class KWMDet(nn.Module):
         # proprio emb (b, 1, 10) -> (b, 1, P, 10) -> last frame (b, P, 10)
         z[:, -1, :, self._proprio] = self._tile(z_obs["proprio"])[:, -1]
         z[:, -1, :, self._action] = 0.0  # the next action is not chosen yet
-        return DinoWMBelief(z=z)
+        return KWMDetBelief(z=z)
 
-    def decode(self, belief: DinoWMBelief) -> dict[str, torch.Tensor]:
+    def decode(self, belief: KWMDetBelief) -> dict[str, torch.Tensor]:
         """Expected observation features of the last frame: {"visual": (b, P, 384), "proprio": (b, 10)}.
 
         For DINO-WM the state *is* in feature space, so decoding is just
