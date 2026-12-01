@@ -1,3 +1,17 @@
+"""Observation embeddings: frozen-encoder and agent-state features -> tokens of one shared width.
+
+Each class turns one modality's raw features into a set of tokens of width
+``d_obs``, so tokens from every modality can be stacked into one set and
+attended over together. Each adds its own learned modality embedding, so
+attention can tell which modality a token came from.
+
+- ``VisualEmbedding``: patch tokens -> features + fixed 2D position + modality.
+- ``ProprioEmbedding``: one agent-state vector -> ``n_proprio`` tokens + modality.
+
+The perception readout R (perception.py) uses both to build its keys and
+values.
+"""
+
 from __future__ import annotations
 
 import math
@@ -6,6 +20,7 @@ import torch
 from torch import nn
 
 from .blocks import make_2d_sincos
+
 
 class VisualEmbedding(nn.Module):
     """Embeds one frame's encoder patch tokens: features + 2D position + modality, at width ``d_obs``.
@@ -17,11 +32,11 @@ class VisualEmbedding(nn.Module):
     maps the fixed code to ``d_obs``, so the model learns how to use it.
 
     The modality embedding is one learned vector added to every visual
-    token, so the attention can tell visual tokens from proprio tokens.
+    token, so attention can tell visual tokens from other modalities' tokens.
 
     Args:
         n_patches: patch tokens per frame; must be a square number (e.g. 196 = 14 x 14).
-        d_obs: output width, shared with the other modalities.
+        d_obs: output width, shared with the other modalities' embeddings.
         d_pos: width of the sin-cos code; must be divisible by 4.
         d_viz: encoder feature width (384 for DINOv2 ViT-S/14).
 
@@ -64,7 +79,7 @@ class ProprioEmbedding(nn.Module):
     tokens, one learned modality embedding is added to every proprio token.
 
     Args:
-        d_obs: output width, shared with the other modalities.
+        d_obs: output width, shared with the other modalities' embeddings.
         n_proprio: number of tokens to split the vector into.
         d_proprio: agent-state width (4 in Push-T: the agent's position and velocity).
 

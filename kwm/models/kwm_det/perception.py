@@ -12,9 +12,10 @@ shared width ``d_obs`` before the attention:
 
 - visual: the frozen encoder's raw patch tokens (not PCA'd; the PCA belongs
   to the grounding target only), plus a fixed 2D sin-cos position code and
-  a learned modality embedding (``VisualEmbedding``).
+  a learned modality embedding (``VisualEmbedding`` in embeddings.py).
 - proprio: the agent-state vector, split into ``n_proprio`` tokens by one
-  linear layer, plus a learned modality embedding (``ProprioEmbedding``).
+  linear layer, plus a learned modality embedding (``ProprioEmbedding`` in
+  embeddings.py).
 
 What happens in ``PerceptionReadout.forward``::
 
@@ -37,6 +38,7 @@ from torch import nn
 
 from .blocks import MultiHeadAttention
 from .embeddings import VisualEmbedding , ProprioEmbedding
+
 
 class PerceptionReadout(nn.Module):
     """Perception readout R: one perception token per knowledge token, read out of one observation.
@@ -69,7 +71,7 @@ class PerceptionReadout(nn.Module):
         super().__init__()
         self.n_glob = n_glob                                     # global queries, not tied to any knowledge token
 
-        # Per-modality sizes (see VisualEmbedding and ProprioEmbedding).
+        # Per-modality sizes (see VisualEmbedding and ProprioEmbedding in embeddings.py).
         n_patches = visual_args["n_patches"]                     # visual tokens per frame, a square grid
         d_pos     = visual_args["d_pos"]                         # width of the sin-cos position code
         d_viz     = visual_args["d_viz"]                         # encoder feature width
