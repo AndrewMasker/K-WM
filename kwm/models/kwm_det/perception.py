@@ -14,17 +14,17 @@ shared width ``d_obs`` before the attention:
   to the grounding target only), plus a fixed 2D sin-cos position code and
   a learned modality embedding (``VisualEmbedding`` in embeddings.py).
 - proprio: the agent-state vector, split into ``n_proprio`` tokens by one
-  linear layer, plus a learned modality embedding (``ProprioEmbedding`` in
+  linear layer, plus per-token learned embeddings (``Vec2TokensEmbedding`` in
   embeddings.py).
 
 What happens in ``PerceptionReadout.forward``::
 
-    obs["visual"]  (B , n_viz , d_viz)   -> VisualEmbedding   -> (B , n_viz , d_obs)
-    obs["proprio"] (B , d_proprio)       -> ProprioEmbedding  -> (B , n_proprio , d_obs)
+    obs["visual"]  (B , n_viz , d_viz)   -> VisualEmbedding     -> (B , n_viz , d_obs)
+    obs["proprio"] (B , d_proprio)       -> Vec2TokensEmbedding -> (B , n_proprio , d_obs)
                                             concatenated keys and values (B , n_viz + n_proprio , d_obs)
-    K              (B , n_K , d_K)       + global queries     -> queries (B , n_K + n_glob , d_K)
-    one cross-attention                                       -> (B , n_K + n_glob , d_K)
-    split                                                     -> z_obs (B , n_K , d_K) and z_glob (B , n_glob , d_K)
+    K              (B , n_K , d_K)       + global queries       -> queries (B , n_K + n_glob , d_K)
+    one cross-attention                                         -> (B , n_K + n_glob , d_K)
+    split                                                       -> z_obs (B , n_K , d_K) and z_glob (B , n_glob , d_K)
 
 There is no self-attention among the queries, so each perception token
 depends only on its own knowledge token and the observation, and stays tied
@@ -63,8 +63,8 @@ class PerceptionReadout(nn.Module):
         n_patches: visual tokens per frame, a square grid (``VisualEmbedding``).
         d_pos: width of the sin-cos position code (``VisualEmbedding``).
         d_viz: encoder feature width (``VisualEmbedding``).
-        n_proprio: tokens the agent state is split into (``ProprioEmbedding``).
-        d_proprio: agent-state width (``ProprioEmbedding``).
+        n_proprio: tokens the agent state is split into (``Vec2TokensEmbedding``).
+        d_proprio: agent-state width (``Vec2TokensEmbedding``).
     """
 
     def __init__(self , * , d_obs: int , n_glob: int , d_K: int , n_heads: int ,
@@ -74,7 +74,7 @@ class PerceptionReadout(nn.Module):
         self.n_glob = n_glob  # global queries, not tied to any knowledge token
 
         self.visual_embedding = VisualEmbedding(n_patches=n_patches , d_obs=d_obs , d_pos=d_pos , d_viz=d_viz)  # (B , n_viz , d_viz) -> (B , n_viz , d_obs)
-        self.proprio_embedding = Vec2TokensEmbedding(d_obs=d_obs , n_proprio=n_proprio , d_proprio=d_proprio)      # (B , d_proprio) -> (B , n_proprio , d_obs)
+        self.proprio_embedding = Vec2TokensEmbedding(d_token=d_obs , n_tokens=n_proprio , d_vec=d_proprio)      # (B , d_proprio) -> (B , n_proprio , d_obs)
 
         # Queries of width d_K attend over keys and values of width d_obs, and
         # the output comes back at width d_K, one row per query.
