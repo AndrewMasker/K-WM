@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 from torch import nn
+import math
 
 class MultiHeadAttention(nn.Module):
     def __init__(self , d_x_q: int , d_x_kv: int , dim: int , n_heads: int):
@@ -80,3 +81,19 @@ class Transformer(nn.Module):
         for block in self.blocks:
             x_q = block(x_q , x_kv)
         return self.final_norm(x_q)
+
+def make_2d_sincos(h: int , w: int , dim: int):
+    if dim % 4 != 0:
+        raise ValueError(f"dim must be divisible by 4. Currently {dim}")
+    x = torch.linspace(-1.0 , 1.0 , w)
+    y = torch.linspace(-1.0 , 1.0 , h)
+    gy , gx = torch.meshgrid(y , x , indexing="ij")
+    gx = gx.reshape(-1 , 1) # row major
+    gy = gy.reshape(-1 , 1) # row major
+
+    freqs = math.pi * (2.0 ** (torch.linspace(0.0 , 3.0 , dim // 4)))
+
+    x_emb = torch.cat([torch.sin(gx * freqs) , torch.cos(gx * freqs)] , dim=-1)
+    y_emb = torch.cat([torch.sin(gy * freqs) , torch.cos(gy * freqs)] , dim=-1)
+
+    return torch.cat([x_emb , y_emb] , dim=-1) # (h*w , dim)

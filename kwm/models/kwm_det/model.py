@@ -77,6 +77,7 @@ class KWMDet(nn.Module):
         if encoder is None and load_encoder:
             encoder = DinoV2Encoder(cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
         self.encoder = encoder                                           # may be None: then only cached tokens are accepted
+        self.perception_readout = PerceptionReadout()
         # Action chunk (5 env actions x 2 = 10 numbers) -> 10-dim embedding.
         self.action_encoder = ProprioceptiveEmbedding(cfg.model_action_dim, cfg.action_emb_dim)
         # Proprio (agent x, y, vx, vy) -> 10-dim embedding.
