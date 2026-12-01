@@ -56,7 +56,7 @@ class TransformerMLP(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self , dim: int , n_heads: int , d_x_kv: int | None = None , hidden_ratio: float = 4.0 , dropout: float = 0.0):
         super().__init__()
-        if d_x_kv == None:
+        if d_x_kv is None:
             d_x_kv = dim
         self.attention = MultiHeadAttention(dim , d_x_kv , dim , n_heads)
         self.mlp = TransformerMLP(dim , hidden_ratio=hidden_ratio , dropout=dropout)
@@ -73,7 +73,7 @@ class Transformer(nn.Module):
         super().__init__()
         if d_x_kv is None:
             d_x_kv = dim
-        self.blocks = nn.ModuleList([TransformerBlock(dim , n_heads , d_x_kv=d_x_kv , hidden_ratio=hidden_ratio , dropout=dropout)] for _ in range(depth))
+        self.blocks = nn.ModuleList([TransformerBlock(dim , n_heads , d_x_kv=d_x_kv , hidden_ratio=hidden_ratio , dropout=dropout) for _ in range(depth)])
         self.final_norm = nn.LayerNorm(dim)
 
     def forward(self , x_q: torch.Tensor , x_kv: torch.Tensor | None = None) -> torch.Tensor:
