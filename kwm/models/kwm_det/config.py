@@ -19,8 +19,8 @@ class KWMDetConfig:
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
     # General
-    n_K: int = 32                       # The number of knowledge tokens
-    d_K: int = 200                      # The dimension of the knowledge tokens
+    n_K: int = 32                       # number of knowledge tokens in K
+    d_K: int = 200                      # width of each knowledge token
 
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256
@@ -31,14 +31,12 @@ class KWMDetConfig:
     img_size: int = 224                 # frames arrive at this size; DINOv2 then sees 196 px
     encoder: str = "dinov2_vits14"      # torch.hub name of the frozen encoder
 
-    # Perception Readout Embeddings
-    d_obs: int = 384                    # Dimension of the common observatio tokens for the perception readout
-    n_glob: int = 8                     # Number of global query tokens (independant of knowledge)
-    n_heads_perception: int = 8         # Number of heads for the perception readout
-    d_pos: int = 64                     # Dimension of the positional encoding for the visual observations
-    n_proprio: int = 4                  # Number of proprio tokens to project to the perception readout
-    
-
+    # Perception readout and its embeddings (perception.py, embeddings.py)
+    d_obs: int = 384                    # width of the shared observation tokens the readout attends over
+    n_glob: int = 8                     # global query tokens, independent of the knowledge tokens
+    n_heads_perception: int = 8         # attention heads in the readout; must divide d_K
+    d_pos: int = 64                     # width of the visual sin-cos position code; must be divisible by 4
+    n_proprio: int = 4                  # tokens the agent state is split into for the readout
 
     # Embeddings and predictor (about 19M parameters at these sizes)
     action_emb_dim: int = 10
