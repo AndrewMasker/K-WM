@@ -19,8 +19,8 @@ class KWMDetConfig:
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
     # General
-    n_K: int = 32
-    d_K: int = 200
+    n_K: int = 32                       # The number of knowledge tokens
+    d_K: int = 200                      # The dimension of the knowledge tokens
 
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256
@@ -32,10 +32,10 @@ class KWMDetConfig:
     encoder: str = "dinov2_vits14"      # torch.hub name of the frozen encoder
 
     # Perception Readout Embeddings
-    d_obs: int = 196                    # Dimension of the common observatio tokens for the perception readout
+    d_obs: int = 384                    # Dimension of the common observatio tokens for the perception readout
     n_glob: int = 8                     # Number of global query tokens (independant of knowledge)
-    n_heads_preception: int = 8         # Number of heads for the perception readout
-    d_pos: int = 196                    # Dimension of the positional encoding for the visual observations
+    n_heads_perception: int = 8         # Number of heads for the perception readout
+    d_pos: int = 64                     # Dimension of the positional encoding for the visual observations
     n_proprio: int = 4                  # Number of proprio tokens to project to the perception readout
     
 
