@@ -1,21 +1,23 @@
-"""Observation embeddings: frozen-encoder and agent-state features -> tokens of one shared width.
+"""Token embeddings: patch grids and flat vectors -> tokens of a chosen width.
 
-Each embedding turns one modality's raw features into a set of tokens of
-width ``d_obs``, so tokens from every modality can be stacked into one set
-and attended over together. Each adds its own learned modality embedding, so
-attention can tell which modality a token came from. The linear layers have
-no bias: the modality embedding is the one constant added to every token, so
-nothing else learns the same thing.
+Each embedding turns raw inputs into a set of tokens at a target width so
+tokens from different sources can be stacked into one set and attended over
+together. Each adds its own learned modality/token embedding, so attention
+can tell which source (and which token) an entry came from. The linear
+layers have no bias: the learned embedding is the one constant added to
+every token, so nothing else learns the same thing.
 
 - ``PatchPositionEmbedding``: where each patch of a square grid is, plus a
   modality embedding, with no content. ``VisualEmbedding`` adds it to the
   patch features; a module that asks about patches it has not seen, such as
   the observation decoder D, can hold its own at its own width as queries.
 - ``VisualEmbedding``: patch tokens -> features + fixed 2D position + modality.
-- ``ProprioEmbedding``: one agent-state vector -> ``n_proprio`` tokens + modality.
+- ``Vec2TokensEmbedding``: one flat vector (such as agent state or an action
+  chunk) -> ``n_tokens`` tokens of width ``d_token``, each with its own
+  learned embedding.
 
-The perception readout R (perception.py) uses the visual and proprio
-embeddings to build its keys and values.
+The perception readout R (perception.py) uses ``VisualEmbedding`` and
+``Vec2TokensEmbedding`` to build its keys and values.
 """
 
 from __future__ import annotations
@@ -112,39 +114,42 @@ class VisualEmbedding(nn.Module):
 
 
 class Vec2TokensEmbedding(nn.Module):
-    """Splits the agent-state or other vector into ``n_proprio`` observation tokens at width ``d_obs``.
+    """Splits a flat vector into ``n_tokens`` tokens at width ``d_token``.
 
-    One linear layer maps the vector to all ``n_proprio`` tokens at once
-    (``n_proprio * d_obs`` outputs), and ``forward`` reshapes the result into
-    tokens. Each token comes from its own rows of the weight matrix, so each
-    is its own linear function of the vector. The layer has no bias; instead,
-    ``mod_emb`` holds one learned vector per proprio token, giving each token
-    both its modality and its own identity so tokens do not collapse together
-    when the normalized agent state is near zero.
+    Used whenever a single vector (such as Push-T's 4-dim agent state in the
+    perception readout R, or a chunked action vector) needs to enter attention
+    alongside other tokens. One linear layer maps the vector to all
+    ``n_tokens`` tokens at once (``n_tokens * d_token`` outputs), and
+    ``forward`` reshapes the result into tokens. Each token comes from its own
+    rows of the weight matrix, so each is its own linear function of the
+    vector. The layer has no bias; instead, ``mod_emb`` holds one learned
+    vector per token, giving each token both its modality and its own identity
+    so tokens do not collapse together when the normalized input vector is
+    near zero.
 
     Args:
-        d_obs: output width, shared with the other modalities' embeddings.
-        n_proprio: number of tokens to split the vector into.
-        d_proprio: agent-state width (4 in Push-T: the agent's position and velocity).
+        d_token: output width of each token (e.g. ``d_obs`` in ``PerceptionReadout``).
+        n_tokens: number of tokens to split the vector into.
+        d_vec: input vector width (e.g. 4 for Push-T agent state).
 
     Shapes:
-        (B , d_proprio) -> (B , n_proprio , d_obs)
+        (B , d_vec) -> (B , n_tokens , d_token)
     """
 
     def __init__(self , d_token: int , n_tokens: int , d_vec: int):
-        """Build the stacked projection and per-token modality embeddings (see the class docstring for the arguments)."""
+        """Build the stacked projection and per-token embeddings (see the class docstring for the arguments)."""
         super().__init__()
-        self.d_obs = d_token                                                                 # kept for the reshape in forward
-        self.n_proprio = n_tokens
+        self.d_token = d_token                                                      # kept for the reshape in forward
+        self.n_tokens = n_tokens
 
-        self.mod_emb = nn.Parameter(torch.randn(1 , n_tokens , d_token) * .02)              # (1 , n_proprio , d_obs): per-token identity + modality offset
+        self.mod_emb = nn.Parameter(torch.randn(1 , n_tokens , d_token) * .02)      # (1 , n_tokens , d_token): per-token identity + modality offset
 
-        self.proprio_proj_stacked = nn.Linear(d_vec , d_token * n_tokens , bias=False)  # (B , d_proprio) -> (B , n_proprio * d_obs), all tokens side by side
+        self.vec_proj_stacked = nn.Linear(d_vec , d_token * n_tokens , bias=False)  # (B , d_vec) -> (B , n_tokens * d_token), all tokens side by side
 
     def forward(self , x: torch.Tensor) -> torch.Tensor:
-        """(B , d_proprio) agent state -> (B , n_proprio , d_obs) observation tokens.
+        """(B , d_vec) flat vector -> (B , n_tokens , d_token) tokens.
 
         The reshape cuts the stacked output into consecutive pieces of width
-        ``d_obs``: token j is outputs j * d_obs up to (j + 1) * d_obs.
+        ``d_token``: token j is outputs j * d_token up to (j + 1) * d_token.
         """
-        return self.proprio_proj_stacked(x).reshape(x.shape[0] , self.n_tokens , self.d_token) + self.mod_emb  # (B , n_proprio , d_obs)
+        return self.vec_proj_stacked(x).reshape(x.shape[0] , self.n_tokens , self.d_token) + self.mod_emb  # (B , n_tokens , d_token)
