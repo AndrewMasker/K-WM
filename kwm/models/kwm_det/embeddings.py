@@ -96,6 +96,7 @@ class VisualEmbedding(nn.Module):
     def __init__(self , n_patches: int , d_obs: int , d_pos: int , d_viz: int):
         """Build the position embedding and the feature projection (see the class docstring for the arguments)."""
         super().__init__()
+        self.n_patches = n_patches                                                               # checked in forward so n_viz == 1 cannot silently broadcast
         self.position = PatchPositionEmbedding(d_out=d_obs , n_patches=n_patches , d_pos=d_pos)  # () -> (1 , n_patches , d_obs): where + that it is visual
         self.viz_proj = nn.Linear(d_viz , d_obs , bias=False)                                    # (B , n_viz , d_viz) -> (B , n_viz , d_obs); no bias, see the module docstring
 
@@ -105,7 +106,9 @@ class VisualEmbedding(nn.Module):
         n_viz must equal n_patches: the position tokens (1 , n_patches , d_obs)
         are broadcast over the batch.
         """
-        return self.viz_proj(x) + self.position()  # what the patch shows + where it is and that it is visual
+        if x.shape[1] != self.n_patches:                                                         # fail loudly instead of broadcasting when n_viz == 1
+            raise ValueError(f"expected {self.n_patches} visual tokens, got {x.shape[1]}")
+        return self.viz_proj(x) + self.position()                                                # what the patch shows + where it is and that it is visual
 
 
 class ProprioEmbedding(nn.Module):
@@ -114,9 +117,10 @@ class ProprioEmbedding(nn.Module):
     One linear layer maps the vector to all ``n_proprio`` tokens at once
     (``n_proprio * d_obs`` outputs), and ``forward`` reshapes the result into
     tokens. Each token comes from its own rows of the weight matrix, so each
-    is its own linear function of the vector and no position embedding is
-    needed. As for the visual tokens, the layer has no bias, and one learned
-    modality embedding is added to every proprio token.
+    is its own linear function of the vector. The layer has no bias; instead,
+    ``mod_emb`` holds one learned vector per proprio token, giving each token
+    both its modality and its own identity so tokens do not collapse together
+    when the normalized agent state is near zero.
 
     Args:
         d_obs: output width, shared with the other modalities' embeddings.
@@ -128,12 +132,12 @@ class ProprioEmbedding(nn.Module):
     """
 
     def __init__(self , d_obs: int , n_proprio: int , d_proprio: int):
-        """Build the stacked projection and the modality embedding (see the class docstring for the arguments)."""
+        """Build the stacked projection and per-token modality embeddings (see the class docstring for the arguments)."""
         super().__init__()
         self.d_obs = d_obs                                                                 # kept for the reshape in forward
         self.n_proprio = n_proprio
 
-        self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_obs) * .02)                      # (1 , 1 , d_obs): one small random vector for every proprio token
+        self.mod_emb = nn.Parameter(torch.randn(1 , n_proprio , d_obs) * .02)              # (1 , n_proprio , d_obs): per-token identity + modality offset
 
         self.proprio_proj_stacked = nn.Linear(d_proprio , d_obs * n_proprio , bias=False)  # (B , d_proprio) -> (B , n_proprio * d_obs), all tokens side by side
 

@@ -143,7 +143,7 @@ Folding a sample commits K to one world. The full belief after seeing **O**ₜ�
 
 A token's index carries no meaning; its content says what it holds. Attention without positional embeddings is permutation-equivariant, so P, C, F and D treat K as a set naturally. Each token keeps its identity over time because P and F update it in place: token i at t is the same token at t+1.
 
-This version uses a fixed set of N_k = 64 tokens, all always active. Push-T has only three things to track (the agent, the T block and the goal), but one token per object is likely too coarse for its success test, which needs the T's position within 20 pixels and its angle within π/9. DINO-WM's own encoder ablation points the same way: a single global DINOv2 token reached 0.44 success where the full patch grid reached 0.90 (paper Table 2). DINO-WM's state is 196 DINOv2 patch tokens of 384 dimensions per frame (it resizes frames to 196×196, a 14×14 grid), with a 3-frame history, so 588 tokens in all. K-WM's own frames are encoded at 224×224, a 16×16 grid of 256 tokens. Sixty-four is that grid pooled 2×2, the same reduction kept in reserve for the decoder's targets, so K has as many tokens as a coarse patch grid while staying a set. P and F run hundreds of thousands of times per plan, and attention over 64 tokens costs far less per step than DINO-WM's ViT over 588. N_k is tunable, and the DINO-WM comparison sweeps 16, 64 and 256, the last matching one 224×224 frame's patch count. Two practical costs remain:
+This version uses a fixed set of N_k = 64 tokens, all always active. Push-T has only three things to track (the agent, the T block and the goal), but one token per object is likely too coarse for its success test, which needs the T's position within 20 pixels and its angle within π/9. DINO-WM's own encoder ablation points the same way: a single global DINOv2 token reached 0.44 success where the full patch grid reached 0.90 (paper Table 2). DINO-WM's state is 196 DINOv2 patch tokens of 384 dimensions per frame (it resizes 224×224 frames to 196×196, a 14×14 grid), with a 3-frame history, so 588 tokens in all. K-WM uses the same 196×196 resize and 14×14 = 196 patch tokens on Push-T so both models train and plan on the exact same cached features. Sixty-four tokens is on the order of a 2×2 pooled patch grid (49 for 14×14, 64 for 16×16) while staying a set. P and F run hundreds of thousands of times per plan, and attention over 64 tokens costs far less per step than DINO-WM's ViT over 588. N_k is tunable, and the DINO-WM comparison sweeps 16, 64 and 196, the last matching one frame's patch count. Two practical costs remain:
 
 - **Reading values out needs a content query.** A readout head, for example for the pusher's position, holds a learned query that attends over K to find the right token, as in Perceiver IO's output queries.
 - **Symmetry must be broken.** Identical tokens under an equivariant update stay identical forever. K's tokens start an episode as draws from a learned Gaussian, so they differ, and N_k can change without retraining; the first correction on **O**₀ tells them apart. Giving each token its own learned initial value breaks the symmetry more reliably, at the cost of tying N_k to an index, and is the fallback.
@@ -279,7 +279,7 @@ Because the encoders are frozen, observation tokens can be precomputed and cache
 
 | Encoder | Tokens per frame | Parameters | Notes |
 | --- | --- | --- | --- |
-| DINOv2 ViT-S/14 — first test | 256 × 384 at 224×224 | 21M | Used by DINO-WM, which plans on Push-T from frozen patch features. About 196 KB per frame cached at FP16, roughly a quarter of V-JEPA 2's. Image-only |
+| DINOv2 ViT-S/14 — first test | 196 × 384 at 196×196 | 21M | Used by DINO-WM, which resizes 224×224 frames to 196×196 and plans on Push-T from frozen patch features; K-WM uses the same pipeline so both share one cache. About 150 KB per frame cached at FP16, roughly a fifth of V-JEPA 2's. Image-only |
 | V-JEPA 2 (ViT-g) — once motion matters | 256 × 1408 (16×16 map at 256×256) | ~1B | Pretrained on 1M+ hours of video. A clip encoder, so check how V-JEPA 2-AC feeds it single frames |
 | I-JEPA ViT-H/14 | 256 × 1280 at 224×224 | 631M | Image-only, no notion of motion |
 
@@ -331,7 +331,7 @@ L_rec is the only grounding loss, so what it rewards is what K holds. Anything c
 - **Normalize the targets.** LayerNorm each target token, with no learned parameters, so the loss starts near 1 per element and the KL weights mean something relative to it.
 - **Shrink each token with a fixed PCA.** Keep the top 64 to 128 components, computed once over the cached dataset.
 - **Weight toward what changes.** Half the sampled patches by change since the last frame, half at random, so static but relevant things stay answerable.
-- **In reserve: fewer target tokens.** Averaging 2×2 neighbouring patches turns 256 tokens into 64.
+- **In reserve: fewer target tokens.** Averaging 2×2 neighboring patches turns 196 tokens (14×14) into 49 (or 256 into 64 for a 16×16 encoder).
 
 ## Training loop
 

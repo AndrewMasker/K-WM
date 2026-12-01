@@ -6,7 +6,7 @@ Two kinds of tokens are kept strictly apart. Observation tokens O are frozen enc
 
 | Encoder | Tokens per frame | Use |
 | --- | --- | --- |
-| DINOv2 ViT-S/14 | 256 × 384 at 224×224 | First test. Same encoder DINO-WM plans Push-T with, though DINO-WM resizes to 196×196 first and so gets 196 × 384 (see [dino_wm_baseline.md](dino_wm_baseline.md)) |
+| DINOv2 ViT-S/14 | 196 × 384 at 196×196 | First test. Same encoder and 224→196 resize DINO-WM plans Push-T with, so both models share one feature cache (see [dino_wm_baseline.md](dino_wm_baseline.md)) |
 | V-JEPA 2 ViT-g | 256 × 1408 at 256×256 | Once motion matters. Check how V-JEPA 2-AC feeds it single frames |
 | I-JEPA ViT-H/14 | 256 × 1280 at 224×224 | Image-only alternative |
 
@@ -18,7 +18,7 @@ Because the encoders are frozen, O is computed once per dataset and stored.
 
 | Item | Value |
 | --- | --- |
-| Stored | Raw patch tokens per frame, FP16, about 196 KB per frame for DINOv2 ViT-S |
+| Stored | Raw patch tokens per frame, FP16, about 150 KB per frame for DINOv2 ViT-S (196 × 384) |
 | Also stored | Per-dataset PCA basis (top 64–128 components) and its mean, fitted once on the training split |
 | Keyed by | Dataset, episode, frame index, encoder name and version, image preprocessing |
 | Not stored | LayerNorm'd or PCA'd targets. Derive them on load so the PCA size can change without re-encoding |
