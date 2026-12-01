@@ -66,15 +66,15 @@ class KWMDet(nn.Module):
         # `cfg or KWMDetConfig()`: use the defaults when no config is given. Stored
         # on self so every method can read the sizes.
         self.cfg = cfg = cfg or KWMDetConfig()
-        self._fused_optimizer = False                                    # toggled by configure_perf()
-        self._kv_cache = kv_cache                                        # prefix KV cache + last-layer trim in rollout()
+        self._fused_optimizer = False                                         # toggled by configure_perf()
+        self._kv_cache = kv_cache                                             # prefix KV cache + last-layer trim in rollout()
         # The encoder is optional: with cached tokens it is never needed, and
         # loading it pulls DINOv2 from torch.hub.
-        if load_encoder is None:                                         # not given: the config decides
+        if load_encoder is None:                                              # not given: the config decides
             load_encoder = cfg.load_encoder
         if encoder is None and load_encoder:
-            encoder = DinoV2Encoder(cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
-        self.encoder = encoder                                           # may be None: then only cached tokens are accepted
+            encoder = DinoV2Encoder(name=cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
+        self.encoder = encoder                                                # may be None: then only cached tokens are accepted
         # Perception readout R: K's tokens query the visual and proprio observation tokens.
         self.perception_readout = PerceptionReadout(
             d_obs     = cfg.d_obs ,
@@ -88,9 +88,9 @@ class KWMDet(nn.Module):
             d_proprio = cfg.proprio_dim ,
         )
         # Action chunk (5 env actions x 2 = 10 numbers) -> 10-dim embedding.
-        self.action_encoder = ProprioceptiveEmbedding(cfg.model_action_dim, cfg.action_emb_dim)
+        self.action_encoder = ProprioceptiveEmbedding(in_chans=cfg.model_action_dim, emb_dim=cfg.action_emb_dim)
         # Proprio (agent x, y, vx, vy) -> 10-dim embedding.
-        self.proprio_encoder = ProprioceptiveEmbedding(cfg.proprio_dim, cfg.proprio_emb_dim)
+        self.proprio_encoder = ProprioceptiveEmbedding(in_chans=cfg.proprio_dim, emb_dim=cfg.proprio_emb_dim)
         # The ViT reads up to `history` frames of `n_patches` tokens, each `token_dim` wide.
         self.predictor = ViTPredictor(
             num_patches=cfg.n_patches,

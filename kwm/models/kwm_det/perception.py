@@ -73,12 +73,12 @@ class PerceptionReadout(nn.Module):
         super().__init__()
         self.n_glob = n_glob  # global queries, not tied to any knowledge token
 
-        self.visual_embedding = VisualEmbedding(n_patches , d_obs , d_pos , d_viz)  # (B , n_viz , d_viz) -> (B , n_viz , d_obs)
-        self.proprio_embedding = ProprioEmbedding(d_obs , n_proprio , d_proprio)    # (B , d_proprio) -> (B , n_proprio , d_obs)
+        self.visual_embedding = VisualEmbedding(n_patches=n_patches , d_obs=d_obs , d_pos=d_pos , d_viz=d_viz)  # (B , n_viz , d_viz) -> (B , n_viz , d_obs)
+        self.proprio_embedding = ProprioEmbedding(d_obs=d_obs , n_proprio=n_proprio , d_proprio=d_proprio)      # (B , d_proprio) -> (B , n_proprio , d_obs)
 
         # Queries of width d_K attend over keys and values of width d_obs, and
         # the output comes back at width d_K, one row per query.
-        self.attention = MultiHeadAttention(d_K , d_obs , d_K , n_heads)
+        self.attention = MultiHeadAttention(d_x_q=d_K , d_x_kv=d_obs , dim=d_K , n_heads=n_heads)
 
         self.x_q_glob = nn.Parameter(torch.randn(1 , n_glob , d_K) * .02)  # (1 , n_glob , d_K): small random start, learned
 
