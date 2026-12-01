@@ -54,23 +54,29 @@ class TransformerMLP(nn.Module):
         return self.dropout(self.contract(x))
 
 class TransformerBlock(nn.Module):
-    def __init__(self , dim: int , n_heads: int , hidden_ratio: float = 4.0 , dropout: float = 0.0):
+    def __init__(self , dim: int , n_heads: int , d_x_kv: int | None = None , hidden_ratio: float = 4.0 , dropout: float = 0.0):
         super().__init__()
-        self.attention = MultiHeadAttention(dim , dim , dim , n_heads)
+        if d_x_kv == None:
+            d_x_kv = dim
+        self.attention = MultiHeadAttention(dim , d_x_kv , dim , n_heads)
         self.mlp = TransformerMLP(dim , hidden_ratio=hidden_ratio , dropout=dropout)
 
-    def forward(self , x: torch.Tensor) -> torch.Tensor:
-        attention_out , _ = self.attention(x)
-        x = x + attention_out
-        return x + self.mlp(x)
+    def forward(self , x_q: torch.Tensor , x_kv: torch.Tensor | None = None) -> torch.Tensor:
+        if x_kv is None:
+            x_kv = x_q
+        attention_out , _ = self.attention(x_q , x_kv)
+        x_q = x_q + attention_out
+        return x_q + self.mlp(x_q)
 
 class Transformer(nn.Module):
-    def __init__(self , dim: int , depth: int , n_heads: int , hidden_ratio: float = 4.0 , dropout: float = 0.0):
+    def __init__(self , dim: int , depth: int , n_heads: int , d_x_kv: int | None = None , hidden_ratio: float = 4.0 , dropout: float = 0.0):
         super().__init__()
-        self.blocks = [TransformerBlock(dim , n_heads , hidden_ratio=hidden_ratio , dropout=dropout)]
-        self.final_norm = nn.LayerNorm()
+        if d_x_kv is None:
+            d_x_kv = dim
+        self.blocks = nn.ModuleList([TransformerBlock(dim , n_heads , d_x_kv=d_x_kv , hidden_ratio=hidden_ratio , dropout=dropout)] for _ in range(depth))
+        self.final_norm = nn.LayerNorm(dim)
 
-    def forward(self , x: torch.Tensor) -> torch.Tensor:
+    def forward(self , x_q: torch.Tensor , x_kv: torch.Tensor | None = None) -> torch.Tensor:
         for block in self.blocks:
-            x = block(x)
-        return self.final_norm(x)
+            x_q = block(x_q , x_kv)
+        return self.final_norm(x_q)
