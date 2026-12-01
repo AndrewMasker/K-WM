@@ -53,12 +53,15 @@ class VisualEmbedding(nn.Module):
         return self.viz_proj(x) + self.pos_proj(self.pos_2d) + self.mod_emb
 
 class ProprioEmbedding(nn.Module):
-    super().__init__()
     def __init__(self , d_obs: int , n_proprio: int , d_proprio: int):
+        super().__init__()
+        self.d_obs = d_obs
+        self.n_proprio = n_proprio
+
         self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_obs) * .02)
 
         self.proprio_proj_stacked = nn.Linear(d_proprio , d_obs * n_proprio) # (B , d_proprio) -> (B , n_proprio * d_obs)
-        self.proprio_proj = lambda x: self.proprio_proj_stacked(x).reshape(x.shape[0] , n_proprio , d_obs) # (B , d_proprio) -> (B , n_proprio , d_obs)
+        # Later step will do (B , d_proprio) -> (B , n_proprio , d_obs)
 
     def forward(self , x: torch.Tensor) -> torch.Tensor:
-        return self.proprio_proj(x) + self.mod_emb
+        return self.proprio_proj_stacked(x).reshape(x.shape[0] , self.n_proprio , self.d_obs) + self.mod_emb
