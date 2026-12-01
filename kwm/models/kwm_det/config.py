@@ -41,17 +41,14 @@ class KWMDetConfig:
     n_A: int = 2                        # number of action tokens to project to
     depth_predictor: int = 6            # depth of the predictor
     n_heads_predictor: int = 8          # number of heads for the predictor
+    hidden_ratio_predictor: float = 4.0 # hidden ratio for the predictor MLPs
+    dropout_predictor: float = 0.0      # dropout for the predictor during training
 
-    # Embeddings and predictor (about 19M parameters at these sizes)
-    action_emb_dim: int = 10
-    proprio_emb_dim: int = 10
-    history: int = 3                    # num_hist: frames the predictor reads
-    depth: int = 6
-    heads: int = 16
-    dim_head: int = 64                  # vit.py default, not dim // heads
-    mlp_dim: int = 2048
-    dropout: float = 0.1
-    emb_dropout: float = 0.0
+    # Corrector
+    depth_corrector: int = 6            # depth of the corrector's transformer
+    n_heads_corrector: int = 8          # number of heads for the corrector's attention blocks
+    hidden_ratio_corrector: float = 4.0 # hidden ratio for the corrector's MLPs
+    dropout_corrector: float = 0.0      # dropout for the corrector during training
 
     # Optimizers (conf/train.yaml training.*): AdamW for the predictor, and one
     # for the action and proprio encoders together. Batch size and epochs are

@@ -10,8 +10,8 @@ from torch import nn
 
 from .config import KWMDetConfig
 from .encoder import DinoV2Encoder
-from .perception import PerceptionReadout
 from .predictor import Predictor
+from .corrector import Corrector
 
 @dataclass
 class KWMDetBelief:
@@ -76,26 +76,33 @@ class KWMDet(nn.Module):
         if encoder is None and load_encoder:
             encoder = DinoV2Encoder(name=cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
         self.encoder = encoder                                                # may be None: then only cached tokens are accepted
-        # Perception readout R: K's tokens query the visual and proprio observation tokens.
-        self.perception_readout = PerceptionReadout(
+        # Predictor P: rolls K forward one step from a chunked action vector.
+        self.predictor = Predictor(
+            d_K          = cfg.d_K ,
+            n_A          = cfg.n_A ,
+            d_a          = cfg.model_action_dim ,  # action_dim * frameskip: one model-step action chunk
+            depth        = cfg.depth_predictor ,
+            n_heads      = cfg.n_heads_predictor ,
+            norm         = cfg.K_norm ,
+            hidden_ratio = cfg.hidden_ratio_predictor ,
+            dropout      = cfg.dropout_predictor
+        )
+        # Corrector C: corrects a predicted K_hat
+        self.corrector = Corrector(
             d_obs     = cfg.d_obs ,
             n_glob    = cfg.n_glob ,
             d_K       = cfg.d_K ,
-            n_heads   = cfg.n_heads_perception ,
+            n_heads_perception   = cfg.n_heads_perception ,
             n_patches = cfg.n_patches ,
             d_pos     = cfg.d_pos ,
             d_viz     = cfg.visual_dim ,
             n_proprio = cfg.n_proprio ,
             d_proprio = cfg.proprio_dim ,
-        )
-        # Predictor P: rolls K forward one step from a chunked action vector.
-        self.predictor = Predictor(
-            d_K     = cfg.d_K ,
-            n_A     = cfg.n_A ,
-            d_a     = cfg.model_action_dim ,  # action_dim * frameskip: one model-step action chunk
-            depth   = cfg.depth_predictor ,
-            n_heads = cfg.n_heads_predictor ,
-            norm    = cfg.K_norm ,
+            depth                  = cfg.depth_corrector,
+            n_heads_corrector      = cfg.n_heads_corrector, 
+            norm                   = cfg.K_norm,
+            hidden_ratio_corrector = cfg.hidden_ratio_corrector, 
+            dropout                = cfg.dropout_corrector
         )
 
     def configure_perf(self, perf: Any) -> None:
