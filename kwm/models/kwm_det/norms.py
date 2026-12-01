@@ -10,7 +10,7 @@ class SphericalNorm(nn.module):
     def forward(self , x):
         F.normalize(x , p=2 , dim=-1)
 
-def make_k_norm(name: str , d_K: int) -> nn.Module:
+def make_K_norm(name: str , d_K: int) -> nn.Module:
     match name:
         case "layernorm":
             return nn.LayerNorm(d_K , elementwise_affine=False)
