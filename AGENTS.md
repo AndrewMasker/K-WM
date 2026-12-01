@@ -10,6 +10,9 @@ Project: This is a latent knowledge belief world model project.
 - Code layout: `README.md`
 - Code and docs style (naming, docstrings, comments, types, errors, tests, Markdown, commits): `docs/style.md`. Read it before writing or editing code or docs.
 
+## General workflow notes
+- **Submit changes as a PR** Generally if I ask you to make a change, I would like you to submit as a PR. If not, I'll make a more refined statement.
+
 ## Rules for every change
 These exist because earlier sessions broke them; follow them even when a task seems to call for an exception, and say so if it truly does.
 
