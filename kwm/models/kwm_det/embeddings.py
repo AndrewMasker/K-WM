@@ -25,6 +25,22 @@ from torch import nn
 
 from .blocks import make_2d_sincos
 
+class PatchPositionEmbedding(nn.Module):
+    def __init__(self , d_obs: int , n_patches: int , d_pos:int):
+        super().__init__()
+        # Fixed sin-cos code for the patch grid. As a buffer it moves with
+        # .to(device) and is saved in the state dict, but is never trained.
+        grid_size = int(math.isqrt(n_patches))                                          # patches per side
+        if grid_size**2 != n_patches:                                                   # not a square grid
+            raise ValueError(f"n_patches must be a square number; got {n_patches}")
+        self.register_buffer("pos_2d" , make_2d_sincos(grid_size , grid_size , d_pos))  # (n_patches , d_pos)
+
+        # No biases: mod_emb is the one constant added to every token.
+        self.pos_proj = nn.Linear(d_pos , d_obs , bias=False)          # (n_patches , d_pos) -> (n_patches , d_obs), no batch dim
+        self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_obs) * .02)  # (1 , 1 , d_obs): one small random vector for every visual token
+
+    def forward(self) -> torch.Tensor:
+        return self.pos_proj(self.pos_2d) + self.mod_emb
 
 class VisualEmbedding(nn.Module):
     """Embeds one frame's encoder patch tokens: features + 2D position + modality, at width ``d_obs``.
@@ -56,18 +72,9 @@ class VisualEmbedding(nn.Module):
         """Build the fixed position code and the projections (see the class docstring for the arguments)."""
         super().__init__()
 
-        # Fixed sin-cos code for the patch grid. As a buffer it moves with
-        # .to(device) and is saved in the state dict, but is never trained.
-        grid_size = int(math.isqrt(n_patches))                                          # patches per side
-        if grid_size**2 != n_patches:                                                   # not a square grid
-            raise ValueError(f"n_patches must be a square number; got {n_patches}")
-        self.register_buffer("pos_2d" , make_2d_sincos(grid_size , grid_size , d_pos))  # (n_patches , d_pos)
-
+        self.position = PatchPositionEmbedding(d_obs , n_patches , d_pos)
         # No biases: mod_emb is the one constant added to every token.
-        self.pos_proj = nn.Linear(d_pos , d_obs , bias=False)          # (n_patches , d_pos) -> (n_patches , d_obs), no batch dim
         self.viz_proj = nn.Linear(d_viz , d_obs , bias=False)          # (B , n_viz , d_viz) -> (B , n_viz , d_obs)
-
-        self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_obs) * .02)  # (1 , 1 , d_obs): one small random vector for every visual token
 
     def position_tokens(self) -> torch.Tensor:
         """Where each patch is, and that it is visual, with no content: (1 , n_patches , d_obs).
@@ -83,7 +90,7 @@ class VisualEmbedding(nn.Module):
         n_viz must equal n_patches: the position tokens (1 , n_patches , d_obs)
         are broadcast over the batch.
         """
-        return self.viz_proj(x) + self.position_tokens()  # what the patch shows + where it is and that it is visual
+        return self.viz_proj(x) + self.position()  # what the patch shows + where it is and that it is visual
 
 
 class ProprioEmbedding(nn.Module):
