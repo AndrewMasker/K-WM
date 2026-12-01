@@ -64,8 +64,8 @@ class PatchPositionEmbedding(nn.Module):
         self.register_buffer("pos_2d" , make_2d_sincos(grid_size , grid_size , d_pos))  # (n_patches , d_pos)
 
         # No bias: mod_emb is the one constant added to every token.
-        self.pos_proj = nn.Linear(d_pos , d_out , bias=False)          # (n_patches , d_pos) -> (n_patches , d_out), no batch dim
-        self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_out) * .02)  # (1 , 1 , d_out): one small random vector for every patch
+        self.pos_proj = nn.Linear(in_features=d_pos , out_features=d_out , bias=False)  # (n_patches , d_pos) -> (n_patches , d_out), no batch dim
+        self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_out) * .02)                   # (1 , 1 , d_out): one small random vector for every patch
 
     def forward(self) -> torch.Tensor:
         """The position tokens, (1 , n_patches , d_out). Takes no input: they depend only on the grid.
@@ -96,8 +96,8 @@ class VisualEmbedding(nn.Module):
     def __init__(self , n_patches: int , d_obs: int , d_pos: int , d_viz: int):
         """Build the position embedding and the feature projection (see the class docstring for the arguments)."""
         super().__init__()
-        self.position = PatchPositionEmbedding(d_obs , n_patches , d_pos)  # () -> (1 , n_patches , d_obs): where + that it is visual
-        self.viz_proj = nn.Linear(d_viz , d_obs , bias=False)              # (B , n_viz , d_viz) -> (B , n_viz , d_obs); no bias, see the module docstring
+        self.position = PatchPositionEmbedding(d_out=d_obs , n_patches=n_patches , d_pos=d_pos)  # () -> (1 , n_patches , d_obs): where + that it is visual
+        self.viz_proj = nn.Linear(in_features=d_viz , out_features=d_obs , bias=False)           # (B , n_viz , d_viz) -> (B , n_viz , d_obs); no bias, see the module docstring
 
     def forward(self , x: torch.Tensor) -> torch.Tensor:
         """(B , n_viz , d_viz) encoder patch tokens -> (B , n_viz , d_obs) observation tokens.
@@ -130,12 +130,12 @@ class ProprioEmbedding(nn.Module):
     def __init__(self , d_obs: int , n_proprio: int , d_proprio: int):
         """Build the stacked projection and the modality embedding (see the class docstring for the arguments)."""
         super().__init__()
-        self.d_obs = d_obs                                                                 # kept for the reshape in forward
+        self.d_obs = d_obs                                                                                          # kept for the reshape in forward
         self.n_proprio = n_proprio
 
-        self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_obs) * .02)                      # (1 , 1 , d_obs): one small random vector for every proprio token
+        self.mod_emb = nn.Parameter(torch.randn(1 , 1 , d_obs) * .02)                                               # (1 , 1 , d_obs): one small random vector for every proprio token
 
-        self.proprio_proj_stacked = nn.Linear(d_proprio , d_obs * n_proprio , bias=False)  # (B , d_proprio) -> (B , n_proprio * d_obs), all tokens side by side
+        self.proprio_proj_stacked = nn.Linear(in_features=d_proprio , out_features=d_obs * n_proprio , bias=False)  # (B , d_proprio) -> (B , n_proprio * d_obs), all tokens side by side
 
     def forward(self , x: torch.Tensor) -> torch.Tensor:
         """(B , d_proprio) agent state -> (B , n_proprio , d_obs) observation tokens.
