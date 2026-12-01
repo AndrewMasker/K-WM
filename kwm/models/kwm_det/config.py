@@ -21,6 +21,7 @@ class KWMDetConfig:
     # General
     n_K: int = 32                       # number of knowledge tokens in K
     d_K: int = 256                      # width of each knowledge token (divisible by n_heads_perception, multiple of 8 per head)
+    K_norm: str = "rmsnorm"               # norm to use on updated Ks
 
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256
@@ -37,6 +38,11 @@ class KWMDetConfig:
     n_heads_perception: int = 8         # attention heads in the readout; must divide d_K
     d_pos: int = 64                     # width of the visual sin-cos position code; must be divisible by 4
     n_proprio: int = 4                  # tokens the agent state is split into for the readout
+
+    # Predictor and its embeddings
+    n_A: int = 2                        # number of action tokens to project to
+    depth_predictor: int = 6            # depth of the predictor
+    n_heads_predictor: int = 8          # number of heads for the predictor
 
     # Embeddings and predictor (about 19M parameters at these sizes)
     action_emb_dim: int = 10

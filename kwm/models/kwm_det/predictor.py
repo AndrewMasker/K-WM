@@ -9,12 +9,12 @@ from .blocks import Transformer
 from .norms import make_k_norm
 
 class Predictor(nn.Module):
-    def __init__(self , d_A: int , n_A: int , d_a: int , d_K: int , n_heads: int , norm: str):
+    def __init__(self , d_K: int , n_A: int , d_a: int , depth: int , n_heads: int , norm: str):
         super().__init__()
         self.n_A = n_A
 
-        self.action_emb = Vec2TokensEmbedding(d_token=d_A , n_tokens=n_A , d_vec=d_a)
-        self.transformer = Transformer(dim=d_K , n_heads=n_heads)
+        self.action_emb = Vec2TokensEmbedding(d_token=d_K , n_tokens=n_A , d_vec=d_a)
+        self.transformer = Transformer(dim=d_K , depth=depth , n_heads=n_heads)
 
         self.out_proj = nn.Linear(d_K , d_K) # This is to zero initialize the Predictor
         nn.init.zeros_(self.out_proj.weight)

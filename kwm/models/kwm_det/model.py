@@ -11,6 +11,7 @@ from torch import nn
 from .config import KWMDetConfig
 from .encoder import DinoV2Encoder
 from .perception import PerceptionReadout
+from .predictor import Predictor
 
 @dataclass
 class KWMDetBelief:
@@ -87,22 +88,14 @@ class KWMDet(nn.Module):
             n_proprio = cfg.n_proprio ,
             d_proprio = cfg.proprio_dim ,
         )
-        # Action chunk (5 env actions x 2 = 10 numbers) -> 10-dim embedding.
-        self.action_encoder = ProprioceptiveEmbedding(in_chans=cfg.model_action_dim, emb_dim=cfg.action_emb_dim)
-        # Proprio (agent x, y, vx, vy) -> 10-dim embedding.
-        self.proprio_encoder = ProprioceptiveEmbedding(in_chans=cfg.proprio_dim, emb_dim=cfg.proprio_emb_dim)
-        # The ViT reads up to `history` frames of `n_patches` tokens, each `token_dim` wide.
-        self.predictor = ViTPredictor(
-            num_patches=cfg.n_patches,
-            num_frames=cfg.history,
-            dim=cfg.token_dim,
-            depth=cfg.depth,
-            heads=cfg.heads,
-            mlp_dim=cfg.mlp_dim,
-            dim_head=cfg.dim_head,
-            dropout=cfg.dropout,
-            emb_dropout=cfg.emb_dropout,
-            attention=attention,
+        # Predictor: Takes K and an action a and predicts the next K as K_hat
+        self.predictor = Predictor(
+            d_K     = cfg.d_K , 
+            n_A     = cfg.n_A ,
+            d_a     = cfg.action_dim ,
+            depth   = cfg.depth_predictor ,
+            n_heads = cfg.n_heads_predictor,
+            norm    = cfg.K_norm
         )
 
     def configure_perf(self, perf: Any) -> None:
