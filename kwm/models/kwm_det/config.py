@@ -20,7 +20,7 @@ class KWMDetConfig:
 
     # General
     n_K: int = 32                       # number of knowledge tokens in K
-    d_K: int = 200                      # width of each knowledge token
+    d_K: int = 256                      # width of each knowledge token (divisible by n_heads_perception, multiple of 8 per head)
 
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256

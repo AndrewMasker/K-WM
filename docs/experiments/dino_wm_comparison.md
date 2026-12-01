@@ -6,7 +6,7 @@ Status: **draft for Andrew's review.** Decisions marked **Decide** need a call b
 
 ## The claim being tested
 
-On fully observed Push-T, with the same frozen encoder, the same data and the same search, K-WM plans at least as well as DINO-WM. A small gain is not the interesting result here, because DINO-WM is already at 0.90. The interesting result is matching it with a much smaller state (N_k = 64 tokens instead of 3 frames × 256 patch tokens of 384 dimensions), then pulling ahead once part of the scene is hidden. Push-T is the parity check, and the occlusion variant below is where the method should show its benefit.
+On fully observed Push-T, with the same frozen encoder, the same data and the same search, K-WM plans at least as well as DINO-WM. A small gain is not the interesting result here, because DINO-WM is already at 0.90. The interesting result is matching it with a much smaller state (N_k = 64 tokens instead of 3 frames × 196 patch tokens of 384 dimensions), then pulling ahead once part of the scene is hidden. Push-T is the parity check, and the occlusion variant below is where the method should show its benefit.
 
 ## What DINO-WM does on Push-T
 
@@ -70,7 +70,7 @@ The success check includes the **agent's** position, so a goal image also fixes 
 
 - Use DINO-WM's `pusht_noise` dataset and its `train/` and `val/` split unchanged.
 - One K step per 5 env actions, matching their frameskip, so the action chunk is 5 × 2 = 10 dims.
-- DINOv2 ViT-S/14 patch tokens at 224×224, cached once (see [../subsystems/perception.md](../subsystems/perception.md)).
+- DINOv2 ViT-S/14 patch tokens at 196×196 (14×14 = 196 patches, matching DINO-WM's resize), cached once (see [../subsystems/perception.md](../subsystems/perception.md)).
 - K-WM gets a 3-frame burn-in, so it sees the same context as DINO-WM's `num_hist: 3`.
 - K-WM's L_prop uses the same agent-position signal that DINO-WM feeds as proprio, so neither model gets extra supervision.
 
@@ -88,14 +88,14 @@ The success check includes the **agent's** position, so a goal image also fixes 
 
 ### 3. Planning budget
 
-DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256 patch tokens and the other is a transformer over N_k tokens. K-WM also scores each candidate over N worlds. The comparison matches the search settings, not the compute.
+DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 196 patch tokens and the other is a transformer over N_k tokens. K-WM also scores each candidate over N worlds. The comparison matches the search settings, not the compute.
 
 - **Matched search (decided).** Fairness comes from identical search settings, not from equal compute. Both models use the same CEM: 300 candidates, 30 elites, horizon 5, var_scale 1, under the same open-loop and capped-MPC protocols.
 - **Two iteration counts, both run for both models (decided):**
   - **30 iterations**, DINO-WM's Push-T setting (`conf/plan_pusht.yaml:53`) and K-WM's default. This is the main result.
   - **4 iterations**, K-WM's earlier default, kept as an ablation of a small search budget.
 - **Worlds:** K-WM at N = 1, which has the same number of rollouts as DINO-WM (300 × 30 × 5 = 45,000 model steps per plan at 30 iterations, 6,000 at 4), and at N = 4 (4× those).
-- **Cost:** DINO-WM's cost uses all patches of the final frame plus α = 1 times proprio. For parity, the main K-WM row decodes all 256 patches with D and adds the proprio head's prediction against the goal's agent position at α = 1. The overview's 64-patch, image-only cost becomes an ablation.
+- **Cost:** DINO-WM's cost uses all patches of the final frame plus α = 1 times proprio. For parity, the main K-WM row decodes all 196 patches with D and adds the proprio head's prediction against the goal's agent position at α = 1. The overview's 64-patch, image-only cost becomes an ablation.
 - **Speed is a side note.** Model forward passes and wall-clock per plan are logged for both. Mention them only if K-WM turns out to be faster; they are not part of the comparison.
 
 ### 4. Baselines and ablations
@@ -111,7 +111,7 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 256
 | K-WM, no L_roll | Best-of-N rollout loss off | Is the rollout loss needed for planning? |
 | K-WM, N = 1 vs 4, β = 0 vs > 0 | Planner settings | What do sampled worlds and risk aversion buy? |
 | K-WM, 64-patch image-only cost | The overview's planning cost | How much does the cheaper cost lose? |
-| K-WM, N_k = 16, 64 (default), 256 | State size; 256 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops, and does a full patch-grid's worth of tokens help? |
+| K-WM, N_k = 16, 64 (default), 196 | State size; 196 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops, and does a full patch-grid's worth of tokens help? |
 | K-WM, N_s = 8, 16 (default), 32 | Number of sample slots, at fixed n_g × n_c and fixed free bits per slot (256, 512, 1,024 bits per step) | How many bits per step does Push-T need? |
 
 The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.

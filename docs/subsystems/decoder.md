@@ -9,7 +9,7 @@ For each target observation token, D builds a query from that token's position a
 | | Shape | Notes |
 | --- | --- | --- |
 | In: K | N_k × d | The folded state F(K̂, Q, S): with C's sample in training, with P's in imagination (planning, L_roll) |
-| In: target positions | M query positions | A subset of the 256 patches per step |
+| In: target positions | M query positions | A subset of the 196 patches per step (14×14 for DINOv2 at 196×196) |
 | Out | M × p | p = PCA size, 64–128 |
 
 A few cross-attention blocks from queries to K, then an MLP. Queries do not attend to each other, so the cost is linear in M and any subset of positions can be decoded.
@@ -25,7 +25,7 @@ Loss is MSE per element. With the LayerNorm, an untrained model starts near 1 pe
 
 ### Which patches per step
 
-M patches per step, half sampled uniformly and half sampled in proportion to how much each patch changed since the last frame (L2 of the normalized features). The uniform half keeps static but relevant content, like the goal region, answerable. In reserve: average 2×2 neighbours to go from 256 to 64 targets.
+M patches per step, half sampled uniformly and half sampled in proportion to how much each patch changed since the last frame (L2 of the normalized features). The uniform half keeps static but relevant content, like the goal region, answerable. In reserve: average 2×2 neighboring patches to go from 196 (14×14) to 49 targets (or 256 to 64 for a 16×16 encoder).
 
 ### Uses
 
