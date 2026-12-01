@@ -13,6 +13,7 @@ from torch import nn
 
 from .config import KWMDetConfig
 from .encoder import DinoV2Encoder
+from .perception import PerceptionReadout
 
 @dataclass
 class KWMDetBelief:
@@ -77,7 +78,23 @@ class KWMDet(nn.Module):
         if encoder is None and load_encoder:
             encoder = DinoV2Encoder(cfg.encoder, img_size=cfg.img_size)  # downloads DINOv2 on first use
         self.encoder = encoder                                           # may be None: then only cached tokens are accepted
-        self.perception_readout = PerceptionReadout()
+        visual_args = {
+            "n_patches": cfg.n_patches , 
+            "d_pos": cfg.d_pos ,
+            "d_viz": cfg.visual_dim
+        }
+        proprio_args = {
+            "n_proprio": cfg.n_proprio , 
+            "d_proprio": cfg.proprio_dim
+        }
+        self.perception_readout = PerceptionReadout(
+            d_obs        = cfg.d_obs , 
+            n_glob       = cfg.n_glob , 
+            d_K          = cfg.d_K , 
+            n_heads      = cfg.n_heads_preception , 
+            visual_args  = visual_args ,
+            proprio_args = proprio_args
+        )
         # Action chunk (5 env actions x 2 = 10 numbers) -> 10-dim embedding.
         self.action_encoder = ProprioceptiveEmbedding(cfg.model_action_dim, cfg.action_emb_dim)
         # Proprio (agent x, y, vx, vy) -> 10-dim embedding.

@@ -18,6 +18,10 @@ class KWMDetConfig:
     checkpoint: Optional[str] = None    # DINO-WM's released model_latest.pth, or None for random weights
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
+    # General
+    n_K: int = 32
+    d_K: int = 200
+
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256
     visual_dim: int = 384               # DINOv2 ViT-S/14 width
@@ -26,6 +30,15 @@ class KWMDetConfig:
     proprio_dim: int = 4                # agent position and velocity
     img_size: int = 224                 # frames arrive at this size; DINOv2 then sees 196 px
     encoder: str = "dinov2_vits14"      # torch.hub name of the frozen encoder
+
+    # Perception Readout Embeddings
+    d_obs: int = 196                    # Dimension of the common observatio tokens for the perception readout
+    n_glob: int = 8                     # Number of global query tokens (independant of knowledge)
+    n_heads_preception: int = 8         # Number of heads for the perception readout
+    d_pos: int = 196                    # Dimension of the positional encoding for the visual observations
+    n_proprio: int = 4                  # Number of proprio tokens to project to the perception readout
+    
+
 
     # Embeddings and predictor (about 19M parameters at these sizes)
     action_emb_dim: int = 10
