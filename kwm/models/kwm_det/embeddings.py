@@ -139,6 +139,8 @@ class Vec2TokensEmbedding(nn.Module):
     def __init__(self , d_token: int , n_tokens: int , d_vec: int):
         """Build the stacked projection and per-token embeddings (see the class docstring for the arguments)."""
         super().__init__()
+        if n_tokens < 1:                                                            # must emit at least one token
+            raise ValueError(f"n_tokens must be >= 1; got {n_tokens}")
         self.d_token = d_token                                                      # kept for the reshape in forward
         self.n_tokens = n_tokens
 
@@ -152,4 +154,6 @@ class Vec2TokensEmbedding(nn.Module):
         The reshape cuts the stacked output into consecutive pieces of width
         ``d_token``: token j is outputs j * d_token up to (j + 1) * d_token.
         """
+        if x.ndim != 2:                                                             # fail loudly instead of silently squeezing (B , 1 , d_vec)
+            raise ValueError(f"expected 2D input (B, d_vec), got shape {tuple(x.shape)}")
         return self.vec_proj_stacked(x).reshape(x.shape[0] , self.n_tokens , self.d_token) + self.mod_emb  # (B , n_tokens , d_token)

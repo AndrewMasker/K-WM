@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -14,14 +13,13 @@ class KWMDetConfig:
     """
 
     # How to build it (read by the registry and KWMDet.from_config, not by the network)
-    name: str = "kwm_det"               # the package kwm/registry.py imports (kwm/models/dino_wm/)
-    checkpoint: Optional[str] = None    # DINO-WM's released model_latest.pth, or None for random weights
+    name: str = "kwm_det"               # the package kwm/registry.py imports (kwm/models/kwm_det/)
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
     # General
     n_K: int = 32                       # number of knowledge tokens in K
-    d_K: int = 256                      # width of each knowledge token (divisible by n_heads_perception, multiple of 8 per head)
-    K_norm: str = "rmsnorm"               # norm to use on updated Ks
+    d_K: int = 256                      # width of each knowledge token (divisible by n_heads_perception and n_heads_predictor)
+    K_norm: str = "rmsnorm"             # idempotent norm on updated K: layernorm | rmsnorm | sphericalnorm
 
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256
