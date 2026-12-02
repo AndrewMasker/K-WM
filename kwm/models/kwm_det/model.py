@@ -79,30 +79,30 @@ class KWMDet(nn.Module):
         # Predictor P: rolls K forward one step from a chunked action vector.
         self.predictor = Predictor(
             d_K          = cfg.d_K ,
-            n_A          = cfg.n_A ,
+            n_A          = cfg.predictor.n_A ,
             d_a          = cfg.model_action_dim ,  # action_dim * frameskip: one model-step action chunk
-            depth        = cfg.depth_predictor ,
-            n_heads      = cfg.n_heads_predictor ,
+            depth        = cfg.predictor.depth ,
+            n_heads      = cfg.predictor.n_heads ,
             norm         = cfg.K_norm ,
-            hidden_ratio = cfg.hidden_ratio_predictor ,
-            dropout      = cfg.dropout_predictor
+            hidden_ratio = cfg.predictor.hidden_ratio ,
+            dropout      = cfg.predictor.dropout ,
         )
         # Corrector C: reads the observation and adds a residual correction to P's prediction K_hat.
         self.corrector = Corrector(
-            d_obs              = cfg.d_obs ,
-            n_glob             = cfg.n_glob ,
+            d_obs              = cfg.perception.d_obs ,
+            n_glob             = cfg.perception.n_glob ,
             d_K                = cfg.d_K ,
-            n_heads_perception = cfg.n_heads_perception ,
+            n_heads_perception = cfg.perception.n_heads ,
             n_patches          = cfg.n_patches ,
-            d_pos              = cfg.d_pos ,
+            d_pos              = cfg.perception.d_pos ,
             d_viz              = cfg.visual_dim ,
-            n_proprio          = cfg.n_proprio ,
+            n_proprio          = cfg.perception.n_proprio ,
             d_proprio          = cfg.proprio_dim ,
-            depth              = cfg.depth_corrector ,
-            n_heads_corrector  = cfg.n_heads_corrector ,
+            depth              = cfg.corrector.depth ,
+            n_heads_corrector  = cfg.corrector.n_heads ,
             norm               = cfg.K_norm ,
-            hidden_ratio       = cfg.hidden_ratio_corrector ,
-            dropout            = cfg.dropout_corrector ,
+            hidden_ratio       = cfg.corrector.hidden_ratio ,
+            dropout            = cfg.corrector.dropout ,
         )
 
     def configure_perf(self, perf: Any) -> None:
