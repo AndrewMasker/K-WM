@@ -178,6 +178,8 @@ class Transformer(nn.Module):
                  hidden_ratio: float = 4.0 , dropout: float = 0.0):
         """Build ``depth`` blocks and the trailing LayerNorm (see the class docstring for the arguments)."""
         super().__init__()
+        if depth < 1:
+            raise ValueError(f"depth must be >= 1. Got {depth}")
         if d_x_kv is None:                                             # self-attention or matched-width cross-attention
             d_x_kv = dim
         self.blocks = nn.ModuleList([

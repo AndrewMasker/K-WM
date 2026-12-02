@@ -62,8 +62,6 @@ class Predictor(nn.Module):
                  norm: str , hidden_ratio: float = 4.0 , dropout: float = 0.0):
         """Build the action embedding, transformer, zero-init projection and K norm (see the class docstring)."""
         super().__init__()
-        if depth < 1:                                                                  # a 0-layer stack cannot mix K with A
-            raise ValueError(f"depth must be >= 1; got {depth}")
         self.n_A = n_A                                                                 # kept for splitting K back off after the transformer
 
         self.action_emb = Vec2TokensEmbedding(d_token=d_K , n_tokens=n_A , d_vec=d_a)  # (B , d_a) -> (B , n_A , d_K)
