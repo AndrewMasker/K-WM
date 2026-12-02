@@ -10,8 +10,20 @@ import math
 
 import pytest
 import torch
+from omegaconf.errors import ConfigKeyError, ValidationError
 
-from kwm.models.kwm_det import Corrector, K_NORMS, KWMDet, KWMDetConfig, PerceptionReadout, Predictor, make_K_norm
+from kwm.models.kwm_det import (
+    Corrector,
+    CorrectorConfig,
+    K_NORMS,
+    KWMDet,
+    KWMDetConfig,
+    PerceptionConfig,
+    PerceptionReadout,
+    Predictor,
+    PredictorConfig,
+    make_K_norm,
+)
 from kwm.models.kwm_det.embeddings import Vec2TokensEmbedding
 
 
@@ -126,10 +138,12 @@ def test_predictor_and_vec2tokens_reject_invalid_args_and_shapes():
 
 def test_kwm_det_builds_predictor_with_chunked_action_dim():
     """KWMDet wires Predictor with model_action_dim (action_dim * frameskip = 10 on Push-T)."""
-    cfg = KWMDetConfig(load_encoder=False, n_K=8, d_K=32, d_obs=32, n_glob=2,
-                       n_heads_perception=4, d_pos=8, n_proprio=2,
-                       n_A=2, depth_predictor=2, n_heads_predictor=4,
-                       depth_corrector=2, n_heads_corrector=4)
+    cfg = KWMDetConfig(
+        load_encoder=False, n_K=8, d_K=32,
+        perception=PerceptionConfig(d_obs=32, n_glob=2, n_heads=4, d_pos=8, n_proprio=2),
+        predictor=PredictorConfig(n_A=2, depth=2, n_heads=4),
+        corrector=CorrectorConfig(depth=2, n_heads=4),
+    )
     model = KWMDet(cfg)
     K = torch.randn(2, cfg.n_K, cfg.d_K)
     a = torch.randn(2, cfg.model_action_dim)                       # (2, 10): chunked Push-T action
@@ -295,11 +309,12 @@ def test_corrector_and_perception_validate_args_shapes_and_allow_zero_glob():
 
 def test_kwm_det_wires_corrector_from_config():
     """KWMDet builds Corrector from KWMDetConfig and keeps corrector weights in trainable_state_dict."""
-    cfg = KWMDetConfig(load_encoder=False, n_K=8, d_K=32, d_obs=32, n_glob=2,
-                       n_heads_perception=4, n_patches=16, d_pos=8, visual_dim=24,
-                       n_proprio=2, proprio_dim=4,
-                       n_A=2, depth_predictor=2, n_heads_predictor=4,
-                       depth_corrector=2, n_heads_corrector=4)
+    cfg = KWMDetConfig(
+        load_encoder=False, n_K=8, d_K=32, n_patches=16, visual_dim=24, proprio_dim=4,
+        perception=PerceptionConfig(d_obs=32, n_glob=2, n_heads=4, d_pos=8, n_proprio=2),
+        predictor=PredictorConfig(n_A=2, depth=2, n_heads=4),
+        corrector=CorrectorConfig(depth=2, n_heads=4),
+    )
     model = KWMDet(cfg)
     K = torch.randn(2, cfg.n_K, cfg.d_K)
     obs = {
@@ -309,5 +324,44 @@ def test_kwm_det_wires_corrector_from_config():
     K_next, delta_K, z = model.corrector(K, obs, return_attn=True)
     assert K_next.shape == (2, cfg.n_K, cfg.d_K)
     assert delta_K.shape == (2, cfg.n_K, cfg.d_K)
-    assert z["attn"].shape == (2, cfg.n_heads_perception, cfg.n_K + cfg.n_glob, cfg.n_patches + cfg.n_proprio)
+    assert z["attn"].shape == (2, cfg.perception.n_heads, cfg.n_K + cfg.perception.n_glob,
+                               cfg.n_patches + cfg.perception.n_proprio)
     assert any(k.startswith("corrector.") for k in model.trainable_state_dict())
+
+
+# ------------------------------------------------------------------- config
+
+
+def test_kwm_det_from_config_merges_nested_subconfigs_and_validates():
+    """from_config reconstructs nested dataclasses from partial dicts and rejects unknown keys or bad types."""
+    model = KWMDet.from_config({
+        "load_encoder": False,
+        "n_K": 6,
+        "d_K": 32,
+        "perception": {"d_obs": 32, "n_glob": 3, "n_heads": 4, "d_pos": 8},
+        "predictor": {"depth": 2, "n_heads": 4},
+        "corrector": {"depth": 3, "n_heads": 4},
+    })
+    assert isinstance(model.cfg.perception, PerceptionConfig)
+    assert isinstance(model.cfg.predictor, PredictorConfig)
+    assert isinstance(model.cfg.corrector, CorrectorConfig)
+    # Overridden nested fields take effect while omitted ones keep their dataclass defaults.
+    assert len(model.predictor.transformer.blocks) == 2
+    assert len(model.corrector.transformer.blocks) == 3
+    assert model.cfg.perception.n_proprio == PerceptionConfig().n_proprio
+    assert model.cfg.predictor.n_A == PredictorConfig().n_A
+    assert model.cfg.corrector.hidden_ratio == CorrectorConfig().hidden_ratio
+
+    # Separate default configs must not share mutable sub-config instances.
+    cfg_a, cfg_b = KWMDetConfig(), KWMDetConfig()
+    assert cfg_a.predictor is not cfg_b.predictor
+    assert cfg_a.corrector is not cfg_b.corrector
+    assert cfg_a.perception is not cfg_b.perception
+
+    # Unknown nested keys, old flat suffixed keys, and wrong types all fail loudly.
+    with pytest.raises(ConfigKeyError):
+        KWMDet.from_config({"load_encoder": False, "predictor": {"dpeth": 2}})
+    with pytest.raises(ConfigKeyError):
+        KWMDet.from_config({"load_encoder": False, "depth_predictor": 2})
+    with pytest.raises(ValidationError):
+        KWMDet.from_config({"load_encoder": False, "corrector": {"depth": "lots"}})
