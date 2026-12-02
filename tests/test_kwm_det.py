@@ -1,4 +1,4 @@
-"""Tests for deterministic K-WM's norms, embeddings, perception readout, predictor and corrector (kwm/models/kwm_det).
+"""Tests for deterministic K-WM's norms, embeddings, perception readout, predictor, corrector and decoder (kwm/models/kwm_det).
 
 Everything runs offline on CPU with tiny dimensions so no DINOv2 weights are
 downloaded.
@@ -15,6 +15,8 @@ from omegaconf.errors import ConfigKeyError, ValidationError
 from kwm.models.kwm_det import (
     Corrector,
     CorrectorConfig,
+    Decoder,
+    DecoderConfig,
     K_NORMS,
     KWMDet,
     KWMDetConfig,
@@ -329,6 +331,122 @@ def test_kwm_det_wires_corrector_from_config():
     assert any(k.startswith("corrector.") for k in model.trainable_state_dict())
 
 
+# ------------------------------------------------------------------ decoder
+
+
+def _tiny_decoder(d_dec: int = 16, d_K: int = 16, depth: int = 2, n_heads: int = 4,
+                  n_patches: int = 9, d_pos: int = 8, d_viz: int = 12, d_proprio: int = 4) -> Decoder:
+    """Build a small CPU-friendly Decoder (3 x 3 visual grid)."""
+    return Decoder(
+        d_dec=d_dec, depth=depth, n_heads=n_heads, d_K=d_K,
+        n_patches=n_patches, d_pos=d_pos, d_viz=d_viz, d_proprio=d_proprio,
+    )
+
+
+def test_decoder_output_shapes_and_patch_subsampling_match_full_decode():
+    """Full and subsampled decodes (1D and 2D patch_idx) match exactly for B > 1 and d_dec != d_K."""
+    torch.manual_seed(0)
+    dec = _tiny_decoder(d_dec=20, d_K=16, n_heads=4).eval()        # d_dec != d_K exercises cross-width attention
+    K = torch.randn(3, 6, 16)                                      # B = 3 > 1 ensures query batch expansion works
+
+    full = dec(K)
+    assert full["visual"].shape == (3, 9, 12)                      # (B, n_patches, d_viz)
+    assert full["proprio"].shape == (3, 4)                         # 2D (B, d_proprio), matching single-frame obs["proprio"]
+
+    # 1D patch_idx: shared subset across the batch (e.g. planning cost).
+    idx_1d = torch.tensor([0, 4, 8])
+    sub_1d = dec(K, patch_idx=idx_1d)
+    assert sub_1d["visual"].shape == (3, 3, 12)
+    assert sub_1d["proprio"].shape == (3, 4)
+    assert torch.allclose(sub_1d["visual"], full["visual"][:, idx_1d], atol=1e-5)
+    assert torch.allclose(sub_1d["proprio"], full["proprio"], atol=1e-5)
+
+    # 2D patch_idx: per-example subset across the batch (e.g. change-weighted L_rec).
+    idx_2d = torch.tensor([[0, 2, 5], [8, 1, 3], [4, 4, 7]])
+    sub_2d = dec(K, patch_idx=idx_2d)
+    assert sub_2d["visual"].shape == (3, 3, 12)
+    expected_2d = torch.stack([full["visual"][b, idx_2d[b]] for b in range(3)], dim=0)
+    assert torch.allclose(sub_2d["visual"], expected_2d, atol=1e-5)
+    assert torch.allclose(sub_2d["proprio"], full["proprio"], atol=1e-5)
+
+
+def test_decoder_is_permutation_invariant_over_k():
+    """Permuting K's tokens leaves both decoded modalities unchanged, while changing K changes both."""
+    torch.manual_seed(0)
+    dec = _tiny_decoder().eval()
+    K = make_K_norm(name="rmsnorm", d_K=16)(torch.randn(2, 6, 16))
+    perm = torch.tensor([4, 0, 5, 2, 1, 3])                        # arbitrary permutation of the 6 tokens
+
+    out = dec(K)
+    out_perm = dec(K[:, perm])
+    assert torch.allclose(out_perm["visual"], out["visual"], atol=1e-5)
+    assert torch.allclose(out_perm["proprio"], out["proprio"], atol=1e-5)
+
+    # A genuinely different K (not a constant scalar shift, which pre-LayerNorm cancels) changes both heads.
+    K_other = make_K_norm(name="rmsnorm", d_K=16)(torch.randn(2, 6, 16))
+    out_other = dec(K_other)
+    assert not torch.allclose(out_other["visual"], out["visual"])
+    assert not torch.allclose(out_other["proprio"], out["proprio"])
+
+
+def test_decoder_gradients_reach_k_and_all_parameters():
+    """Reconstruction loss backpropagates into K, query embeddings, transformer and both output heads."""
+    torch.manual_seed(0)
+    dec = _tiny_decoder()
+    K = torch.randn(2, 6, 16, requires_grad=True)
+
+    out = dec(K)
+    loss = out["visual"].pow(2).mean() + out["proprio"].pow(2).mean()
+    loss.backward()
+
+    assert K.grad is not None and K.grad.abs().sum() > 0
+    assert dec.visual_emb.pos_proj.weight.grad.abs().sum() > 0
+    assert dec.visual_emb.mod_emb.grad.abs().sum() > 0
+    assert dec.proprio_emb.grad.abs().sum() > 0
+    assert dec.transformer.blocks[0].attention.to_q.weight.grad.abs().sum() > 0
+    assert dec.transformer.blocks[0].attention.to_kv.weight.grad.abs().sum() > 0
+    assert dec.visual_head.weight.grad.abs().sum() > 0
+    assert dec.proprio_head.weight.grad.abs().sum() > 0
+
+
+def test_decoder_rejects_invalid_args_and_shapes():
+    """Bad constructor values and wrong-rank inputs raise ValueError loudly."""
+    with pytest.raises(ValueError, match="depth"):
+        _tiny_decoder(depth=0)
+    with pytest.raises(ValueError, match="divisible"):
+        _tiny_decoder(d_dec=18, n_heads=4)
+    with pytest.raises(ValueError, match="square"):
+        _tiny_decoder(n_patches=10)
+    with pytest.raises(ValueError, match="divisible by 4"):
+        _tiny_decoder(d_pos=6)
+
+    dec = _tiny_decoder()
+    K = torch.randn(2, 6, 16)
+    with pytest.raises(ValueError, match="3D K"):
+        dec(K[:, 0])                                               # missing token axis
+    with pytest.raises(ValueError, match="patch_idx"):
+        dec(K, patch_idx=torch.zeros(2, 2, 2, dtype=torch.long))   # 3D patch_idx is invalid
+    with pytest.raises(ValueError, match="batch size"):
+        dec(K, patch_idx=torch.zeros(3, 4, dtype=torch.long))      # batch 3 != K's batch 2
+
+
+def test_kwm_det_wires_decoder_from_config():
+    """KWMDet builds Decoder from KWMDetConfig and keeps decoder weights in trainable_state_dict."""
+    cfg = KWMDetConfig(
+        load_encoder=False, n_K=8, d_K=32, n_patches=16, visual_dim=24, proprio_dim=4,
+        perception=PerceptionConfig(d_obs=32, n_glob=2, n_heads=4, d_pos=8, n_proprio=2),
+        predictor=PredictorConfig(n_A=2, depth=2, n_heads=4),
+        corrector=CorrectorConfig(depth=2, n_heads=4),
+        decoder=DecoderConfig(d_dec=24, depth=2, n_heads=4, d_pos=8),
+    )
+    model = KWMDet(cfg)
+    K = torch.randn(2, cfg.n_K, cfg.d_K)
+    out = model.decoder(K)
+    assert out["visual"].shape == (2, cfg.n_patches, cfg.visual_dim)
+    assert out["proprio"].shape == (2, cfg.proprio_dim)
+    assert any(k.startswith("decoder.") for k in model.trainable_state_dict())
+
+
 # ------------------------------------------------------------------- config
 
 
@@ -341,27 +459,36 @@ def test_kwm_det_from_config_merges_nested_subconfigs_and_validates():
         "perception": {"d_obs": 32, "n_glob": 3, "n_heads": 4, "d_pos": 8},
         "predictor": {"depth": 2, "n_heads": 4},
         "corrector": {"depth": 3, "n_heads": 4},
+        "decoder": {"d_dec": 32, "depth": 1, "n_heads": 4, "d_pos": 8},
     })
     assert isinstance(model.cfg.perception, PerceptionConfig)
     assert isinstance(model.cfg.predictor, PredictorConfig)
     assert isinstance(model.cfg.corrector, CorrectorConfig)
+    assert isinstance(model.cfg.decoder, DecoderConfig)
     # Overridden nested fields take effect while omitted ones keep their dataclass defaults.
     assert len(model.predictor.transformer.blocks) == 2
     assert len(model.corrector.transformer.blocks) == 3
+    assert len(model.decoder.transformer.blocks) == 1
     assert model.cfg.perception.n_proprio == PerceptionConfig().n_proprio
     assert model.cfg.predictor.n_A == PredictorConfig().n_A
     assert model.cfg.corrector.hidden_ratio == CorrectorConfig().hidden_ratio
+    assert model.cfg.decoder.hidden_ratio == DecoderConfig().hidden_ratio
 
     # Separate default configs must not share mutable sub-config instances.
     cfg_a, cfg_b = KWMDetConfig(), KWMDetConfig()
     assert cfg_a.predictor is not cfg_b.predictor
     assert cfg_a.corrector is not cfg_b.corrector
     assert cfg_a.perception is not cfg_b.perception
+    assert cfg_a.decoder is not cfg_b.decoder
 
     # Unknown nested keys, old flat suffixed keys, and wrong types all fail loudly.
     with pytest.raises(ConfigKeyError):
         KWMDet.from_config({"load_encoder": False, "predictor": {"dpeth": 2}})
     with pytest.raises(ConfigKeyError):
+        KWMDet.from_config({"load_encoder": False, "decoder": {"dpeth": 2}})
+    with pytest.raises(ConfigKeyError):
         KWMDet.from_config({"load_encoder": False, "depth_predictor": 2})
     with pytest.raises(ValidationError):
         KWMDet.from_config({"load_encoder": False, "corrector": {"depth": "lots"}})
+    with pytest.raises(ValidationError):
+        KWMDet.from_config({"load_encoder": False, "decoder": {"depth": "lots"}})

@@ -105,7 +105,7 @@ class KWMDet(nn.Module):
             hidden_ratio       = cfg.corrector.hidden_ratio ,
             dropout            = cfg.corrector.dropout ,
         )
-        # Decoder D: reconstructs observation tokens from K
+        # Decoder D: reconstructs visual patch tokens and agent state from K.
         self.decoder = Decoder(
             d_dec        = cfg.decoder.d_dec ,
             depth        = cfg.decoder.depth ,
@@ -113,10 +113,10 @@ class KWMDet(nn.Module):
             d_K          = cfg.d_K ,
             n_patches    = cfg.n_patches ,
             d_pos        = cfg.decoder.d_pos ,
-            d_viz        = cfg.visual_dim , 
-            d_proprio    = cfg.proprio_dim , 
+            d_viz        = cfg.visual_dim ,
+            d_proprio    = cfg.proprio_dim ,
             hidden_ratio = cfg.decoder.hidden_ratio ,
-            dropout      = cfg.decoder.dropout
+            dropout      = cfg.decoder.dropout ,
         )
 
     def configure_perf(self, perf: Any) -> None:
