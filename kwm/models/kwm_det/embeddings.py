@@ -108,6 +108,8 @@ class VisualEmbedding(nn.Module):
         n_viz must equal n_patches: the position tokens (1 , n_patches , d_obs)
         are broadcast over the batch.
         """
+        if x.ndim != 3:                                                                          # fail loudly on accidental (B , 1 , n_patches , d_viz) time slices
+            raise ValueError(f"expected 3D visual input (B, n_patches, d_viz), got shape {tuple(x.shape)}")
         if x.shape[1] != self.n_patches:                                                         # fail loudly instead of broadcasting when n_viz == 1
             raise ValueError(f"expected {self.n_patches} visual tokens, got {x.shape[1]}")
         return self.viz_proj(x) + self.position()                                                # what the patch shows + where it is and that it is visual

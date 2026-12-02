@@ -71,6 +71,8 @@ class PerceptionReadout(nn.Module):
                  n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int):
         """Build both embeddings, the cross-attention and the global queries (see the class docstring for the arguments)."""
         super().__init__()
+        if n_glob < 0:                                                                                          # 0 is allowed (no global queries), negatives are not
+            raise ValueError(f"n_glob must be >= 0; got {n_glob}")
         self.n_glob = n_glob  # global queries, not tied to any knowledge token
 
         self.visual_embedding = VisualEmbedding(n_patches=n_patches , d_obs=d_obs , d_pos=d_pos , d_viz=d_viz)  # (B , n_viz , d_viz) -> (B , n_viz , d_obs)
@@ -83,12 +85,12 @@ class PerceptionReadout(nn.Module):
         self.x_q_glob = nn.Parameter(torch.randn(1 , n_glob , d_K) * .02)  # (1 , n_glob , d_K): small random start, learned
 
     def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False) -> tuple[torch.Tensor , torch.Tensor , torch.Tensor | None]:
-        """(observation , predicted knowledge tokens K̂) -> (z_obs , z_glob , attention weights).
+        """(predicted knowledge tokens K̂ , observation) -> (z_obs , z_glob , attention weights).
 
         Args:
+            K: P's predicted knowledge tokens K̂, (B , n_K , d_K). Each one is a query.
             obs: one frame's observation, ``{"visual": (B , n_viz , d_viz) , "proprio": (B , d_proprio)}``,
                 where "visual" is the encoder's raw patch tokens and n_viz = n_patches.
-            K: P's predicted knowledge tokens K̂, (B , n_K , d_K). Each one is a query.
             return_attn: also return the attention weights, for the entropy
                 diagnostic. Slower: the attention is then computed by hand
                 instead of with F.scaled_dot_product_attention (blocks.py).
@@ -99,6 +101,8 @@ class PerceptionReadout(nn.Module):
             attn: (B , n_heads , n_K + n_glob , n_viz + n_proprio) softmax
                 weights over the observation tokens, or None.
         """
+        if K.ndim != 3:                                     # fail loudly on missing batch or token axis
+            raise ValueError(f"expected 3D K (B, n_K, d_K), got shape {tuple(K.shape)}")
         # Keys and values: both modalities embedded to width d_obs, as one set of tokens.
         o_visual = self.visual_embedding(obs["visual"])     # (B , n_viz , d_viz) -> (B , n_viz , d_obs)
         o_proprio = self.proprio_embedding(obs["proprio"])  # (B , d_proprio) -> (B , n_proprio , d_obs)
