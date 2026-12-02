@@ -50,13 +50,32 @@ Normalization. Actions and proprio are z-scored with fixed Push-T statistics
 Actions are also divided by 100 *before* that (``action_scale``), so in env
 units an action is 100x the stored value.
 
-How the rest of the repo uses it
-================================
-Training uses ``loss``, ``configure_optimizers``, ``train_window`` and
-``trainable_state_dict`` (kwm/train.py, kwm/runs.py). Planning uses
-``rollout`` and ``encode_obs`` (planning.py). ``init_belief``, ``predict``,
-``correct`` and ``decode`` are the step-by-step predict/correct interface of
-the method overview; only the tests call them so far.
+How the code in this file is split
+==================================
+Everything below falls into one of three roles:
+
+1. **DINO-WM paper & checkpoint parity** (ported from ``visual_world_model.py``,
+   specific to DINO-WM): submodule attribute names (``encoder``,
+   ``action_encoder``, ``proprio_encoder``, ``predictor``), token-slice
+   properties (``_visual``, ``_proprio``, ``_action``), encoding/slicing
+   helpers (``encode_obs``, ``encode_act``, ``_tile``, ``encode``,
+   ``separate_emb``, ``replace_actions_from_z``), dynamics/imagination wrappers
+   (``predict_z``, ``_predict_next``, ``rollout``), the teacher-forced MSE
+   inside ``loss``, and the upstream pickled-module loader
+   (``load_released_checkpoint`` + ``_StandIn`` / ``_RemapUnpickler``).
+   ``planning.py`` (``planner=dino_wm_cem``) calls ``encode_obs`` and
+   ``rollout`` directly to reproduce paper numbers.
+2. **Framework contract** (what ``kwm/registry.py``, ``kwm/train.py``,
+   ``kwm/runs.py`` and ``kwm/perf.py`` call on any model): ``build``,
+   ``from_config``, ``loss``, ``configure_optimizers``, ``train_window``, and
+   the optional hooks ``trainable_state_dict`` and ``configure_perf``.
+3. **Belief-planning adapter** (invented for K-WM, *not* in upstream DINO-WM):
+   ``DinoWMBelief``, ``init_belief``, ``predict``, ``correct`` and ``decode``.
+   Upstream DINO-WM has no latent belief or correction step; these methods wrap
+   DINO-WM's sliding frame window as a predict/correct filter (``correct``
+   overwrites the last frame; ``decode`` slices off the last frame) so DINO-WM
+   can plug into K-WM's step-by-step belief-planning and rollout-diagnostic
+   interface. Currently only the tests call them.
 """
 
 from __future__ import annotations
@@ -79,10 +98,13 @@ from .predictor import ViTPredictor
 
 @dataclass
 class DinoWMBelief:
-    """DINO-WM's "belief": the latest frames of 404-dim patch tokens.
+    """Belief-planning adapter (not in upstream DINO-WM): latest frames of 404-dim patch tokens.
 
-    z: (b, t, n_patches, token_dim) with 1 <= t <= history. The action slot of
-    the last frame is filled in by ``predict`` once an action is chosen.
+    Wraps DINO-WM's sliding history window so it can pass through K-WM's
+    step-by-step ``init_belief`` / ``predict`` / ``correct`` / ``decode``
+    interface. ``z`` has shape (b, t, n_patches, token_dim) with
+    1 <= t <= history. The action slot of the last frame is filled in by
+    ``predict`` once an action is chosen.
 
     ``extras`` is unused by DINO-WM; it is a place for a caller to hang extra
     per-belief data without changing the class.
@@ -99,12 +121,23 @@ class DinoWMBelief:
 class DinoWM(nn.Module):
     """DINO-WM: frozen DINOv2 + action/proprio embeddings + frame-causal ViT predictor.
 
-    Step-by-step interface (the method overview's predict/correct loop; used by the tests):
-        init_belief(obs)          encode the first observation(s)
+    Framework contract (called by kwm/registry.py, kwm/train.py, kwm/runs.py, kwm/perf.py)::
+        from_config(cfg)          validate cfg against DinoWMConfig and build
+        loss(batch)               teacher-forced latent MSE (DINO-WM's z_loss)
+        configure_optimizers()    two AdamW optimizers (DINO-WM's setup)
+        train_window()            (history + 1, frameskip) = (4, 5)
+        trainable_state_dict()    optional: drops frozen encoder.* weights
+        configure_perf(perf)      optional: attention backend, fused AdamW, KV cache, compile
+
+    Belief-planning adapter (for K-WM's predict/correct loop; not in upstream DINO-WM)::
+        init_belief(obs)          encode the first observation(s) into a DinoWMBelief
         predict(belief, action)   imagine one model step (5 env steps)
-        correct(belief, obs)      overwrite the prediction with a real observation
-        decode(belief)            features of the last frame, for the planning cost
-        loss(batch)               teacher-forced latent MSE
+        correct(belief, obs)      overwrite the last frame with a real observation
+        decode(belief)            slice off the last frame's features for a planning cost
+
+    DINO-WM parity & ``dino_wm_cem`` planning (ported from visual_world_model.py)::
+        encode_obs, encode_act, encode, separate_emb, replace_actions_from_z,
+        predict_z, rollout
 
     Observations are dicts::
 
@@ -190,8 +223,8 @@ class DinoWM(nn.Module):
             load_released_checkpoint(model, config.checkpoint)  # overwrite the random weights with DINO-WM's
         return model
 
-    # ------------------------------------------------------------------ slices
-    # Index ranges of the three parts of a 404-dim token.
+    # ------------------------------------------- DINO-WM parity: token slices
+    # Index ranges of the three parts of DINO-WM's 404-dim concatenated token.
     # Push-T: visual 0:384, proprio 384:394, action 394:404.
     @property
     def _visual(self) -> slice:
@@ -208,7 +241,7 @@ class DinoWM(nn.Module):
         """Feature indices of the action embedding: the last 10, 394:404."""
         return slice(self.cfg.token_dim - self.cfg.action_emb_dim, self.cfg.token_dim)
 
-    # --------------------------------------------------------------- encoding
+    # ----------------------------------------------- DINO-WM parity: encoding
     def encode_obs(self, obs: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """obs -> {"visual": (b, t, P, 384), "proprio": (b, t, 10)} (visual_world_model.py:124-138).
 
@@ -274,7 +307,7 @@ class DinoWM(nn.Module):
         z[..., self._action] = self._tile(self.encode_act(act))
         return z
 
-    # -------------------------------------------------------------- dynamics
+    # ----------------------------------------------- DINO-WM parity: dynamics
     def predict_z(self, z: torch.Tensor) -> torch.Tensor:
         """Run the predictor on (b, t, P, D) frames; output frame i predicts input frame i + 1."""
         b, t, p, d = z.shape  # batch, frames, patches per frame, token width
@@ -290,7 +323,12 @@ class DinoWM(nn.Module):
         return self.predict_z(z)[:, -1:]
 
     def rollout(self, obs_0: Mapping[str, torch.Tensor], act: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """Open-loop imagination, exactly as visual_world_model.py:289-314.
+        """Open-loop imagination, exactly as visual_world_model.py:289-314 (used by ``planning.py``).
+
+        DINO-WM paper parity: called by ``planner=dino_wm_cem`` (not by
+        kwm/train.py or K-WM's belief-planning interface). Prefix KV caching
+        and final-layer query trimming accelerate this loop without changing
+        its outputs.
 
         obs_0: n starting frames; act: (b, n + h, A) where the first n actions
         belong to the starting frames. Returns features of n + h + 1 frames
@@ -350,9 +388,13 @@ class DinoWM(nn.Module):
         z_obs, _ = self.separate_emb(z)       # drop the action dims, keep visual and proprio
         return z_obs, z
 
-    # ------------------------------------------------- WorldModel interface
+    # ---------------------------------------------- belief-planning adapter
+    # Invented for K-WM, not in upstream DINO-WM and not called by planning.py.
+    # These four methods adapt DINO-WM's sliding frame window into a step-by-step
+    # predict/correct filter so DINO-WM can run inside K-WM's belief planner and
+    # rollout diagnostics.
     def init_belief(self, obs: Mapping[str, torch.Tensor]) -> DinoWMBelief:
-        """Encode 1..history observed frames. Their action slots start at zero.
+        """Belief-planning adapter: encode 1..history observed frames; action slots start at zero.
 
         obs: {"visual": (b, t, ...), "proprio": (b, t, 4)}; frames beyond the
         last ``history`` are dropped. Returns a belief with z (b, t', P, 404).
@@ -367,13 +409,14 @@ class DinoWM(nn.Module):
         return DinoWMBelief(z=z)
 
     def predict(self, belief: DinoWMBelief, action: torch.Tensor) -> DinoWMBelief:
-        """One imagined step. action: (b, frameskip * action_dim), normalized.
+        """Belief-planning adapter: one imagined step. action: (b, frameskip * action_dim), normalized.
 
         Writes the action into the last frame's action slot, runs the
         predictor over the last ``history`` frames, appends the predicted
         frame and keeps the last ``history`` frames. Matches one iteration of
-        ``rollout``; DINO-WM's predictor is deterministic (dropout is off in
-        eval mode), so there is no noise argument.
+        ``rollout`` mathematically (without ``rollout``'s KV cache); DINO-WM's
+        predictor is deterministic (dropout is off in eval mode), so there is
+        no noise argument.
         """
         z = belief.z.clone()                                        # never modify the caller's belief in place
         # action[:, None]: (b, 10) -> (b, 1, 10), a one-frame sequence for the
@@ -385,13 +428,14 @@ class DinoWM(nn.Module):
         return DinoWMBelief(z=z)
 
     def correct(self, belief: DinoWMBelief, obs: Mapping[str, torch.Tensor]) -> DinoWMBelief:
-        """Replace the predicted last frame with the encoded real observation.
+        """Belief-planning adapter: overwrite the predicted last frame with the real observation.
 
         obs holds one frame: {"visual": (b, 1, ...), "proprio": (b, 1, proprio_dim)}.
-        Earlier frames, and their actions, are kept. DINO-WM itself never
-        does this: its MPC restarts from ``init_belief`` on the latest frame
-        each replan (see plan_mpc in planning.py). It is here so DINO-WM can
-        run in a predict/correct filtering loop, e.g. for rollout diagnostics.
+        Earlier frames, and their actions, are kept. DINO-WM has no learned
+        correction model and never does this in its own MPC, which restarts
+        from the single latest frame each replan (see plan_mpc in planning.py).
+        It is here so DINO-WM can run in K-WM's predict/correct filtering loop
+        (carrying up to ``history`` real frames across steps).
         """
         z_obs = self.encode_obs(obs)     # the one real frame: (b, 1, P, 384) and (b, 1, 10)
         z = belief.z.clone()             # keep the caller's belief unchanged
@@ -403,15 +447,18 @@ class DinoWM(nn.Module):
         return DinoWMBelief(z=z)
 
     def decode(self, belief: DinoWMBelief) -> dict[str, torch.Tensor]:
-        """Expected observation features of the last frame: {"visual": (b, P, 384), "proprio": (b, 10)}.
+        """Belief-planning adapter: features of the last frame {"visual": (b, P, 384), "proprio": (b, 10)}.
 
-        For DINO-WM the state *is* in feature space, so decoding is just
-        reading the right slices.
+        For DINO-WM the state *is* already in feature space, so decoding is
+        just reading the right slices (not upstream DINO-WM's pixel VQ-VAE).
         """
         # belief.z[:, -1:] keeps a time axis of size 1 so separate_emb works; [:, 0] drops it.
         z_obs, _ = self.separate_emb(belief.z[:, -1:])
         return {k: v[:, 0] for k, v in z_obs.items()}  # {"visual": (b, P, 384), "proprio": (b, 10)}
 
+    # ---------------------------------------------------- framework contract
+    # Duck-typed training and checkpointing hooks called by kwm/train.py and
+    # kwm/runs.py (alongside from_config, configure_perf, and module-level build).
     def loss(self, batch: Mapping[str, Any]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Teacher-forced latent prediction loss (visual_world_model.py:207-247).
 
@@ -497,8 +544,10 @@ def build(cfg: dict) -> "DinoWM":
 
 
 # ---------------------------------------------------------------------------
-# Loading DINO-WM's released checkpoint
+# Loading DINO-WM's released checkpoint (DINO-WM parity only)
 # ---------------------------------------------------------------------------
+# Everything below exists solely to load upstream DINO-WM's OSF checkpoint;
+# models trained by kwm/train.py save and load plain state dicts via kwm/runs.py.
 # The released checkpoints (checkpoints/outputs/pusht/checkpoints/model_latest.pth
 # on OSF, https://osf.io/bmw48) are not state dicts. train.py:176-188 saves
 # whole pickled modules: {"epoch", "predictor", "decoder", "action_encoder",

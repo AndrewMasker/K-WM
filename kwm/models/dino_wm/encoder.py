@@ -1,9 +1,11 @@
 """The frozen DINOv2 ViT-S/14 patch encoder, with DINO-WM's exact image pipeline.
 
-Follows gaoyuezhou/dino_wm@0a9492f: models/dino.py (the encoder),
-datasets/img_transforms.py (the dataset transform) and
-models/visual_world_model.py:57-63 (the extra resize before the encoder).
-MIT licence, see LICENSE_DINO_WM.
+DINO-WM paper and checkpoint parity: follows gaoyuezhou/dino_wm@0a9492f,
+models/dino.py (the encoder), datasets/img_transforms.py (the dataset
+transform) and models/visual_world_model.py:57-63 (the extra resize before the
+encoder). MIT licence, see LICENSE_DINO_WM. Nothing in this file is part of
+the framework contract; another model can reuse ``DinoV2Encoder`` for the same
+196-patch cache or supply its own encoder.
 
 The image pipeline has a detail that is easy to miss
 ---------------------------------------------------

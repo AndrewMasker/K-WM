@@ -1,11 +1,20 @@
-"""DINO-WM's planner: CEM over action sequences inside receding-horizon MPC.
+"""DINO-WM's paper-parity planner: CEM over action sequences inside receding-horizon MPC.
 
 Ported from gaoyuezhou/dino_wm@0a9492f: planning/cem.py, planning/mpc.py and
 planning/objectives.py (MIT licence, see LICENSE_DINO_WM). Settings are those
 of conf/plan_pusht.yaml.
 
-This is deliberately DINO-WM-specific and kept next to the model, so the
-baseline can be reproduced exactly.
+This entire module is DINO-WM paper parity, kept next to the model so the
+baseline's published numbers can be reproduced directly. It drives
+``model.encode_obs`` and ``model.rollout`` and restarts MPC from the single
+latest observation on every replan; it does *not* use the step-by-step
+``init_belief`` / ``predict`` / ``correct`` / ``decode`` belief-planning
+adapter in model.py.
+
+Added by this repo without changing DINO-WM's maths: ``_score_batched`` /
+``batch_goals`` and ``rollout_batch_size`` (GPU batching with identical
+per-goal RNG draws), the ``progress`` callback, recording ``plans`` for saved
+episodes, and the ``PlanningEnv`` protocol.
 
 Things worth knowing about DINO-WM's CEM
 ----------------------------------------

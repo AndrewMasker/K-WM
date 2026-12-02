@@ -1,4 +1,4 @@
-"""Action and proprio embeddings for DINO-WM.
+"""Action and proprio embeddings for DINO-WM (paper and checkpoint parity).
 
 Ported from gaoyuezhou/dino_wm@0a9492f, models/proprio.py (MIT licence, see
 LICENSE_DINO_WM). DINO-WM uses the same class for both the action encoder and
@@ -7,8 +7,9 @@ conf/proprio_encoder/proprio.yaml).
 
 With ``tubelet_size = 1`` the Conv1d is just a linear layer applied to each
 time step independently: a (b, t, in_chans) input becomes (b, t, emb_dim).
-It stays a Conv1d so that the checkpoint's ``patch_embed.weight`` of shape
-(emb_dim, in_chans, 1) loads unchanged.
+This module exists only for DINO-WM parity: it stays a Conv1d named
+``patch_embed`` so the released checkpoint's ``patch_embed.weight`` of shape
+(emb_dim, in_chans, 1) loads unchanged with ``strict=True``.
 
 Push-T sizes:
 - action encoder: in_chans = 2 * frameskip = 10 (five 2-D pusher deltas
