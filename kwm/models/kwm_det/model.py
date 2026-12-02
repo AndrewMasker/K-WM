@@ -128,6 +128,7 @@ class KWMDet(nn.Module):
             # (and perception_readout stays uncompiled so toggling return_attn avoids recompiles).
             self.predictor.transformer.compile(mode=perf.compile_mode)
             self.corrector.transformer.compile(mode=perf.compile_mode)
+            self.decoder.transformer.compile(mode=perf.compile_mode)
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "KWMDet":

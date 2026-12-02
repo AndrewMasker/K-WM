@@ -56,7 +56,7 @@ class CorrectorConfig:
 class DecoderConfig:
     """Decoder model D config values (decoder.py)"""
 
-    d_dec: int = 384                    # dimension of decoder tokens
+    d_dec: int = 256                    # dimension of decoder tokens
     depth: int = 2                      # depth of decoder transformer
     n_heads: int = 8                    # number of heads for decoder transformer
     d_pos: int = 64                     # dimension of the positional embedding
@@ -90,6 +90,7 @@ class KWMDetConfig:
     perception: PerceptionConfig = field(default_factory=PerceptionConfig)
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
     corrector: CorrectorConfig = field(default_factory=CorrectorConfig)
+    decoder: DecoderConfig = field(default_factory=DecoderConfig)
 
     # Optimizers (read by configure_optimizers)
     predictor_lr: float = 5e-4
