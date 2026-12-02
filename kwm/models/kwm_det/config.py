@@ -52,6 +52,17 @@ class CorrectorConfig:
     hidden_ratio: float = 4.0           # MLP expansion factor inside the corrector's transformer
     dropout: float = 0.0                # dropout for the corrector during training
 
+@dataclass
+class DecoderConfig:
+    """Decoder model D config values (decoder.py)"""
+
+    d_dec: int = 384                    # dimension of decoder tokens
+    depth: int = 2                      # depth of decoder transformer
+    n_heads: int = 8                    # number of heads for decoder transformer
+    d_pos: int = 64                     # dimension of the positional embedding
+    hidden_ratio: float = 4.0           # hidden ratio for the transformer MLPs
+    dropout: float = 0.0                # droput for the transformer
+
 
 @dataclass
 class KWMDetConfig:

@@ -12,6 +12,7 @@ from .config import KWMDetConfig
 from .encoder import DinoV2Encoder
 from .predictor import Predictor
 from .corrector import Corrector
+from .decoder import Decoder
 
 @dataclass
 class KWMDetBelief:
@@ -103,6 +104,19 @@ class KWMDet(nn.Module):
             norm               = cfg.K_norm ,
             hidden_ratio       = cfg.corrector.hidden_ratio ,
             dropout            = cfg.corrector.dropout ,
+        )
+        # Decoder D: reconstructs observation tokens from K
+        self.decoder = Decoder(
+            d_dec        = cfg.decoder.d_dec ,
+            depth        = cfg.decoder.depth ,
+            n_heads      = cfg.decoder.n_heads ,
+            d_K          = cfg.d_K ,
+            n_patches    = cfg.n_patches ,
+            d_pos        = cfg.decoder.d_pos ,
+            d_viz        = cfg.visual_dim , 
+            d_proprio    = cfg.proprio_dim , 
+            hidden_ratio = cfg.decoder.hidden_ratio ,
+            dropout      = cfg.decoder.dropout
         )
 
     def configure_perf(self, perf: Any) -> None:
