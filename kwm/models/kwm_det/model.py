@@ -174,7 +174,7 @@ class KWMDet(nn.Module):
         b, 1, P, 384), which are used as they are.
         """
         if (obs["visual"].shape[1] != 1) or (obs["proprio"].shape[1] != 1):
-            raise ValueError(f"_encode_single_obs must be given obs with time dimension 1; got visual: {obs["visual"].shape[1]} and proprio: {obs["proprio"].shape[1]}")
+            raise ValueError(f"_encode_single_obs must be given obs with time dimension 1; got visual: {obs['visual'].shape[1]} and proprio: {obs['proprio'].shape[1]}")
         obs = self.encode_obs(obs)
         return {k: torch.squeeze(v , dim=1) for k , v in obs.items()}
 
@@ -195,7 +195,7 @@ class KWMDet(nn.Module):
 
     def correct(self , belief: KWMDetBelief , obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
         obs = self._encode_single_obs(obs)
-        K = self.corrector(K=belief.K , obs=obs)
+        K , _ , _ = self.corrector(K=belief.K , obs=obs)
         return KWMDetBelief(K=K)
 
     def decode(self , belief: KWMDetBelief) -> dict[str, torch.Tensor]:
@@ -223,19 +223,21 @@ class KWMDet(nn.Module):
         obs = self.encode_obs(obs)
 
         # Stage 1: Closed-loop filtering pass (predict -> correct)
-        K = self.init_belief(obs)
+        K = self.init_belief(self.extract_obs(obs=obs , at=0))
 
         Ks = [K] # Will be a T long list of (B , n_K , d_K) Tensors
         K_hats = [] # Will be a T - 1 long list of (B , n_K , d_K) Tensors
 
         for i in range(T - 1):
             K_hat = self.predictor(K=K , a=action[: , i , :])
-            K , _ , _ = self.corrector(K=K , obs={k: torch.squeeze(v[: , i + 1] , dim=1) for k, v in obs.items()})
+            K , _ , _ = self.corrector(K=K_hat , obs=self.extract_obs(obs=obs , at=i+1))
             Ks.append(K)
             K_hats.append(K_hat)
 
         # Stage 2: Open-loop 
-        
+
+    def extract_obs(obs: Mapping[str, torch.Tensor] , at: int) -> Mapping[str, torch.Tensor]:
+        return {k: v[: , at] for k, v in obs.items()}
 
     def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:
         T = action.shape[1]
@@ -244,6 +246,16 @@ class KWMDet(nn.Module):
             K = self.predictor(K=K , a=action[: , i , :])
             K_hats.append(K)
         return K_hats
+
+    def trainable_state_dict(self) -> dict[str, torch.Tensor]:
+        """State dict without the frozen encoder, which is reloaded from torch.hub.
+
+        kwm/runs.py saves this instead of the full state dict, so run
+        checkpoints do not carry a copy of DINOv2's roughly 21M frozen parameters.
+        """
+        # state_dict() keys look like "predictor.transformer.layers.0.0.to_qkv.weight";
+        # everything under "encoder." is DINOv2.
+        return {k: v for k, v in self.state_dict().items() if not k.startswith("encoder.")}
 
 
 
