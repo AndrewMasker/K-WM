@@ -7,6 +7,7 @@ so fields do not need per-module suffixes:
 - ``PerceptionConfig``: ``cfg.perception`` (perception.py, embeddings.py)
 - ``PredictorConfig``:  ``cfg.predictor``  (predictor.py)
 - ``CorrectorConfig``:  ``cfg.corrector``  (corrector.py)
+- ``DecoderConfig``:    ``cfg.decoder``    (decoder.py)
 
 Hydra and ``KWMDet.from_config(...)`` merge nested dicts and dotted overrides
 (e.g. ``model.predictor.depth=4``, ``model.corrector.n_heads=4``) onto
@@ -52,16 +53,17 @@ class CorrectorConfig:
     hidden_ratio: float = 4.0           # MLP expansion factor inside the corrector's transformer
     dropout: float = 0.0                # dropout for the corrector during training
 
+
 @dataclass
 class DecoderConfig:
-    """Decoder model D config values (decoder.py)"""
+    """Observation decoder D (decoder.py)."""
 
-    d_dec: int = 256                    # dimension of decoder tokens
-    depth: int = 2                      # depth of decoder transformer
-    n_heads: int = 8                    # number of heads for decoder transformer
-    d_pos: int = 64                     # dimension of the positional embedding
-    hidden_ratio: float = 4.0           # hidden ratio for the transformer MLPs
-    dropout: float = 0.0                # droput for the transformer
+    d_dec: int = 256                    # query token width inside the decoder; must be divisible by n_heads
+    depth: int = 2                      # depth of the decoder's cross-attention transformer
+    n_heads: int = 8                    # attention heads for the decoder; must divide d_dec
+    d_pos: int = 64                     # width of the visual sin-cos position code; must be divisible by 4
+    hidden_ratio: float = 4.0           # MLP expansion factor inside the decoder's transformer
+    dropout: float = 0.0                # dropout for the decoder during training
 
 
 @dataclass
@@ -72,7 +74,7 @@ class KWMDetConfig:
     name: str = "kwm_det"               # the package kwm/registry.py imports (kwm/models/kwm_det/)
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
-    # Knowledge state K (shared across perception, predictor and corrector)
+    # Knowledge state K (shared across perception, predictor, corrector and decoder)
     n_K: int = 32                       # number of knowledge tokens in K
     d_K: int = 256                      # width of each knowledge token (divisible by perception/predictor/corrector n_heads)
     K_norm: str = "rmsnorm"             # idempotent norm on updated K: layernorm | rmsnorm | sphericalnorm

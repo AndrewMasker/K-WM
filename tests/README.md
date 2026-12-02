@@ -8,7 +8,7 @@ Offline CPU test suite (`uv run pytest`) requiring zero network downloads.
 | --- | --- |
 | [conftest.py](conftest.py) | Shared pytest fixtures: `FakeDino` / `fake_dino` (replaces `torch.hub.load` with a tiny patch-averaging stand-in) and `make_fake_pusht` / `fake_pusht` (renders a small `pusht_noise`-layout dataset with the real `PushTEnv`) |
 | [test_dino_wm.py](test_dino_wm.py) | Unit tests for `kwm.models.dino_wm`: shapes, causal masking, fused vs. explicit attention equivalence, step-by-step belief methods vs. `rollout`, teacher-forced loss, CEM/MPC planning, and released checkpoint unpickling |
-| [test_kwm_det.py](test_kwm_det.py) | Unit tests for `kwm.models.kwm_det`: idempotent K norms, zero-init identity, permutation equivariance, gradient flow, attention readout, shape validation, and `KWMDet` predictor/corrector wiring |
+| [test_kwm_det.py](test_kwm_det.py) | Unit tests for `kwm.models.kwm_det`: idempotent K norms, zero-init identity, permutation equivariance/invariance, patch subsampling, gradient flow, attention readout, shape validation, and `KWMDet` predictor/corrector/decoder wiring |
 | [test_pipeline.py](test_pipeline.py) | End-to-end tests composing real Hydra configs (`compose_cfg`, `TINY_MODEL`, `TINY_CEM`) across Push-T env, datasets, token cache, training, checkpoint resume, `eval` with `run=` overrides, `plan` suite, `viz` suite, finding models and suites by name (`kwm/registry.py`), and episode replay |
 | [test_download.py](test_download.py) | Tests for `kwm.download` against a local in-process HTTP server (`FakeOSF`) mocking OSF's paginated JSON API and resumable zip/file downloads |
 | [test_progress.py](test_progress.py) | Tests for console formatting, throttling, `stage()` timing, and `PlanReporter` output |
