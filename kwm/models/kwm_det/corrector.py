@@ -4,7 +4,6 @@ import torch
 from torch import nn
 
 from .blocks import Transformer
-from .embeddings import Vec2TokensEmbedding
 from .norms import make_K_norm
 from .perception import PerceptionReadout
 
@@ -28,28 +27,34 @@ class Corrector(nn.Module):
             d_proprio = d_proprio ,
         )
         self.transformer = Transformer(dim=d_K , depth=depth , n_heads=n_heads_corrector , 
-                                       norm=norm , hidden_ratio=hidden_ratio_corrector , dropout=dropout)
+                                       hidden_ratio=hidden_ratio_corrector , dropout=dropout)
 
         self.pair_proj = nn.Linear(2* d_K , d_K)
 
-        self.glob_emb = nn.Parameter(torch.rand(1 , n_glob , d_K) * 0.02)
+        self.glob_emb = nn.Parameter(torch.randn(1 , n_glob , d_K) * 0.02)
 
         self.out_proj = nn.Linear(d_K , d_K)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-        self.norm = make_K_norm(norm)
+        self.norm = make_K_norm(norm , d_K)
 
-    def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False) -> tuple[torch.Tensor , dict[str , torch.Tensor | None]]:
-        z_obs , z_glob , attn = self.perception_readout(obs , K , return_attn)
+    def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False) -> tuple[torch.Tensor , torch.Tensor , dict[str , torch.Tensor | None]]:
+        if K.ndim != 3:
+            raise ValueError(f"K must be 3 dimensional. Got K with shape {K.shape!r}")
+        
+        z_obs , z_glob , attn = self.perception_readout(K , obs , return_attn)
+
         K_tokens = self.pair_proj(torch.cat([K , z_obs] , dim=-1))
         glob_tokens = z_glob + self.glob_emb
-        x = torch.cat([K_tokens , glob_tokens] , dim=1)
-        x = self.transformer(x)
-        x = self.out_proj(x)
-        delta_K = x.split([K.shape[1] , self.n_glob])
+
+        x = self.transformer(torch.cat([K_tokens , glob_tokens] , dim=1))
+
+        delta_K , _ = x.split([K.shape[1] , self.n_glob] , dim=1)
+        delta_K = self.out_proj(delta_K)
+
         K = self.norm(K + delta_K)
 
         z = {"z_obs": z_obs , "z_glob": z_glob , "attn": attn}
-        
-        return K , z
+
+        return K , delta_K , z

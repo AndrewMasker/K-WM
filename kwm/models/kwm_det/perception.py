@@ -82,7 +82,7 @@ class PerceptionReadout(nn.Module):
 
         self.x_q_glob = nn.Parameter(torch.randn(1 , n_glob , d_K) * .02)  # (1 , n_glob , d_K): small random start, learned
 
-    def forward(self , obs: dict , K: torch.Tensor , return_attn: bool = False) -> tuple[torch.Tensor , torch.Tensor , torch.Tensor | None]:
+    def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False) -> tuple[torch.Tensor , torch.Tensor , torch.Tensor | None]:
         """(observation , predicted knowledge tokens K̂) -> (z_obs , z_glob , attention weights).
 
         Args:
