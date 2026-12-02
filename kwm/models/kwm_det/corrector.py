@@ -82,6 +82,7 @@ class Corrector(nn.Module):
             d_viz     = d_viz ,
             n_proprio = n_proprio ,
             d_proprio = d_proprio ,
+            norm      = norm
         )
 
         # Stage 2 (Correct): fuse each (k̂^i , z_obs^i) pair, append global tokens, and mix via self-attention.

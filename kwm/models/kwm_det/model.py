@@ -220,23 +220,47 @@ class KWMDet(nn.Module):
         action = batch["action"]
         mask = batch["mask"]
 
-        obs = self.encode_obs(obs)
-
         # Stage 1: Closed-loop filtering pass (predict -> correct)
-        K = self.init_belief(self.extract_obs(obs=obs , at=0))
+        K = self.init_belief(self.extract_obs(obs=obs , at=0)).K
+
+        obs = self.encode_obs(obs)
 
         Ks = [K] # Will be a T long list of (B , n_K , d_K) Tensors
         K_hats = [] # Will be a T - 1 long list of (B , n_K , d_K) Tensors
+        z_obs = []
 
         for i in range(T - 1):
-            K_hat = self.predictor(K=K , a=action[: , i , :])
-            K , _ , _ = self.corrector(K=K_hat , obs=self.extract_obs(obs=obs , at=i+1))
+            K_hat = self.predictor(K=K , a=action[: , i])
+            K , _ , z = self.corrector(K=K_hat , obs=self.extract_obs(obs=obs , at=i+1))
             Ks.append(K)
             K_hats.append(K_hat)
+            z_obs.append(z["z_obs"])
+
+        Ks = torch.stack(Ks , dim=1) # (B , T , n_K , d_K)
+        K_hats = torch.stack(Ks , dim=1)
+
+        # L_viz and L_prop
+        pred = self.decoder(K=Ks)
+        L_viz = F.mse_loss(pred["visual"] , obs["visual"])
+        L_proprio = F.mse_loss(pred["proprio"] , obs["proprio"])
+
+        # L_dyn and L_rep
+        def token_dist(a , b):
+            return (a - b).pow(2).mean(dim=(-2 , -1))
+        d_dyn = token_dist(K_hats , Ks[: , 1:].detach())
+        d_rep = token_dist(K_hats.detatch() , Ks[: , 1:])
+        L_dyn = d_dyn.clamp(min=self.cfg.tau).mean()
+        L_rep = d_rep.clamp(min=self.cfg.tau).mean()
+
+        # L_var
+        def var_floor(x , gamma):
+            return F.relu(gamma - (x.var(dim=0) + 1e-4).sqrt()).mean()
+        L_var
+
 
         # Stage 2: Open-loop 
 
-    def extract_obs(obs: Mapping[str, torch.Tensor] , at: int) -> Mapping[str, torch.Tensor]:
+    def extract_obs(self , obs: Mapping[str, torch.Tensor] , at: int) -> Mapping[str, torch.Tensor]:
         return {k: v[: , at] for k, v in obs.items()}
 
     def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:

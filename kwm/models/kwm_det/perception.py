@@ -38,6 +38,7 @@ from torch import nn
 
 from .blocks import MultiHeadAttention
 from .embeddings import VisualEmbedding , Vec2TokensEmbedding
+from .norms import make_K_norm
 
 
 class PerceptionReadout(nn.Module):
@@ -68,7 +69,7 @@ class PerceptionReadout(nn.Module):
     """
 
     def __init__(self , * , d_obs: int , n_glob: int , d_K: int , n_heads: int ,
-                 n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int):
+                 n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int , norm: str):
         """Build both embeddings, the cross-attention and the global queries (see the class docstring for the arguments)."""
         super().__init__()
         if n_glob < 0:                                                                                          # 0 is allowed (no global queries), negatives are not
@@ -81,8 +82,10 @@ class PerceptionReadout(nn.Module):
         # Queries of width d_K attend over keys and values of width d_obs, and
         # the output comes back at width d_K, one row per query.
         self.attention = MultiHeadAttention(d_x_q=d_K , d_x_kv=d_obs , dim=d_K , n_heads=n_heads)
+        self.z_norm = make_K_norm(norm=norm , d_K=d_K)
 
         self.x_q_glob = nn.Parameter(torch.randn(1 , n_glob , d_K) * .02)  # (1 , n_glob , d_K): small random start, learned
+
 
     def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False) -> tuple[torch.Tensor , torch.Tensor , torch.Tensor | None]:
         """(predicted knowledge tokens K̂ , observation) -> (z_obs , z_glob , attention weights).
@@ -117,4 +120,4 @@ class PerceptionReadout(nn.Module):
         z , attn = self.attention(x_q , x_kv , return_attn)           # (B , n_K + n_glob , d_K), and the weights or None
         z_obs , z_glob = z.split([K.shape[1] , self.n_glob] , dim=1)  # first n_K rows pair with K's tokens, the rest are global
 
-        return z_obs , z_glob , attn
+        return self.z_norm(z_obs) , self.z_norm(z_glob) , attn
