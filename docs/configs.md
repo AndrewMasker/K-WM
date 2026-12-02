@@ -6,6 +6,7 @@ The central rule is **single source of truth**: every setting, its type, and its
 
 - Top-level, data, env, and suite dataclasses: [`kwm/config/schema.py`](../kwm/config/schema.py)
 - DINO-WM model and CEM planner dataclasses: [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py)
+- Deterministic K-WM model dataclasses (nested sub-configs; not yet registered in `schema.py`): [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py)
 - YAML entry points and config groups: [`configs/`](../configs/README.md)
 
 ---

@@ -6,37 +6,42 @@ D is the grounding decoder: it must recover the frozen observation tokens O from
 
 For each target observation token, D builds a query from that token's position and modality embedding, attends over the N_k knowledge tokens, and predicts the token's target features.
 
+In deterministic K-WM (`Decoder` in [`kwm/models/kwm_det/decoder.py`](../../kwm/models/kwm_det/decoder.py), configured by `DecoderConfig` in [`kwm/models/kwm_det/config.py`](../../kwm/models/kwm_det/config.py)), D decodes **both visual patches and proprioception** through one shared cross-attention transformer trunk with separate per-modality linear output heads:
+
 | | Shape | Notes |
 | --- | --- | --- |
-| In: K | N_k × d | The folded state F(K̂, Q, S): with C's sample in training, with P's in imagination (planning, L_roll) |
-| In: target positions | M query positions | A subset of the 196 patches per step (14×14 for DINOv2 at 196×196) |
-| Out | M × p | p = PCA size, 64–128 |
+| In: K | N_k × d_K | Corrected state Kₜ₊₁ in deterministic K-WM, or folded state F(K̂, Q, S) in stochastic K-WM (with P's own rollout in imagination) |
+| In: `patch_idx` (optional) | `None`, 1D `(M,)`, or 2D `(B, M)` | Indices into the 196 visual patches (14×14 for DINOv2 at 196×196); `None` decodes all patches |
+| Out: `"visual"` | n_vis × d_viz | Full frozen feature width (`visual_dim`, 384 for DINOv2 ViT-S/14) in `kwm_det`; PCA width `p` (64–128) is a variant |
+| Out: `"proprio"` | d_proprio | Single-frame agent state (position and velocity on Push-T), read by one learned content query `proprio_emb` |
 
-A few cross-attention blocks from queries to K, then an MLP. Queries do not attend to each other, so the cost is linear in M and any subset of positions can be decoded.
+Visual queries come from D's own `PatchPositionEmbedding` (separate from R's, at width `decoder.d_dec`) and are concatenated with `proprio_emb` (`(1, 1, d_dec)`). A pre-norm cross-attention `Transformer` (`decoder.depth` blocks of cross-attention into `x_kv = K` + GELU MLP, followed by a final LayerNorm; `decoder.d_dec` may differ from `d_K`) runs with **no self-attention among queries**, so visual and proprio queries never interfere, cost is linear in `n_vis`, and subsampled decodes via `patch_idx` match full decodes identically. Separate linear heads (`visual_head`, `proprio_head`) project to each modality's output space.
 
 ### Target
 
+In `kwm_det`, `Decoder.visual_head` predicts full `visual_dim` (384) features directly (no PCA layer in `Decoder`), and `loss(batch)` / target preprocessing is not yet wired in `model.py`. The planned target-shaping pipeline (with PCA as a variant/potential change if full-dim reconstruction wastes capacity):
+
 1. Take the cached raw patch tokens Oₜ₊₁.
-2. LayerNorm each token with no learned parameters.
-3. Project with the fixed PCA basis.
+2. Optionally LayerNorm each token with no learned parameters (so an untrained MSE loss starts near 1 per element, matching the scale the KL/distance weights assume).
+3. **Variant:** project with a fixed per-dataset PCA basis (64–128 components fitted on the training split), shrinking `visual_head`'s output width accordingly.
 4. Stop-gradient (nothing upstream is trainable, but say it anyway).
 
-Loss is MSE per element. With the LayerNorm, an untrained model starts near 1 per element, which is what the KL weights are set against.
+Loss is MSE per element.
 
 ### Which patches per step
 
-M patches per step, half sampled uniformly and half sampled in proportion to how much each patch changed since the last frame (L2 of the normalized features). The uniform half keeps static but relevant content, like the goal region, answerable. In reserve: average 2×2 neighboring patches to go from 196 (14×14) to 49 targets (or 256 to 64 for a 16×16 encoder).
+`Decoder.forward` accepts `patch_idx` as `None` (all patches), 1D `(M,)` (one shared subset across the batch, e.g. planning cost), or 2D `(B, M)` (a different subset per example). In training, the plan is M patches per step, half sampled uniformly and half sampled in proportion to how much each patch changed since the last frame (L2 of the normalized features). The uniform half keeps static but relevant content, like the goal region, answerable. In reserve: average 2×2 neighboring patches to go from 196 (14×14) to 49 targets (or 256 to 64 for a 16×16 encoder).
 
 ### Uses
 
 | Use | Input state | Target |
 | --- | --- | --- |
-| L_rec | Kₜ₊₁ = F(K̂, Q, S), S drawn from C's π | Oₜ₊₁ |
-| L_roll | Each of N imagined rollouts | Real future observations; only the closest rollout counts |
-| Planning cost | Final imagined state | Goal frame's tokens, prepared the same way, 64 patches |
-| Diagnostics | Imagined states; one K̂ folded with several samples (fold sensitivity) | Real observations, by horizon; each other |
+| L_rec / L_prop | Kₜ₊₁ (corrected in `kwm_det`, or F(K̂, Q, S) with S ~ π in stochastic K-WM) | Oₜ₊₁ (`"visual"` at `patch_idx` and `"proprio"`) |
+| L_roll | Imagined rollout(s) (one in `kwm_det`, best of N in stochastic K-WM) | Real future observations |
+| Planning cost | Final imagined state | Goal frame's visual tokens (all 196 patches for DINO-WM parity, or a fixed 1D `patch_idx` subset), plus optionally goal proprioception |
+| Diagnostics | Imagined states; one K̂ folded with several samples (fold sensitivity in stochastic K-WM) | Real observations, by horizon; each other |
 
-The planning cost uses the same normalization and PCA as the training target, so the goal is compared in the space D was trained to predict.
+The planning cost uses the same target preprocessing (normalization and, if enabled, PCA) as training, so the goal is compared in the space D was trained to predict.
 
 ## Readout heads
 
@@ -44,25 +49,27 @@ A readout head holds one or more learned queries, attends over K, and regresses 
 
 | Head | Target | Trains K? |
 | --- | --- | --- |
-| Proprioception (L_prop) | Pusher position (Push-T agent state) | Yes |
+| Proprioception (L_prop) | Agent state (position and velocity on Push-T). Implemented inside `Decoder` via `proprio_emb` + `proprio_head` in `kwm_det`; a standalone `ReadoutHead` is a variant | Yes |
 | Probes | T-block pose, pusher pose | No: stop-gradient on K, linear head, for diagnostics only |
 | Goal head (later) | Steps to goal | Open |
 
-D and the heads read only K. They never see K̂, Q, S or the probabilities, so what they decode is what the fold actually wrote.
+D and the heads read only K. They never see K̂, Q, S or the probabilities, so what they decode is what C (or F) actually wrote.
 
 Probes must be trained under stop-gradient, or they become another grounding loss and stop measuring what K holds on its own.
 
 ## Interface
 
 ```python
-class ObsDecoder(nn.Module):
-    def forward(self, k_tokens, positions, modality) -> Tensor:  # (B, M, p)
+class Decoder(nn.Module):                 # kwm/models/kwm_det/decoder.py
+    def forward(self, K: Tensor, patch_idx: Tensor | None = None) -> dict[str, Tensor]:
+        """Returns {"visual": (B, n_vis, d_viz), "proprio": (B, d_proprio)}."""
 
-class ReadoutHead(nn.Module):
+class ReadoutHead(nn.Module):             # standalone variant / probes / future goal head
     def forward(self, k_tokens) -> Tensor:  # (B, out_dim)
 ```
 
 ## Open questions
 
-- PCA size (64 vs 128) and whether 2×2 pooling is needed.
+- Full `visual_dim` targets vs. fixed PCA (64 vs. 128), and whether 2×2 pooling is needed.
+- Shared cross-attention trunk for proprioception (current `kwm_det` implementation) vs. a standalone proprioception readout head.
 - Scale of L_prop relative to L_rec.
