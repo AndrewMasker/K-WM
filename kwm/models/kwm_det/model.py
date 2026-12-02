@@ -166,7 +166,7 @@ class KWMDet(nn.Module):
         # Proprio (b, t, 4) -> (b, t, 10). This embedding is *trained*, unlike the visual part.
         return {"visual": visual, "proprio": obs["proprio"]}
 
-    def _encode_single_obs(self , obs: Mapping[str: torch.Tensor]) -> dict[str: torch.Tensor]:
+    def _encode_single_obs(self , obs: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """obs -> {"visual": (b, 1, n_patches, visual_dim), "proprio": (b, 1, model_action_dim)}.
 
         ``obs["visual"]`` may be images (5 dims: b, 1, 3, H, W), which go
@@ -181,7 +181,7 @@ class KWMDet(nn.Module):
     # ---------------------------------------------- belief-planning adapter
     # Invented for K-WM. These four methods make a step-by-step predict/correct 
     # filter for K-WM's belief planner and rollout diagnostics.
-    def init_belief(self , obs: Mapping[str: torch.Tensor]) -> KWMDetBelief:
+    def init_belief(self , obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
         obs = self._encode_single_obs(obs)
         B = obs["visual"].shape[0]
         K = torch.randn(B , self.cfg.n_K , self.cfg.d_K)
@@ -193,18 +193,59 @@ class KWMDet(nn.Module):
         K_hat = self.predictor(K=belief.K , a=action)
         return KWMDetBelief(K=K_hat)
 
-    def correct(self , belief: KWMDetBelief , obs: Mapping[str: torch.Tensor]) -> KWMDetBelief:
+    def correct(self , belief: KWMDetBelief , obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
         obs = self._encode_single_obs(obs)
         K = self.corrector(K=belief.K , obs=obs)
         return KWMDetBelief(K=K)
 
-    def decode(self , belief: KWMDetBelief) -> dict[str: torch.Tensor]:
+    def decode(self , belief: KWMDetBelief) -> dict[str, torch.Tensor]:
         return self.decoder(K=belief.K)
 
     # ---------------------------------------------------- framework contract
     # Duck-typed training and checkpointing hooks called by kwm/train.py and
     # kwm/runs.py (alongside from_config, configure_perf, and module-level build).
-    # def loss
+    def loss(self , batch: Mapping[str, Any]) -> tuple[torch.Tensor , dict[str, Any]]:
+        """The loss for kwm-det.
+
+        batch: {"obs": {"visual", "proprio"} with T frames,
+                "action": (b, T, frameskip * action_dim),
+                "mask": (b , T)} boolean mask of where the observations and actions are valid.
+        T is the number of model steps in a rollout. It is padded to the longest in the batch/dataset
+
+        Returns (loss, components) with DINO-WM's names: z_loss, z_visual_loss and z_proprio_loss.
+        """
+        T = batch["obs"]["visual"].shape[1]
+
+        obs = batch["obs"]
+        action = batch["action"]
+        mask = batch["mask"]
+
+        obs = self.encode_obs(obs)
+
+        # Stage 1: Closed-loop filtering pass (predict -> correct)
+        K = self.init_belief(obs)
+
+        Ks = [K] # Will be a T long list of (B , n_K , d_K) Tensors
+        K_hats = [] # Will be a T - 1 long list of (B , n_K , d_K) Tensors
+
+        for i in range(T - 1):
+            K_hat = self.predictor(K=K , a=action[: , i , :])
+            K , _ , _ = self.corrector(K=K , obs={k: torch.squeeze(v[: , i + 1] , dim=1) for k, v in obs.items()})
+            Ks.append(K)
+            K_hats.append(K_hat)
+
+        # Stage 2: Open-loop 
+        
+
+    def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:
+        T = action.shape[1]
+        K_hats = []
+        for i in range(T):
+            K = self.predictor(K=K , a=action[: , i , :])
+            K_hats.append(K)
+        return K_hats
+
+
 
 def build(cfg: dict) -> "KWMDet":
     """``model=kwm_det`` -> KWMDet: what kwm/registry.py calls for this package (exported in ``__init__.py``)."""
