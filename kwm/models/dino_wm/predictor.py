@@ -1,9 +1,11 @@
-"""DINO-WM's ViT predictor with a frame-causal attention mask.
+"""DINO-WM's ViT predictor with a frame-causal attention mask (paper and checkpoint parity).
 
 Ported from gaoyuezhou/dino_wm@0a9492f, models/vit.py (MIT licence, see
 LICENSE_DINO_WM in this folder), which itself adapts lucidrains/vit-pytorch.
-Module and parameter names are kept identical to the original so that the
-released checkpoint's weights load with ``load_state_dict(strict=True)``.
+The entire ViT architecture and its module/parameter names exist for DINO-WM
+parity so that the released checkpoint's weights load with
+``load_state_dict(strict=True)``. Nothing in this file is part of the
+framework contract or the belief-planning interface.
 
 What the predictor sees
 -----------------------
@@ -26,6 +28,10 @@ Changes from the original, none of which change the maths:
 - The mask is passed in explicitly instead of through module-level globals.
 - ``einops.rearrange`` is replaced by reshape/transpose so we need no extra
   dependency.
+- Math-preserving speedups added by this repo: ``sdpa`` and ``flex`` attention
+  backends (alongside the reference ``explicit`` path), ``forward_last``
+  (final-layer query trim), ``forward_cached`` (prefix KV cache for
+  ``DinoWM.rollout``), and in-place ``compile_transformer``.
 
 Shapes through one forward pass (Push-T, 3 frames of history)::
 

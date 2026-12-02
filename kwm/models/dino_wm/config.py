@@ -36,21 +36,22 @@ class DinoWMConfig:
     (n_patches, predictor width) and datasets/pusht_dset.py (proprio_dim).
     """
 
-    # How to build it (read by the registry and DinoWM.from_config, not by the network)
-    name: str = "dino_wm"               # the package kwm/registry.py imports (kwm/models/dino_wm/)
-    checkpoint: Optional[str] = None    # DINO-WM's released model_latest.pth, or None for random weights
+    # Framework / build plumbing (registry, eval, and DINO-WM's released checkpoint)
+    name: str = "dino_wm"               # framework: package kwm/registry.py imports (kwm/models/dino_wm/)
+    checkpoint: Optional[str] = None    # DINO-WM parity only: released model_latest.pth, or None for random weights
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
+    # Suites also read frameskip; planning.py reads action_dim, frameskip and model_action_dim.
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256
     visual_dim: int = 384               # DINOv2 ViT-S/14 width
     action_dim: int = 2                 # one env action (pusher delta)
-    frameskip: int = 5                  # env actions per model step
+    frameskip: int = 5                  # env actions per model step (also read by plan/viz suites)
     proprio_dim: int = 4                # agent position and velocity
     img_size: int = 224                 # frames arrive at this size; DINOv2 then sees 196 px
     encoder: str = "dinov2_vits14"      # torch.hub name of the frozen encoder
 
-    # Embeddings and predictor (about 19M parameters at these sizes)
+    # DINO-WM paper architecture: embeddings and frame-causal ViT predictor (~19M parameters)
     action_emb_dim: int = 10
     proprio_emb_dim: int = 10
     history: int = 3                    # num_hist: frames the predictor reads
@@ -61,7 +62,7 @@ class DinoWMConfig:
     dropout: float = 0.1
     emb_dropout: float = 0.0
 
-    # Optimizers (conf/train.yaml training.*): AdamW for the predictor, and one
+    # DINO-WM paper optimizers (conf/train.yaml training.*): AdamW for the predictor, and one
     # for the action and proprio encoders together. Batch size and epochs are
     # train settings (configs/experiment/dino_wm_pusht.yaml).
     predictor_lr: float = 5e-4
@@ -74,13 +75,13 @@ class DinoWMConfig:
 
     @property
     def token_dim(self) -> int:
-        """Width of one predictor token: visual + proprio emb + action emb = 384 + 10 + 10 = 404."""
+        """DINO-WM parity: width of one predictor token (visual + proprio emb + action emb = 404)."""
         return self.visual_dim + self.proprio_emb_dim + self.action_emb_dim
 
 
 @dataclass
 class CEMConfig:
-    """DINO-WM's CEM planner: conf/plan_pusht.yaml, planner.sub_planner and objective."""
+    """DINO-WM paper-parity CEM planner: conf/plan_pusht.yaml, planner.sub_planner and objective."""
 
     name: str = "dino_wm_cem"           # the planner group's name; the suites check it
     horizon: int = 5                    # model steps per plan (5 x 5 = 25 env steps)
