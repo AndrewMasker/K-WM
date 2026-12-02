@@ -79,6 +79,8 @@ class KWMDetConfig:
     d_K: int = 256                      # width of each knowledge token (divisible by perception/predictor/corrector n_heads)
     K_norm: str = "rmsnorm"             # idempotent norm on updated K: layernorm | rmsnorm | sphericalnorm
 
+    init_belief_steps: int = 3          # number of times to refine the randomly generated starting K
+
     # Observations and actions (shared across submodules)
     n_patches: int = 196                # 14 x 14: see encoder.py for why not 256
     visual_dim: int = 384               # DINOv2 ViT-S/14 width
