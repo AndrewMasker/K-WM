@@ -18,7 +18,7 @@ class KWMDetConfig:
 
     # General
     n_K: int = 32                       # number of knowledge tokens in K
-    d_K: int = 256                      # width of each knowledge token (divisible by n_heads_perception and n_heads_predictor)
+    d_K: int = 256                      # width of each knowledge token (divisible by n_heads_perception, n_heads_predictor and n_heads_corrector)
     K_norm: str = "rmsnorm"             # idempotent norm on updated K: layernorm | rmsnorm | sphericalnorm
 
     # Observations and actions. configs/model/dino_wm.yaml links these to the data config.
@@ -60,8 +60,3 @@ class KWMDetConfig:
     def model_action_dim(self) -> int:
         """Width of one model-step action: frameskip actions concatenated (10)."""
         return self.action_dim * self.frameskip
-
-    @property
-    def token_dim(self) -> int:
-        """Width of one predictor token: visual + proprio emb + action emb = 384 + 10 + 10 = 404."""
-        return self.visual_dim + self.proprio_emb_dim + self.action_emb_dim

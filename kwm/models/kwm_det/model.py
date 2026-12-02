@@ -87,31 +87,33 @@ class KWMDet(nn.Module):
             hidden_ratio = cfg.hidden_ratio_predictor ,
             dropout      = cfg.dropout_predictor
         )
-        # Corrector C: corrects a predicted K_hat
+        # Corrector C: reads the observation and adds a residual correction to P's prediction K_hat.
         self.corrector = Corrector(
-            d_obs     = cfg.d_obs ,
-            n_glob    = cfg.n_glob ,
-            d_K       = cfg.d_K ,
-            n_heads_perception   = cfg.n_heads_perception ,
-            n_patches = cfg.n_patches ,
-            d_pos     = cfg.d_pos ,
-            d_viz     = cfg.visual_dim ,
-            n_proprio = cfg.n_proprio ,
-            d_proprio = cfg.proprio_dim ,
-            depth                  = cfg.depth_corrector,
-            n_heads_corrector      = cfg.n_heads_corrector, 
-            norm                   = cfg.K_norm,
-            hidden_ratio_corrector = cfg.hidden_ratio_corrector, 
-            dropout                = cfg.dropout_corrector
+            d_obs              = cfg.d_obs ,
+            n_glob             = cfg.n_glob ,
+            d_K                = cfg.d_K ,
+            n_heads_perception = cfg.n_heads_perception ,
+            n_patches          = cfg.n_patches ,
+            d_pos              = cfg.d_pos ,
+            d_viz              = cfg.visual_dim ,
+            n_proprio          = cfg.n_proprio ,
+            d_proprio          = cfg.proprio_dim ,
+            depth              = cfg.depth_corrector ,
+            n_heads_corrector  = cfg.n_heads_corrector ,
+            norm               = cfg.K_norm ,
+            hidden_ratio       = cfg.hidden_ratio_corrector ,
+            dropout            = cfg.dropout_corrector ,
         )
 
     def configure_perf(self, perf: Any) -> None:
-        """Apply resolved runtime perf settings (fused AdamW and predictor compile)."""
+        """Apply resolved runtime perf settings (fused AdamW and transformer compile)."""
         self._fused_optimizer = bool(perf.fused_optimizer)
         self._kv_cache = bool(getattr(perf, "kv_cache", True))
         if perf.compile:
-            # Compile only the hot transformer stack in-place so state_dict keys stay clean.
+            # Compile only the hot transformer stacks in-place so state_dict keys stay clean
+            # (and perception_readout stays uncompiled so toggling return_attn avoids recompiles).
             self.predictor.transformer.compile(mode=perf.compile_mode)
+            self.corrector.transformer.compile(mode=perf.compile_mode)
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "KWMDet":

@@ -1,4 +1,4 @@
-"""Tests for deterministic K-WM's norms, embeddings and predictor (kwm/models/kwm_det).
+"""Tests for deterministic K-WM's norms, embeddings, perception readout, predictor and corrector (kwm/models/kwm_det).
 
 Everything runs offline on CPU with tiny dimensions so no DINOv2 weights are
 downloaded.
@@ -11,11 +11,8 @@ import math
 import pytest
 import torch
 
-from kwm.models.kwm_det.config import KWMDetConfig
+from kwm.models.kwm_det import Corrector, K_NORMS, KWMDet, KWMDetConfig, PerceptionReadout, Predictor, make_K_norm
 from kwm.models.kwm_det.embeddings import Vec2TokensEmbedding
-from kwm.models.kwm_det.model import KWMDet
-from kwm.models.kwm_det.norms import K_NORMS, make_K_norm
-from kwm.models.kwm_det.predictor import Predictor
 
 
 # -------------------------------------------------------------------- norms
@@ -131,9 +128,186 @@ def test_kwm_det_builds_predictor_with_chunked_action_dim():
     """KWMDet wires Predictor with model_action_dim (action_dim * frameskip = 10 on Push-T)."""
     cfg = KWMDetConfig(load_encoder=False, n_K=8, d_K=32, d_obs=32, n_glob=2,
                        n_heads_perception=4, d_pos=8, n_proprio=2,
-                       n_A=2, depth_predictor=2, n_heads_predictor=4)
+                       n_A=2, depth_predictor=2, n_heads_predictor=4,
+                       depth_corrector=2, n_heads_corrector=4)
     model = KWMDet(cfg)
     K = torch.randn(2, cfg.n_K, cfg.d_K)
     a = torch.randn(2, cfg.model_action_dim)                       # (2, 10): chunked Push-T action
     K_hat = model.predictor(K, a)
     assert K_hat.shape == (2, cfg.n_K, cfg.d_K)
+
+
+# ---------------------------------------------------------------- corrector
+
+
+def _tiny_corrector(norm: str = "rmsnorm", n_glob: int = 2, depth: int = 2) -> Corrector:
+    """Build a small CPU-friendly Corrector (3 x 3 visual grid, d_K = 16)."""
+    return Corrector(
+        d_obs=16, n_glob=n_glob, d_K=16, n_heads_perception=4,
+        n_patches=9, d_pos=8, d_viz=12, n_proprio=2, d_proprio=4,
+        depth=depth, n_heads_corrector=4, norm=norm,
+    )
+
+
+def _random_obs(batch: int = 2, n_patches: int = 9, d_viz: int = 12, d_proprio: int = 4) -> dict[str, torch.Tensor]:
+    """Random single-frame observation dict matching _tiny_corrector's sizes."""
+    return {
+        "visual": torch.randn(batch, n_patches, d_viz),
+        "proprio": torch.randn(batch, d_proprio),
+    }
+
+
+@pytest.mark.parametrize("norm", K_NORMS)
+def test_corrector_starts_as_identity_on_normalized_k(norm):
+    """Zero-initialized out_proj makes a fresh Corrector return delta_K=0 and K unchanged for any obs."""
+    torch.manual_seed(0)
+    corr = _tiny_corrector(norm=norm)
+    k_norm = make_K_norm(name=norm, d_K=16)
+    K = k_norm(torch.randn(2, 6, 16))                              # already on K's normalized manifold
+    obs1, obs2 = _random_obs(), _random_obs()
+
+    K_next1, delta1, z1 = corr(K, obs1)
+    K_next2, delta2, _ = corr(K, obs2)
+    assert K_next1.shape == K.shape and delta1.shape == K.shape
+    assert torch.equal(delta1, torch.zeros_like(K))                # exact zero before training
+    assert torch.allclose(K_next1, K, atol=1e-5)                   # norm(K + 0) == K
+    assert torch.allclose(K_next1, K_next2, atol=1e-5)             # observation has no effect before training
+    assert z1["z_obs"].shape == K.shape
+    assert z1["z_glob"].shape == (2, 2, 16)
+    assert z1["attn"] is None
+
+
+def test_corrector_is_permutation_equivariant_and_uses_both_modalities():
+    """Permuting K permutes K_next, delta_K and z_obs identically while leaving z_glob invariant."""
+    torch.manual_seed(0)
+    corr = _tiny_corrector().eval()
+    # Non-zero out_proj weights so delta_K is active (simulating a trained corrector).
+    torch.nn.init.normal_(corr.out_proj.weight, std=0.1)
+    torch.nn.init.normal_(corr.out_proj.bias, std=0.1)
+
+    K = make_K_norm(name="rmsnorm", d_K=16)(torch.randn(2, 6, 16))
+    obs = _random_obs()
+    perm = torch.tensor([4, 0, 5, 2, 1, 3])                        # arbitrary permutation of the 6 tokens
+
+    K_next, delta_K, z = corr(K, obs)
+    K_next_perm, delta_perm, z_perm = corr(K[:, perm], obs)
+    assert torch.allclose(K_next_perm, K_next[:, perm], atol=1e-5)
+    assert torch.allclose(delta_perm, delta_K[:, perm], atol=1e-5)
+    assert torch.allclose(z_perm["z_obs"], z["z_obs"][:, perm], atol=1e-5)
+    assert torch.allclose(z_perm["z_glob"], z["z_glob"], atol=1e-5)  # global queries do not depend on K's order
+
+    # Changing either visual or proprio tokens alone changes the correction.
+    obs_vis = {"visual": obs["visual"] + 2.0, "proprio": obs["proprio"]}
+    obs_prop = {"visual": obs["visual"], "proprio": obs["proprio"] + 2.0}
+    assert not torch.allclose(K_next, corr(K, obs_vis)[0])
+    assert not torch.allclose(K_next, corr(K, obs_prop)[0])
+
+
+def test_corrector_gradients_wake_up_after_first_step():
+    """Step 0 updates out_proj; from step 1 onward state-loss gradients reach the whole corrector stack."""
+    torch.manual_seed(0)
+    corr = _tiny_corrector()
+    opt = torch.optim.AdamW(corr.parameters(), lr=1e-2)
+    K = make_K_norm(name="rmsnorm", d_K=16)(torch.randn(2, 6, 16))
+    obs = _random_obs()
+    target = make_K_norm(name="rmsnorm", d_K=16)(torch.randn(2, 6, 16))
+
+    # Step 0 (state loss only): out_proj gets gradients; upstream weights start at zero grad.
+    opt.zero_grad()
+    K_next, _, _ = corr(K, obs)
+    ((K_next - target) ** 2).mean().backward()
+    assert corr.out_proj.weight.grad.abs().sum() > 0
+    assert corr.out_proj.bias.grad.abs().sum() > 0
+    assert corr.pair_proj.weight.grad.abs().sum() == 0
+    assert corr.glob_emb.grad.abs().sum() == 0
+    assert corr.perception_readout.visual_embedding.viz_proj.weight.grad.abs().sum() == 0
+    opt.step()
+
+    # Step 1: out_proj is now non-zero, so state-loss gradients flow through every stage.
+    opt.zero_grad()
+    K_next, _, _ = corr(K, obs)
+    ((K_next - target) ** 2).mean().backward()
+    assert corr.pair_proj.weight.grad.abs().sum() > 0
+    assert corr.glob_emb.grad.abs().sum() > 0
+    assert corr.transformer.blocks[0].attention.to_q.weight.grad.abs().sum() > 0
+    assert corr.perception_readout.visual_embedding.viz_proj.weight.grad.abs().sum() > 0
+    assert corr.perception_readout.proprio_embedding.vec_proj_stacked.weight.grad.abs().sum() > 0
+
+    # A direct loss on z (like L_var) reaches perception_readout even on a fresh zero-init Corrector.
+    fresh = _tiny_corrector()
+    _, _, z = fresh(K, obs)
+    (z["z_obs"].pow(2).mean() + z["z_glob"].pow(2).mean()).backward()
+    assert fresh.perception_readout.visual_embedding.viz_proj.weight.grad.abs().sum() > 0
+    assert fresh.perception_readout.x_q_glob.grad.abs().sum() > 0
+
+
+def test_corrector_return_attn_matches_sdpa_and_sums_to_one():
+    """Explicit attention (return_attn=True) matches SDPA numerically and returns valid softmax weights."""
+    torch.manual_seed(0)
+    corr = _tiny_corrector().eval()
+    torch.nn.init.normal_(corr.out_proj.weight, std=0.1)
+    K = make_K_norm(name="rmsnorm", d_K=16)(torch.randn(2, 6, 16))
+    obs = _random_obs()
+
+    K_sdpa, delta_sdpa, z_sdpa = corr(K, obs, return_attn=False)
+    K_expl, delta_expl, z_expl = corr(K, obs, return_attn=True)
+
+    assert torch.allclose(K_sdpa, K_expl, atol=1e-5)
+    assert torch.allclose(delta_sdpa, delta_expl, atol=1e-5)
+    assert torch.allclose(z_sdpa["z_obs"], z_expl["z_obs"], atol=1e-5)
+    assert torch.allclose(z_sdpa["z_glob"], z_expl["z_glob"], atol=1e-5)
+
+    attn = z_expl["attn"]
+    assert attn is not None
+    assert attn.shape == (2, 4, 6 + 2, 9 + 2)                      # (B, n_heads, n_K + n_glob, n_patches + n_proprio)
+    assert (attn >= 0).all()
+    assert torch.allclose(attn.sum(dim=-1), torch.ones(2, 4, 8), atol=1e-5)
+
+
+def test_corrector_and_perception_validate_args_shapes_and_allow_zero_glob():
+    """Bad constructor counts and wrong-rank inputs raise ValueError, while n_glob=0 is supported."""
+    with pytest.raises(ValueError, match="depth"):
+        _tiny_corrector(depth=0)
+    with pytest.raises(ValueError, match="n_glob"):
+        _tiny_corrector(n_glob=-1)
+    with pytest.raises(ValueError, match="n_glob"):
+        PerceptionReadout(d_obs=16, n_glob=-1, d_K=16, n_heads=4,
+                          n_patches=9, d_pos=8, d_viz=12, n_proprio=2, d_proprio=4)
+
+    # n_glob=0 ablation runs cleanly with empty z_glob.
+    corr0 = _tiny_corrector(n_glob=0)
+    K = torch.randn(2, 6, 16)
+    obs = _random_obs()
+    K_next, delta_K, z = corr0(K, obs)
+    assert K_next.shape == K.shape and delta_K.shape == K.shape
+    assert z["z_glob"].shape == (2, 0, 16)
+
+    corr = _tiny_corrector()
+    with pytest.raises(ValueError, match="3D K"):
+        corr(K[:, 0], obs)                                         # missing token axis
+    with pytest.raises(ValueError, match="3D K"):
+        corr.perception_readout(K[:, 0], obs)                      # direct PerceptionReadout call also checks
+    with pytest.raises(ValueError, match="3D visual"):
+        corr(K, {"visual": obs["visual"][:, None], "proprio": obs["proprio"]})   # accidental (B, 1, P, D) time slice
+    with pytest.raises(ValueError, match="2D input"):
+        corr(K, {"visual": obs["visual"], "proprio": obs["proprio"][:, None]})   # accidental (B, 1, d_proprio) slice
+
+
+def test_kwm_det_wires_corrector_from_config():
+    """KWMDet builds Corrector from KWMDetConfig and keeps corrector weights in trainable_state_dict."""
+    cfg = KWMDetConfig(load_encoder=False, n_K=8, d_K=32, d_obs=32, n_glob=2,
+                       n_heads_perception=4, n_patches=16, d_pos=8, visual_dim=24,
+                       n_proprio=2, proprio_dim=4,
+                       n_A=2, depth_predictor=2, n_heads_predictor=4,
+                       depth_corrector=2, n_heads_corrector=4)
+    model = KWMDet(cfg)
+    K = torch.randn(2, cfg.n_K, cfg.d_K)
+    obs = {
+        "visual": torch.randn(2, cfg.n_patches, cfg.visual_dim),
+        "proprio": torch.randn(2, cfg.proprio_dim),
+    }
+    K_next, delta_K, z = model.corrector(K, obs, return_attn=True)
+    assert K_next.shape == (2, cfg.n_K, cfg.d_K)
+    assert delta_K.shape == (2, cfg.n_K, cfg.d_K)
+    assert z["attn"].shape == (2, cfg.n_heads_perception, cfg.n_K + cfg.n_glob, cfg.n_patches + cfg.n_proprio)
+    assert any(k.startswith("corrector.") for k in model.trainable_state_dict())
