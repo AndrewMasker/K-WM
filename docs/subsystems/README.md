@@ -13,8 +13,6 @@ One doc per subsystem of the K world model. The [method overview](../method_over
 | [planning.md](planning.md) | Planner | CEM over action chunks, run as receding-horizon MPC |
 | [diagnostics.md](diagnostics.md) | Diagnostics | Rollout error against horizon, collapse signals, correction health, and pose probes |
 | [dino_wm_baseline.md](dino_wm_baseline.md) | DINO-WM baseline | The port of DINO-WM behind the same interface: its state, predictor, loss, planner and released checkpoint |
-| [samples.md](samples.md) | **Q** and **S** *(future stochastic extension)* | Sample slots made by Slot Attention and categorical sample tokens |
-| [fold_model.md](fold_model.md) | **F** *(future stochastic extension)* | Writes stochastic samples into **K̂** |
 
 The DINO-WM comparison is proposed in [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md).
 

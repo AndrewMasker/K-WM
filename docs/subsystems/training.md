@@ -1,84 +1,59 @@
 # Training
 
-Training runs over single episodes with backpropagation through a window of a few dozen steps. This doc covers the objective, how each term is computed, and the loop.
+Training runs on windows of `loss.window_len` frames (`train_window()`) through the model-agnostic loop in [`kwm/train.py`](../../kwm/train.py), backpropagating through the entire window. Every window starts from a fresh **K**₀ (`_init_K`). See [../method_overview.md](../method_overview.md#shared-filter-objective-kwmbase_run_filter_losses) for the equations and rationale.
 
 ## Objective
 
+All K-WM variants share the core filter objective computed in `KWMBase._run_filter_losses` ([`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py), configured by `CoreLossConfig` in [`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)), and add their own visual grounding loss on top of the returned `FilterRollout`:
+
 $$
-\mathcal{L} = \mathcal{L}_{rec} + \lambda_{roll}\,\mathcal{L}_{roll} + \lambda_{dyn}\,\mathcal{L}_{dyn} + \lambda_{rep}\,\mathcal{L}_{rep} + \lambda_{prop}\,\mathcal{L}_{prop} + \lambda_{var}\,\mathcal{L}_{var}
+\mathcal{L} = \mathcal{L}_{\mathrm{core}} + \mathcal{L}_{\mathrm{viz}}
 $$
 
-| Term | Computed as | Trains | Weight to start |
+### Shared filter terms (`kwm_core`, `CoreLossConfig`)
+
+| Logged term | Weight key | Computed as | Trains |
 | --- | --- | --- | --- |
-| L_rec | MSE(D(Kₜ₊₁), target(Oₜ₊₁)) on M sampled patches, with Kₜ₊₁ = F(K̂, Q, S) and S ~ π | D, F, C and R through the straight-through sample, P through K̂ and Q | 1 |
-| L_roll | min over N rollouts of the decoder loss along an imagined horizon | P, F, D | per run, low |
-| L_dyn | KL(sg(π) ‖ π̂), per slot and group, summed | P | 0.5 |
-| L_rep | KL(π ‖ sg(π̂)) | C, R | 0.1 |
-| L_prop | MSE(proprio head(K), measured agent state) | heads, and K through P and F | 1 |
-| L_var | mean of relu(τ − std) per dimension, for Z and for the knowledge tokens, per token, across the batch | R, P, F | 1 |
+| `L_prop` | `loss.l_prop` | MSE(`ProprioReadout(K_closed)`, `obs["proprio"]`) over K₀ .. K_{T-1} | `ProprioReadout`, **C**, **P** |
+| `L_dyn` | `loss.l_dyn` | `mean(max(tau, d(K_hat_closed, sg(K_closed[1:]))))` | **P** |
+| `L_rep` | `loss.l_rep` | `mean(max(tau, d(sg(K_hat_closed), norm(sg(K_hat_closed) + delta_K))))` | **C** (skip detached from **P**) |
+| `L_var` | `loss.l_var` | `var_floor(K_closed) + var_floor(z_obs)` against `gamma_var` (0 if B < 2) | **P**, **C**, **R** |
+| `L_roll_match` | `loss.l_roll_match` | `mean(max(tau, d(K_open, sg(K_closed[target_index]))))` | **P** only (starts detached) |
+| `L_roll_prop` | `loss.l_roll_prop` | MSE(`ProprioReadout(K_open)`, `obs_open["proprio"]`) | `ProprioReadout`, **P** |
 
-**One rule.** Learned quantities (Z, K) can be inputs, but at least one target must be fixed. O is that target. Never add a loss whose target is Z or K without a stop-gradient and a fixed anchor.
+Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance before the `tau` floor), and `delta_K_norm` (mean per-token size of **C**'s pre-norm correction).
 
-### KL details
+### Visual grounding terms (`kwm_rec` vs. planned `kwm_jepa`)
 
-- Computed once per step and used twice with the stop-gradient on opposite sides.
-- Well defined because P and C read the same slots Q (see [samples.md](samples.md)).
-- **Free bits.** The KL is clipped below a floor, `max(kl, free_bits)`, applied to each of L_dyn and L_rep as DreamerV3 does. The floor is set **per slot**, so changing N_s does not change what a bit costs; start at 0.0625 nat per slot, which is 1 nat per step in total at the starting N_s = 16 (DreamerV3's total).
-- Whether to apply the 1% uniform mix inside the KL is open; DreamerV3 does, and it prevents spikes when C picks an option P gave near-zero probability.
-- An EMA copy of C as P's target is the fallback if balancing is not stable.
+- **Reconstruction (`kwm_rec`, implemented in `KWMRec.loss` / `RecLossConfig`):**
+  - `L_rec_viz` (`loss.l_rec_viz`): MSE between vision-only **D**(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state.
+  - `L_roll_rec_viz` (`loss.l_roll_rec_viz`): the same on `K_open` against `obs_open["visual"]` (0 when `rollout_steps == 0`).
+- **JEPA (`kwm_jepa`, planned next):**
+  - `L_obs`: prediction distance between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs["visual"][:, 1:]`).
+  - `L_roll_obs`: prediction distance between **H**(`K_open`) and matching **e** at each open-loop step.
+  - `L_rdmreg`: RDMReg (sliced 2-Wasserstein matching to Rectified Laplace) per timestep across the batch on stateless **e**.
 
-### L_roll details
+## Two-stage loop
 
-From the same belief (K̂, Q, π), imagine N open-loop rollouts: P makes slots and probabilities, a sample is drawn from π̂, and F folds it. Decode each along the horizon and compare against the real observations. Only the closest rollout's loss is backpropagated. Run it every few steps. The horizon grows during training. Guard against stale samples with a small loss on all samples, or by watching the entropy of π̂.
+1. **Stage 1 (closed loop):** Encode the window, initialize **K**₀ via `init_belief_steps` applications of **C** on **O**₀, then alternate **P** and **C** for `T - 1` steps to produce `K_closed`, `K_hat_closed`, `z_obs`, and `delta_K`. Compute `L_prop`, `L_dyn`, `L_rep`, and `L_var`.
+2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, detach `K_closed[:, start_index]`, roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match` and `L_roll_prop`.
+3. **Visual grounding:** Subclass computes its visual terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached).
 
-There is no plain decoder loss on a single imagined state. It would punish P whenever it sampled a branch the data did not take.
+## Running it
 
-### Latent overshooting (if rollouts drift)
-
-The same KL between P's k-step prediction and C's probabilities k steps later, at a lower weight. Both must use the same slots, so make C's slots for that step from the same imagined K̂ and noise as P's.
-
-## Loop
-
-```
-K ← draws from the learned Gaussian                 # N_k tokens
-for t in window (t = −1 is the first frame O₀):
-    ε ← slot noise                                   # shared by P, C, F this step
-    K̂, Q, π̂ ← P(K + noise, a_t, ε)                  # predict (first step: no action)
-    π ← C(K̂, Q, O_{t+1})                             # correct
-    S ← sample(π)                                    # straight-through, 1% mix
-    K' ← F(K̂, Q, S)                                  # fold
-    losses += L_rec(D(K'), O_{t+1}) + KL terms(π, π̂) + L_prop(K') + L_var(Z, K')
-    every k steps: losses += λ_roll · L_roll from (K̂, Q, π)
-    K ← K'
-backprop through the window; carry K detached into the next window of the same episode
-```
-
-**First step.** The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits, 512 at the starting sizes. It may draw more slots than later steps, or be replaced by a burn-in over a few frames and actions.
-
-## Shared filter & K-WM-Rec implementation (`kwm_core`, `kwm_rec`)
-
-The implemented training loop and objective are in [../method_overview.md](../method_overview.md#training-loop):
-
-- **Shared filter pass (`KWMBase._run_filter_losses` in [`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py)):** runs the closed-loop filter and open-loop rollouts, computes `L_prop`, `L_dyn`, `L_rep`, `L_var`, `L_roll_match`, and `L_roll_prop` (weights and floors in `CoreLossConfig`, [`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)), and returns an autograd-connected `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open`).
-- **Reconstruction grounding (`KWMRec.loss` in [`kwm/models/kwm_rec/model.py`](../../kwm/models/kwm_rec/model.py)):** adds `L_rec_viz` and `L_roll_rec_viz` on `loss.n_rec_patches` random visual patches (`RecLossConfig` in [`kwm/models/kwm_rec/config.py`](../../kwm/models/kwm_rec/config.py)).
-- **JEPA grounding (planned `kwm_jepa`):** will attach `L_obs`, `L_roll_obs`, and `L_rdmreg` on top of the same `FilterRollout` from `KWMBase._run_filter_losses`.
-
-`kwm_rec` trains through the shared loop in `kwm/train.py`:
-
-```
-uv run python -m kwm.train experiment=kwm_rec_pusht data.use_cache=true model.load_encoder=false model.loss.tau=0.02
+```bash
+uv run python -m kwm.train experiment=kwm_rec_pusht data.use_cache=true model.load_encoder=false
 ```
 
 ## Data
 
-- Push-T trajectories with frames, actions and agent state. For the DINO-WM comparison, use DINO-WM's released dataset and split (see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md)).
-- Observation tokens come from the feature cache, not from running the encoder in the loop.
-- Actions are grouped into chunks; one K step per chunk.
+- Push-T trajectories (`pusht_noise`) with frames, actions, and agent state; see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md).
+- Observation tokens are read from the shared 14×14 DINOv2 feature cache (`kwm/data/cache.py`), avoiding running the frozen encoder during training.
+- Actions are grouped into `frameskip`-step chunks (`5 × 2 = 10` dims on Push-T); one **K** step per chunk.
 
-## Settings still to choose
+## Open questions
 
-d, N_k, N_s, Slot Attention iterations, free-bits value per slot (starting values in the method overview), λ_roll and its horizon schedule, input-noise scale, PCA size, L_prop scale, variance-floor threshold τ (must match the token normalization), window length, chunk size.
-
-## What to log every run
-
-Each loss term separately; KL before and after the free-bits clip, per slot; option usage per group; entropy of π̂ and π; active slots and slot duplication; fold sensitivity; std of Z and of the knowledge tokens; effective rank of K; readout attention entropy. The thresholds for these are in [diagnostics.md](diagnostics.md).
+- Carrying detached **K** across consecutive windows of the same episode vs. fresh `_init_K` per window.
+- Growing `rollout_steps` during training vs. fixed `rollout_steps`.
+- Adding input noise to **K** before **P** during training.
+- Scaling `tau`, `l_dyn`, and `l_rep` across different `K_norm` geometries (`rmsnorm`/`layernorm` vs. `sphericalnorm`).

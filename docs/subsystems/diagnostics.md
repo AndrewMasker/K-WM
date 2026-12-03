@@ -1,52 +1,43 @@
 # Diagnostics
 
-What to measure to know whether the model works, and what each failure looks like. Every item here should be a logged metric or a script, not a one-off notebook.
+What to measure to know whether K-WM works, and what each failure looks like. Every item here should be a logged metric or a script, not a one-off notebook. See [../method_overview.md](../method_overview.md#diagnostics).
 
 ## Rollout error against horizon (first diagnostic)
 
-From the real-loop belief on held-out episodes, roll P and F open-loop for H steps with the real actions, samples drawn from π̂, decode each imagined state with D, and compare with the real observations.
+From the real-loop belief on held-out episodes, roll **P** open-loop for H steps with the real actions and measure prediction error as a function of horizon `1..H`:
 
-- Plot error against horizon 1..H.
-- With several samples per start, plot both the best sample and the average.
-- Small best with large average: P has found the real branches. Both large: it has not.
-- Baselines on the same plot: predicting the mean observation token, and predicting "nothing changes" (the last real observation).
+- **Visual error:** `D(K_hat)` vs. `visual_target(O)` for `kwm_rec`, or `H(K_hat)` vs. `E(O)` for planned `kwm_jepa`.
+- **Proprioception error:** `ProprioReadout(K_hat)` vs. real agent state (directly comparable across `kwm_rec` and `kwm_jepa`).
+- **Baselines on the same plot:** predicting the mean observation target, and predicting "nothing changes" (the last real observation).
 
-## Collapse
+## Collapse signals
 
 | Signal | Means |
 | --- | --- |
-| Readout attention entropy near log(# observation tokens) | R's keys went uniform |
-| Per-dimension std of Z or of the knowledge tokens toward zero | Constant perception or knowledge tokens |
-| Effective rank of K (RankMe) shrinking | K uses a few directions |
-| L_rec stuck near the mean-token baseline | D learned the background and nothing else |
+| Readout attention entropy (`return_attn=True` on `Corrector` / `PerceptionReadout`) near `log(n_patches + n_proprio)` | **R**'s keys went uniform |
+| Per-dimension std of `z_obs`, `z_glob`, or **K** falling toward zero | Constant perception or knowledge tokens |
+| Effective rank of **K** (RankMe) shrinking | **K** collapsed to a few directions |
+| `L_rec_viz` stuck near the mean-patch baseline (`kwm_rec`) | **D** learned the background and nothing else |
+| Active-coordinate fraction (`l0`) of `e` collapsing to 0% or saturating at 100% (`kwm_jepa`) | `RepReLU` / RDMReg weight or target scale miscalibrated |
 
-## The samples
+## Correction health (`kwm_core`)
 
 | Signal | Likely cause | Response |
 | --- | --- | --- |
-| KL at the free-bits floor, L_rec high | C copies P and ignores O | Lower KL weights or raise free bits |
-| KL high, open-loop rollouts poor | C encodes detail P cannot predict | Raise λ_rep a little |
-| Most groups use 1–2 of their n_c options | Samples effectively deterministic | Fewer, wider groups |
-| Every slot active every step (π differs from π̂ or is not sharp) | N_s too small | Add slots; idle slots are expected and make this safe |
-| Slots with nearly identical probabilities across a batch | Slot collapse: they bound to the same part of K̂ | More Slot Attention iterations; check the slot Gaussian's spread |
-| One K̂ folded with different samples decodes nearly the same | F ignores its samples, so rollouts stop branching | Check F's residual init and depth; confirm one F serves both loops |
-| π̂ entropy spread on the pusher | P is unsure of something predictable | Check action conditioning |
-| π̂ entropy sharp at contacts | P is not branching | Check L_roll and the best-of-N setup |
+| `delta_K_norm` large on frame 0, small in free motion, spikes at contacts | Healthy Kalman-like innovation | Keep going |
+| `d_dyn` stuck at or below `loss.tau` while visual loss stays high | **C** is copying **P** and ignoring observations | Lower `loss.l_rep` or raise `loss.tau` |
+| `d_dyn` high and open-loop rollouts poor | **C** is encoding detail **P** cannot anticipate | Raise `loss.l_rep` slightly, or test noisy correction (`σ > 0`) |
+| `delta_K_norm` stays high in static scenes | **C** is encoding observation noise | Lower visual grounding weight relative to `l_rep`, or ablate PCA (`kwm_rec`) |
 
 ## What K spends capacity on
 
-- **Error map.** L_rec per patch, averaged over a batch, drawn on the image. Remaining error should sit on hard, task-relevant regions.
-- **Probes.** Linear, stop-gradient readouts of T-block pose and pusher pose. L_rec falling while probes do not improve means capacity is going to the wrong things.
-- **KL in static scenes.** Samples paying KL every step while nothing moves means C encodes noise. Lower L_rec's weight relative to the KL, or cut the PCA further.
+- **Pose probes (directly comparable across `kwm_rec` and `kwm_jepa`).** Linear, stop-gradient readouts from **K** to T-block pose and pusher pose. Training loss falling while pose probes stagnate means **K** is spending capacity on irrelevant variation (or, in `kwm_jepa`, static background cues).
+- **Patch error map (`kwm_rec`).** `L_rec_viz` per patch averaged over a batch and drawn on the image: remaining error should sit on hard-to-predict, task-relevant regions (pusher and T block).
 
 ## Rollout stability
 
 | Risk | Watch |
 | --- | --- |
-| Scale drift | Token norms against rollout length, after P and after F |
-| Drift in static quantities | Probes of slow properties (e.g. friction, if varied) along open-loop rollouts |
+| Scale drift | Token norms against rollout length, after **P** and after **C** |
+| Drift in static quantities | Stop-gradient probes of slow properties (e.g. friction, if varied) along open-loop rollouts |
 | Planner exploitation | Imagined cost of the chosen plan against the real cost after executing it |
-
-## Uncertainty over time (occlusion test)
-
-Under occlusion the belief may lock onto one guess. Hide the T block for k steps in held-out episodes, then measure π's entropy for the slots that bound to it and the probe error when it reappears. After the fold, a confident pick and a lucky draw look the same, so a belief that locked onto one guess shows up as low entropy with high probe error. This is the test for the overview's open question on whether uncertainty survives more than one step.

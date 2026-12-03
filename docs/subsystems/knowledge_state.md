@@ -1,79 +1,56 @@
 # Knowledge state K
 
-K is the agent's whole belief about itself and the world, held as a set of continuous tokens. Every other subsystem either writes it (P predicts K̂, F folds samples into it), reads it (C, D, readout heads, the planner), or is queried by it (R). What could turn out more than one way does not live in K; it enters through the sample tokens described in [samples.md](samples.md).
+**K** is the agent's whole belief about itself and the world, held as an unordered set of continuous tokens. Every other subsystem either writes it (**P** predicts **K̂**, **C** corrects **K̂** into **K**), reads it (`ProprioReadout`, visual grounding heads **D** / **H**, the planner), or is queried by it (**R**). See [../method_overview.md](../method_overview.md) for the full design (and [../stochastic_extension.md](../stochastic_extension.md) for the future stochastic extension).
 
 ## Structure
 
-K is an unordered set of N_k continuous tokens:
+**K** is an unordered set of `n_K` continuous tokens:
 
 $$
 \mathbf{K}_t = \{\mathbf{k}_t^{1}, \dots, \mathbf{k}_t^{N_k}\}, \qquad \mathbf{k}_t^{i} \in \mathbb{R}^{d}
 $$
 
-There is no deterministic/stochastic split inside a token. K is deterministic given its inputs; the branching comes from the samples F folds in each step.
-
-| Field | Shape | Written by | Notes |
+| Tensor | Shape | Written by | Notes |
 | --- | --- | --- | --- |
-| K̂ₜ₊₁ | N_k × d | P | The prediction before any sample is folded in. Normalized |
-| Kₜ₊₁ | N_k × d | F | K̂ₜ₊₁ with the step's samples folded in. Normalized |
-| Qₜ₊₁ (kept beside K) | N_s × d | P (Slot Attention) | The step's sample slots. Needed to fold a different sample into the same K̂ |
-| πₜ₊₁ (kept beside K) | N_s × n_g × n_c | C | C's latest probabilities. Not part of the state; planning draws starting worlds from it |
-| π̂ₜ₊₁ (recomputable) | N_s × n_g × n_c | P | A function of K̂ and Q, so it never needs storing |
+| **K̂**ₜ₊₁ | `n_K × d_K` | **P** (`kwm_core/predictor.py`) | Predicted state from **K**ₜ and action chunk aₜ. Normalized |
+| **K**ₜ₊₁ | `n_K × d_K` | **C** (`kwm_core/corrector.py`) | Corrected state `norm(K̂ + Δ)` after seeing **O**ₜ₊₁. Normalized |
 
-## The belief and one world drawn from it
+## Normalization and defaults
 
-Folding a sample commits K to one world. The full belief after seeing Oₜ₊₁ is the triple (K̂ₜ₊₁, Qₜ₊₁, πₜ₊₁). Kₜ₊₁ is one world drawn from it.
+Shared defaults (`n_K`, `d_K`, `K_norm`, `init_belief_steps`) live in `KWMCoreConfig` ([`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)). [`kwm/models/kwm_core/norms.py`](../../kwm/models/kwm_core/norms.py) implements three idempotent, parameter-free per-token norms (`K_NORMS`):
 
-- The **real loop** carries that one world forward to the next P step.
-- The **planner** keeps the triple and draws several starting worlds from it, each a fresh sample from π folded into K̂ by F (see [planning.md](planning.md)).
+- `"rmsnorm"` (`eps=1e-6`, radius √d_K)
+- `"layernorm"` (zero mean, unit variance, radius √d_K)
+- `"sphericalnorm"` (unit L2 sphere, radius 1)
 
-## Defaults
-
-Implemented shared K-WM defaults (`n_K`, `d_K`, `K_norm` and `init_belief_steps`) live in `KWMCoreConfig` ([`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)). [`kwm/models/kwm_core/norms.py`](../../kwm/models/kwm_core/norms.py) implements three idempotent, parameter-free per-token norms (`K_NORMS`): `"rmsnorm"` (`eps=1e-6`, radius √d_K), `"layernorm"` (zero mean, unit variance, radius √d_K), and `"sphericalnorm"` (unit L2 sphere, radius 1). Omitting learned affine parameters guarantees `norm(K + 0) = K` for zero-initialized residual updates; SimNorm remains an unimplemented variant.
-
-For the future stochastic extension, starting sizes (N_k, d) are in [../stochastic_extension.md](../stochastic_extension.md).
+Omitting learned affine parameters guarantees `norm(K + 0) = K` for zero-initialized residual updates; SimNorm remains an unimplemented variant.
 
 ## Invariants
 
-These should hold in code and are worth asserting in tests.
+These hold in code and are asserted in [`tests/test_kwm_rec.py`](../../tests/test_kwm_rec.py):
 
-1. **K depends on the observation only through the samples** (future stochastic extension). Neither P nor F reads O, Z or π as a real number. (In the implemented `kwm_core` filter, C writes a priced residual Δ directly into K̂ instead; see [../method_overview.md](../method_overview.md).)
-2. **K never stores probabilities** (future stochastic extension). Nothing downstream may read π or π̂ as part of the state. Only the sampler and the KL see them.
-3. **No positional embeddings on token index.** P and C must be permutation-equivariant over K, and `ProprioReadout` / visual grounding heads (D, H) permutation-invariant over K. A test: permute the tokens of Kₜ and check that every output over K permutes the same way and `z_glob`, `ProprioReadout`, and D's outputs do not change.
-4. **Token identity is kept by in-place update.** Token i at t is token i at t+1, through both P and C (or F in the stochastic extension); no re-sorting or matching between steps.
-5. **Every token is normalized** after P's update and after C (or F in the stochastic extension).
+1. **No positional embeddings on token index.** **P** and **C** are permutation-equivariant over **K**, while `ProprioReadout` and visual grounding heads (**D**, planned **H**) are permutation-invariant over **K**.
+2. **Token identity is kept by in-place update.** Token *i* at *t* is token *i* at *t*+1 through both **P** and **C**; no re-sorting or matching is needed when computing paired distances `d(K̂, K)`.
+3. **Every token is normalized** after **P**'s update and after **C**'s update using the same idempotent `K_norm`.
 
 ## Initialization
 
-In `kwm_core` (`KWMBase.init_belief` in [`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py)), K starts from unlearned standard-normal draws (`torch.randn`) projected onto `K_norm`'s manifold and runs `Corrector` iteratively `init_belief_steps` times on O₀ so the tokens specialize over multiple rounds of cross-attention and mixing. A learned Gaussian start, single-step initialization (`init_belief_steps = 1`), and multi-frame burn-in remain variants.
-
-In the future stochastic extension ([../stochastic_extension.md](../stochastic_extension.md)), tokens start from a learned Gaussian, P makes slots from them, and C's first correction folds in a sample under the same KL price.
-
-Fallback for all variants: give each token its own learned initial value. It breaks the symmetry more reliably, but ties N_k to an index.
+In `KWMBase._init_K` / `init_belief` ([`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py)), **K** starts as unlearned standard-normal draws (`torch.randn`) projected onto `K_norm`'s manifold and refined by `init_belief_steps` applications of **C** on **O**₀ so the tokens specialize over multiple rounds of cross-attention and mixing. A learned Gaussian start, per-token learned initial values, single-step initialization (`init_belief_steps = 1`), and multi-frame burn-in remain variants.
 
 ## Reading values out
 
-K is a set, so a readout head finds its value with a learned content query that attends over K (see [decoder.md](decoder.md)). With a fixed set, per-token losses need no matching. A gated pool, where tokens are switched on and off, is left for multi-object scenes.
+Because **K** is an unordered set, any readout (`ProprioReadout` in `kwm_core/proprio.py`, **D** in `kwm_rec/decoder.py`, or planned **H** in `kwm_jepa`) finds its values via learned content queries that cross-attend over **K** (see [decoder.md](decoder.md)).
 
-## Interfaces
+## Interface
 
 ```python
 @dataclass
-class KWMBelief:              # implemented shared filter (kwm/models/kwm_core/base.py)
+class KWMBelief:              # kwm/models/kwm_core/base.py
     K: Tensor                 # (B, n_K, d_K), normalized knowledge tokens
     extras: dict[str, Any]    # optional per-step diagnostics (delta_K, z_obs, z_glob, attn)
-
-@dataclass
-class Belief:                 # future stochastic extension (design)
-    k_hat: Tensor             # (B, N_k, d), P's prediction
-    slots: Tensor             # (B, N_s, d), Q for this step
-    pi: Tensor                # (B, N_s, n_g, n_c), C's probabilities
 ```
-
-The world the real loop carries forward is a plain tensor K of shape (B, N_k, d).
 
 ## Open questions
 
 - Standard-normal draws + iterative refinement (current `kwm_core`) vs. learned Gaussian vs. per-token learned initial values vs. multi-frame burn-in.
-- Which normalization (`rmsnorm`, `layernorm`, `sphericalnorm`, or SimNorm), and the variance-floor threshold to match it. A floor too high for the normalization forces noise into tokens that hold something truly constant, such as Push-T's fixed goal.
-- After the fold (future stochastic extension), a confident pick and a lucky draw look the same. See [../stochastic_extension.md](../stochastic_extension.md) and the occlusion test in [diagnostics.md](diagnostics.md).
+- Which normalization (`rmsnorm`, `layernorm`, `sphericalnorm`, or SimNorm), and the variance-floor threshold `gamma_var` to match it.
