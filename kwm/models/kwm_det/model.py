@@ -241,7 +241,7 @@ class KWMDet(nn.Module):
 
         """L_rec_viz and L_rec_proprio"""
         # Reshape Ks to have time in batch axis: (B*T , n_K , d_K)
-        Ks_flat = Ks.reshape(B*T , -1 , -1)
+        Ks_flat = Ks.reshape(B*T , self.cfg.n_K , -1)
 
         # Generate random patch indices: (B*T , n_rec_patches)
         patch_idx = torch.rand(B*T , self.cfg.n_patches).argsort(dim=1)[: , :self.cfg.loss.n_rec_patches] 
@@ -251,7 +251,7 @@ class KWMDet(nn.Module):
 
         # Reshape pred back to time having its own axis
         pred = {"visual": pred["visual"].reshape(B , T , self.cfg.loss.n_rec_patches , -1) , # (B , T , n_rec_patches , visual_dim)
-                "proprio": pred["proprio"].reshape(B , T , -1)}     # (B , T , model_action_dim)
+                "proprio": pred["proprio"].reshape(B , T , -1)}     # (B , T , proprio_dim)
 
         # Reshape patch_idx so it has a proper time axis and matches the shape of obs["visual"]
         patch_idx = patch_idx.reshape(B , T , -1)                                               # (B , T , n_rec_patches)
@@ -260,6 +260,7 @@ class KWMDet(nn.Module):
 
         # Gather the actual observations at the correct patch ids
         visual_obs_rec = torch.gather(obs["visual"] , 2 , patch_idx) # (B , T , n_rec_patches , visual_dim)
+        visual_obs_rec = self.visual_target(visual_obs_rec) # Do the layernorm on the targets if required
 
         # Calculate loss
         L_rec_viz = F.mse_loss(pred["visual"] , visual_obs_rec)
@@ -276,7 +277,7 @@ class KWMDet(nn.Module):
 
         # Stage 2: Open-loop 
 
-    def extract_obs(self , obs: Mapping[str, torch.Tensor] , at: int) -> Mapping[str, torch.Tensor]:
+    def extract_obs(self , obs: Mapping[str, torch.Tensor] , at: int | slice) -> Mapping[str, torch.Tensor]:
         return {k: v[: , at] for k, v in obs.items()}
     def token_dist(self , a , b):
         return (a - b).pow(2).mean(dim=(-2 , -1))
@@ -290,6 +291,12 @@ class KWMDet(nn.Module):
             K = self.predictor(K=K , a=action[: , i , :])
             K_hats.append(K)
         return K_hats
+
+    def visual_target(self , visual: torch.Tensor) -> torch.Tensor:
+        """Frozen encoder tokens -> the space the decoder outputs live in"""
+        if self.cfg.decoder.viz_target_layernorm:
+            visual = F.layer_norm(visual , visual.shape[-1:])
+        return visual
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:
         """State dict without the frozen encoder, which is reloaded from torch.hub.

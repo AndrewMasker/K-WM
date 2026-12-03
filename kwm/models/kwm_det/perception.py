@@ -82,7 +82,7 @@ class PerceptionReadout(nn.Module):
         # Queries of width d_K attend over keys and values of width d_obs, and
         # the output comes back at width d_K, one row per query.
         self.attention = MultiHeadAttention(d_x_q=d_K , d_x_kv=d_obs , dim=d_K , n_heads=n_heads)
-        self.z_norm = make_K_norm(norm=norm , d_K=d_K)
+        self.z_norm = make_K_norm(name=norm , d_K=d_K)
 
         self.x_q_glob = nn.Parameter(torch.randn(1 , n_glob , d_K) * .02)  # (1 , n_glob , d_K): small random start, learned
 

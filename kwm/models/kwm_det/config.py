@@ -64,6 +64,7 @@ class DecoderConfig:
     d_pos: int = 64                     # width of the visual sin-cos position code; must be divisible by 4
     hidden_ratio: float = 4.0           # MLP expansion factor inside the decoder's transformer
     dropout: float = 0.0                # dropout for the decoder during training
+    target_layernorm: bool = True       # whether to use parameter-free layernorm on the visual targets
 
 @dataclass
 class LossConfig:
@@ -74,8 +75,6 @@ class LossConfig:
 
     rollout_steps: int = 4
     rollout_stride: int = 1
-
-    target_layernorm: bool = True       # parameter-free layernorm on the visual targets
 
     l_rec_viz: float = 1.0              # lambda on the visual reconstruction loss
     l_rec_proprio: float = 1.0          # lambda on the proprio reconstrucion loss
