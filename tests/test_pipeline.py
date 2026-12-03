@@ -34,6 +34,15 @@ from .conftest import ROOT, FakeDino
 # and planning take seconds on CPU. visual_dim=8 matches FakeDino's tokens.
 TINY_MODEL = ["model.visual_dim=8", "model.depth=1", "model.heads=2", "model.dim_head=4", "model.mlp_dim=16",
               "model.dropout=0.0"]
+# The same for K-WM-Det: 4 knowledge tokens of width 16, one-block transformers, and a
+# 5-frame window (25 env steps, which fits the fake 40-step episodes) with 2-step rollouts.
+TINY_KWM_DET = ["model.visual_dim=8", "model.n_K=4", "model.d_K=16", "model.init_belief_steps=1",
+                "model.perception.d_obs=16", "model.perception.n_glob=2", "model.perception.n_heads=2",
+                "model.perception.d_pos=8", "model.perception.n_proprio=2",
+                "model.predictor.depth=1", "model.predictor.n_heads=2",
+                "model.corrector.depth=1", "model.corrector.n_heads=2",
+                "model.decoder.d_dec=16", "model.decoder.depth=1", "model.decoder.n_heads=2", "model.decoder.d_pos=8",
+                "model.loss.window_len=5", "model.loss.rollout_steps=2", "model.loss.n_rec_patches=4"]
 # A CEM with 6 candidates, 2 elites and 2 iterations: checks the plumbing, not the plans.
 TINY_CEM = ["planner.num_samples=6", "planner.topk=2", "planner.opt_steps=2"]
 
@@ -261,6 +270,37 @@ def test_train_from_cache(fake_pusht, tmp_path, monkeypatch):
                                 "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
                                 "train.device=cpu", *TINY_MODEL])
     assert np.isfinite(train(cfg)["val_z_loss"])  # trains without ever building an encoder
+
+
+def test_kwm_det_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht, tmp_path, monkeypatch):
+    """experiment=kwm_det_pusht trains a tiny K-WM-Det from cached tokens, and load_run rebuilds it with its weights.
+
+    The Hydra path for kwm_det end to end: experiment preset -> model group and
+    schema -> registry -> train_window -> loss -> configure_optimizers -> run
+    folder -> load_run.
+    """
+    from kwm.runs import load_run
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))  # tokens of width 8, like TINY_KWM_DET
+    monkeypatch.chdir(tmp_path)                                    # the run folder is written into tmp_path
+    cfg = compose_cfg("train", ["experiment=kwm_det_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
+                                f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.steps=2",
+                                "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+                                "train.log_every=1", "train.device=cpu", *TINY_KWM_DET])
+    assert cfg.name == "kwm_det_pusht" and cfg.model.name == "kwm_det"  # the preset swapped the model group
+
+    out = train(cfg)                                               # 2 optimizer steps, then validation and a checkpoint
+    terms = ["L_rec_viz", "L_rec_proprio", "L_dyn", "L_rep", "L_var", "L_roll_match", "L_roll_rec_viz", "L_roll_rec_proprio"]
+    for k in terms + ["d_dyn", "d_rep", "delta_K_norm"]:            # every loss part is logged, for train and val
+        assert np.isfinite(out[k]) and np.isfinite(out[f"val_{k}"]), k
+    assert out["delta_K_norm"] > 0                                 # C's zero-initialized head has moved after the first step
+
+    saved = torch.load(tmp_path / "checkpoints" / "last.pt")       # the run checkpoint: trainable weights only
+    _, model = load_run(tmp_path)                                  # rebuilt from the saved config; a missing or extra key would raise
+    assert model.cfg.loss.window_len == 5 and model.encoder is None  # the saved config carries model.loss and load_encoder
+    for k , v in model.trainable_state_dict().items():
+        assert torch.equal(v , saved["model"][k]) , k               # every weight came back from the checkpoint
 
 
 def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):
