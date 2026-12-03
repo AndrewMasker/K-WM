@@ -184,7 +184,7 @@ class KWMDet(nn.Module):
     def init_belief(self , obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
         obs = self._encode_single_obs(obs)
         B = obs["visual"].shape[0]
-        K = torch.randn(B , self.cfg.n_K , self.cfg.d_K)
+        K = torch.randn(B , self.cfg.n_K , self.cfg.d_K , device=obs["visual"].device)
         for _ in range(self.cfg.init_belief_steps):
             K , _ , _ = self.corrector(K=K , obs=obs)
         return KWMDetBelief(K=K)
@@ -260,9 +260,9 @@ class KWMDet(nn.Module):
         # Stage 2: Open-loop 
         rollout_steps = self.cfg.loss.rollout_steps
         s = self.cfg.loss.rollout_stride
-        starting_index = torch.arange(start=0 , end=T-rollout_steps , step=s) # (ceil(T-rollout_steps/s),) or (n_chunks,)
+        starting_index = torch.arange(start=0 , end=T-rollout_steps , step=s , device=Ks.device) # (ceil(T-rollout_steps/s),) or (n_chunks,)
         n_chunks = starting_index.shape[0]
-        steps = torch.arange(start=1 , end=rollout_steps+1) # (h,)
+        steps = torch.arange(start=1 , end=rollout_steps+1 , device=Ks.device) # (h,)
         target_indices = starting_index[: , None] + steps[None , :] # (n_chunks , rollout_steps)
 
         K_start = Ks[: , starting_index].detach() # (B , n_chunks , n_K , d_K)
@@ -347,7 +347,7 @@ class KWMDet(nn.Module):
         Ks_flat = Ks.reshape(B*T , self.cfg.n_K , -1)
 
         # Generate random patch indices: (B*T , n_rec_patches)
-        patch_idx = torch.rand(B*T , self.cfg.n_patches).argsort(dim=1)[: , :self.cfg.loss.n_rec_patches] 
+        patch_idx = torch.rand(B*T , self.cfg.n_patches , device=Ks.device).argsort(dim=1)[: , :self.cfg.loss.n_rec_patches] 
 
         # Get predictions of decoded observations: (B*T , n_rec_patches , visual_dim) and (B*T , proprio_dim)
         pred = self.decoder(K=Ks_flat , patch_idx=patch_idx)
@@ -390,7 +390,7 @@ class KWMDet(nn.Module):
         """KWMDet's optimizer.
         """
         return [
-            torch.optim.AdamW(self.trainable_state_dict(), lr=self.cfg.lr, fused=self._fused_optimizer),
+            torch.optim.AdamW([p for p in self.param() if p.requires_grad], lr=self.cfg.lr, fused=self._fused_optimizer),
         ]
 
 def build(cfg: dict) -> "KWMDet":
