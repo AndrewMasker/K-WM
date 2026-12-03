@@ -31,7 +31,7 @@ $$
 (\mathbf{Z}^{\mathrm{obs}}_{t+1}, \mathbf{Z}^{\mathrm{glob}}_{t+1}) = \mathcal{R}(\hat{\mathbf{K}}_{t+1}, \mathbf{O}_{t+1})
 $$
 
-Implemented for deterministic K-WM in `PerceptionReadout` ([`kwm/models/kwm_det/perception.py`](../../kwm/models/kwm_det/perception.py)) and [`kwm/models/kwm_det/embeddings.py`](../../kwm/models/kwm_det/embeddings.py), with settings in `PerceptionConfig` ([`kwm/models/kwm_det/config.py`](../../kwm/models/kwm_det/config.py)):
+Implemented for all K-WM grounding variants in `PerceptionReadout` ([`kwm/models/kwm_core/perception.py`](../../kwm/models/kwm_core/perception.py)) and [`kwm/models/kwm_core/embeddings.py`](../../kwm/models/kwm_core/embeddings.py), with settings in `PerceptionConfig` ([`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)):
 
 1. Embed each available observation modality to the shared key/value width `perception.d_obs`:
    - **Visual (`VisualEmbedding`):** a bias-free linear projection of the raw patch features (`visual_dim → d_obs`) plus `PatchPositionEmbedding` (a fixed row-major 2D sin-cos grid on `[-1, 1]` with log-spaced frequencies from π/2 to 4π across `d_pos // 4` bands per axis, projected `d_pos → d_obs` without bias, plus one learned visual modality embedding `mod_emb`).
@@ -39,15 +39,15 @@ Implemented for deterministic K-WM in `PerceptionReadout` ([`kwm/models/kwm_det/
    - Concatenate both modalities along the token axis into `(B, n_patches + n_proprio, d_obs)`.
 2. Form the queries by concatenating K̂ₜ₊₁ (`n_K` predicted knowledge tokens of width `d_K`, so each token looks where P expects its content to be) with `perception.n_glob` learned global queries `x_q_glob` (independent of any knowledge token, so R can pick up parts of the observation that no single knowledge token asked for).
 3. One pre-norm multi-head cross-attention layer (`MultiHeadAttention`, `d_x_q = d_K`, `d_x_kv = d_obs`, inner width `d_K`, `perception.n_heads` heads; fused SDPA by default, explicit softmax when `return_attn=True`). No self-attention among queries and no residual from K̂, so each perception token depends only on its own query and the observation.
-4. Split into `z_obs` (`n_K` tokens, paired one-to-one with K̂) and `z_glob` (`n_glob` global perception tokens). Deterministic C's head mixes paired `[k̂ⁱ ‖ z_obsⁱ]` with `z_glob + glob_emb` (see [det_method_overview.md](../det_method_overview.md)); stochastic C's head lets each sample slot attend over these pairs (see [correction_model.md](correction_model.md)).
+4. Split into `z_obs` (`n_K` tokens, paired one-to-one with K̂) and `z_glob` (`n_glob` global perception tokens). C's head mixes paired `[k̂ⁱ ‖ z_obsⁱ]` with `z_glob + glob_emb` (see [../method_overview.md](../method_overview.md)).
 
-R uses the raw (not PCA'd) encoder features as keys and values. Any PCA belongs to the target side only.
+R uses the raw (not PCA'd) encoder features as keys and values. Any target shaping belongs to the grounding head only.
 
-**Variants / potential changes:** visual-only observation tokens in R (leaving proprioception solely as a decoder target L_prop), setting `perception.n_glob = 0` (already supported; recovers the pure per-knowledge-token readout), or adding position/modality embeddings before a single shared projection instead of projecting features and position separately into `d_obs`.
+**Variants / potential changes:** visual-only observation tokens in R (leaving proprioception solely as a readout target L_prop), setting `perception.n_glob = 0` (already supported; recovers the pure per-knowledge-token readout), or adding position/modality embeddings before a single shared projection instead of projecting features and position separately into `d_obs`.
 
 ## Losses that touch R
 
-- **L_var on Z**: per-dimension standard deviation of `z_obs` (and `z_glob` when `n_glob > 0`) across the batch, per token, kept above a threshold.
+- **L_var on Z**: per-dimension standard deviation of `z_obs` across the batch, per token, kept above a threshold.
 - Everything else reaches R only through C.
 
 R is never a training target. No loss compares Z with anything learned.
@@ -64,7 +64,7 @@ class Encoder(Protocol):   # frozen, runs offline
     name: str
     def __call__(self, frames) -> Tensor  # (B, N_m, d_m)
 
-class PerceptionReadout(nn.Module):       # kwm/models/kwm_det/perception.py
+class PerceptionReadout(nn.Module):       # kwm/models/kwm_core/perception.py
     def forward(self, K: Tensor, obs: dict[str, Tensor], return_attn: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
         """Returns (z_obs (B, n_K, d_K), z_glob (B, n_glob, d_K), attn or None)."""
 ```
@@ -73,5 +73,4 @@ class PerceptionReadout(nn.Module):       # kwm/models/kwm_det/perception.py
 
 - Single-frame input to V-JEPA 2: repeat the frame, or use a short clip window.
 - Whether `perception.n_glob > 0` helps over `n_glob = 0`, and whether feeding proprioception into R helps over visual-only R.
-- For stochastic K-WM: should the sample slots query O directly as well? See [samples.md](samples.md).
 - Which text or audio encoders to add, and which VLM layers and tokens if a VLM is used.

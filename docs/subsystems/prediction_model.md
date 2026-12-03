@@ -25,39 +25,36 @@ $$
 
 In stochastic K-WM, the slot and probability stages read only K̂ₜ₊₁ and the noise, not Kₜ or the action directly. Everything P knows about the next outcome is then in K̂ and Q, and C conditions on the same K̂ and Q, so the gap between π̂ and π measures exactly what the observation added.
 
-### Deterministic implementation (`kwm_det`)
+### Shared core implementation (`kwm_core`)
 
-Stage 1 is implemented for deterministic K-WM in `Predictor` ([`kwm/models/kwm_det/predictor.py`](../../kwm/models/kwm_det/predictor.py), configured by `PredictorConfig` in [`kwm/models/kwm_det/config.py`](../../kwm/models/kwm_det/config.py); see [../det_method_overview.md](../det_method_overview.md)):
+Stage 1 is implemented for all K-WM grounding variants in `Predictor` ([`kwm/models/kwm_core/predictor.py`](../../kwm/models/kwm_core/predictor.py), configured by `PredictorConfig` in [`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py); see [../method_overview.md](../method_overview.md)):
 
-- `Vec2TokensEmbedding` (`embeddings.py`) maps the flat chunked action `(B, frameskip * action_dim)` via one bias-free linear layer into `predictor.n_A` action tokens of width `d_K`, adding per-token `mod_emb`.
-- `[K, A]` goes through a pre-norm self-attention `Transformer` (`blocks.py`, with a trailing LayerNorm). The `n_K` knowledge rows are split off, passed through a zero-initialized `out_proj` (weights and bias 0), added in place to `K`, and normalized by the idempotent `K_norm` (`norms.py`).
+- `Vec2TokensEmbedding` (`kwm_core/embeddings.py`) maps the flat chunked action `(B, frameskip * action_dim)` via one bias-free linear layer into `predictor.n_A` action tokens of width `d_K`, adding per-token `mod_emb`.
+- `[K, A]` goes through a pre-norm self-attention `Transformer` (`kwm_core/blocks.py`, with a trailing LayerNorm). The `n_K` knowledge rows are split off, passed through a zero-initialized `out_proj` (weights and bias 0), added in place to `K`, and normalized by the idempotent `K_norm` (`kwm_core/norms.py`).
 - **Variants:** one token per env sub-action, cross-attention or FiLM action conditioning instead of joint self-attention, and input noise on K in the training loop (`Predictor.forward` itself does not add noise).
 
 ## Modes
 
-| Mode | Sample folded after this step | Used in |
+| Mode | Next state after P | Used in |
 | --- | --- | --- |
-| Real loop | Drawn from C's π | Training and acting |
-| Imagination | Drawn from P's π̂ | Planning, L_roll, overshooting, open-loop diagnostics |
-| Missing observation | Drawn from P's π̂ | Any step without an observation |
-
-In every mode the sample is folded by the same F, so an imagined rollout follows one coherent branch per step.
+| Real loop | Corrected by C (`kwm_core`), or sample drawn from C's π and folded by F (stochastic extension) | Training and acting |
+| Imagination | P applied to its own output (`kwm_core`), or sample drawn from P's π̂ and folded by F | Planning, open-loop rollouts, diagnostics |
+| Missing observation | P's prediction stands (`K_{t+1} = K̂_{t+1}`) | Any step without an observation |
 
 ## Training signals
 
-P has no loss of its own on imagined observations. It learns from:
+P learns from:
 
-- **L_rec** through K̂: the real-loop state is F(K̂, Q, S), so the decoder loss on it trains P's prediction directly, and Slot Attention through F's use of Q.
-- **L_dyn**: KL(sg(π) ‖ π̂), which trains the probability head to cover what C sees.
-- **L_roll**: best-of-N on long imagined rollouts, low weight.
-- **Latent overshooting** if open-loop rollouts drift: the same KL between P's k-step prediction and C's probabilities k steps later, with both made from the same imagined K̂ and noise so the slots match.
+- **Visual grounding** (`L_rec_viz` through `K_closed` in `kwm_rec`; `L_obs` directly through `K_hat_closed` in planned `kwm_jepa`) and **shared proprioception** (`L_prop`).
+- **L_dyn**: squared distance from `K_hat` to `sg(K)` floored at `tau` (or KL in the stochastic extension), which trains P to anticipate C.
+- **Open-loop rollout losses**: `L_roll_match` (latent overshooting), `L_roll_prop`, and visual open-loop grounding (`L_roll_rec_viz` / `L_roll_obs`).
 - **L_var** on the knowledge tokens.
 
 ## Stability measures that live in P
 
 | Measure | Why |
 | --- | --- |
-| Noise on P's inputs during training | P is trained on states folded from C's samples but rolled out on states folded from its own |
+| Noise on P's inputs during training (variant) | P is trained on corrected states but rolled out on its own predictions |
 | Residual update with zero-init output | Makes leaving slow properties (friction) alone the default |
 | Per-step normalization of K̂ | Stops scale drift over long rollouts |
 | Ensemble of P with disagreement penalty (fallback) | Planner exploitation |
@@ -65,20 +62,18 @@ P has no loss of its own on imagined observations. It learns from:
 ## Interface
 
 ```python
-class Predictor(nn.Module):               # stochastic K-WM (design)
-    def forward(self, k, action_chunk, eps) -> tuple[Tensor, Tensor, Tensor]:
-        """Returns (k_hat, slots, pi_hat)."""
-    def probs(self, k_hat, slots) -> Tensor:
-        """π̂ from K̂ and Q alone. Used to recompute π̂."""
-
-class DetPredictor(nn.Module):            # kwm/models/kwm_det/predictor.py (Predictor)
+class Predictor(nn.Module):               # kwm/models/kwm_core/predictor.py (implemented)
     def forward(self, K: Tensor, a: Tensor) -> Tensor:
         """Returns K_hat of shape (B, n_K, d_K)."""
+
+class StochasticPredictor(nn.Module):     # future stochastic extension (design)
+    def forward(self, k, action_chunk, eps) -> tuple[Tensor, Tensor, Tensor]:
+        """Returns (k_hat, slots, pi_hat)."""
 ```
 
 ## Open questions
 
-- Action conditioning variants: `Vec2TokensEmbedding` over the whole chunk (current `kwm_det`) vs. one token per sub-action vs. cross-attention or FiLM.
+- Action conditioning variants: `Vec2TokensEmbedding` over the whole chunk (current `kwm_core`) vs. one token per sub-action vs. cross-attention or FiLM.
 - Input-noise scale and where it is added in the training loop.
-- Number of Slot Attention iterations (stochastic K-WM).
-- Depth and width trade-offs for Push-T (`kwm_det`'s starting defaults live in `PredictorConfig`; P runs candidates × worlds × horizon × iterations times per planning step, so its cost sets the planning budget — see [planning.md](planning.md)).
+- Depth and width trade-offs for Push-T (`kwm_core`'s starting defaults live in `PredictorConfig`; P runs candidates × horizon × iterations times per planning step, so its cost sets the planning budget — see [planning.md](planning.md)).
+- Number of Slot Attention iterations (future stochastic extension).

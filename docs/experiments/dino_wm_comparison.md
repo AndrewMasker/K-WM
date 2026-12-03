@@ -104,32 +104,32 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 196
 | --- | --- | --- |
 | DINO-WM, released Push-T checkpoint | Their model, their planner config, our capped protocol | Does our harness reproduce 0.86 open-loop and about 0.90 MPC? |
 | DINO-WM, retrained by us | Same data, 3 seeds | Spread of the baseline (the paper itself shows 0.90 and 0.92) |
-| K-WM, full | As in the overview, matched search and cost | Main result |
-| K-WM, deterministic | No samples, no KL; C's correction written directly into K | Do the samples matter on Push-T? |
-| K-WM, C writes K | C adds an unpriced residual to K beside its samples | Does the "C outputs only probabilities" rule matter? |
-| K-WM, separate imagination fold | A second fold function for imagined steps | Does sharing one F between the real loop and imagination matter? |
-| K-WM, no L_roll | Best-of-N rollout loss off | Is the rollout loss needed for planning? |
-| K-WM, N = 1 vs 4, β = 0 vs > 0 | Planner settings | What do sampled worlds and risk aversion buy? |
-| K-WM, 64-patch image-only cost | The overview's planning cost | How much does the cheaper cost lose? |
-| K-WM, N_k = 16, 64 (default), 196 | State size; 196 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops, and does a full patch-grid's worth of tokens help? |
-| K-WM, N_s = 8, 16 (default), 32 | Number of sample slots, at fixed n_g × n_c and fixed free bits per slot (256, 512, 1,024 bits per step) | How many bits per step does Push-T need? |
+| **K-WM-Rec (`kwm_rec`)** | Shared `kwm_core` filter + vision-only decoder D, matched search and cost | Main reconstruction-grounded K-WM result |
+| **K-WM-JEPA (`kwm_jepa`)** | Exact same `kwm_core` filter, cached DINOv2 tokens, `ProprioReadout`, and optimizer + stateless RDMReg target encoder E and head H | How does reconstruction-free JEPA grounding compare like-for-like against reconstruction? |
+| `kwm_rec` vs. `kwm_jepa`, `l_prop = 0` | Turn off shared `ProprioReadout` in both models | Pure vision-only grounding comparison without proprioception |
+| `kwm_rec`, no open-loop rollout loss | `loss.rollout_steps = 0` | Is Stage 2 open-loop supervision needed for planning? |
+| `kwm_rec`, 64-patch image-only cost | Subset visual cost without proprio | How much does the cheaper planning cost lose? |
+| `kwm_rec` / `kwm_jepa`, `n_K = 16, 32, 64, 196` | State size; 196 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops? |
+| `kwm_jepa` follow-ups (separate experiments) | End-to-end pixel ViT, sparse K, or dense SIGReg (`p = 2`) vs. sparse RDMReg (`p = 1`) | What do JEPA-specific architecture/geometry choices add beyond the like-for-like comparison? |
+| Future stochastic extension ([../stochastic_extension.md](../stochastic_extension.md)) | Adds sample slots Q, categorical samples S, fold model F, and multi-world planning | What do samples and branching buy under occlusion or uncertain contacts? |
 
 The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.
 
 ### 5. Beyond fully observed Push-T
 
-Fully observed Push-T does not test object permanence, which is K's main claimed advantage over a per-frame patch state.
+Fully observed Push-T does not test object permanence or resistance to visual distractors.
 
 - **Occluded Push-T.** Same dataset and goals, with an occluder over part of the board for a stretch of each episode at evaluation, and optionally in training. DINO-WM's released checkpoint can be run on the same frames, so a first look needs no new baseline training.
+- **Distractor Push-T.** Add unpredictable background clutter/textures to test where reconstruction (`kwm_rec`) wastes capacity while JEPA (`kwm_jepa`) should pull ahead.
 - **DINO-WM's other environments.** Paper Table 1 and Table 11 list PointMaze (2,000 trajectories, 0.98), Wall (1,920 trajectories, 0.96), Reacher (3,000 trajectories, 0.92), and Rope and Granular (1,000 trajectories each, scored by Chamfer distance). Wall is the most likely to need memory of something not currently in view. Which of these have released checkpoints is still to be checked in the repo README.
 
 ## Order of work
 
 1. Reproduce DINO-WM's Push-T numbers with their checkpoint, using our capped-MPC harness.
 2. Build the feature cache from `pusht_noise`.
-3. Train K-WM full and deterministic, 1 seed each, and run the rollout-error and fold-sensitivity diagnostics before any planning.
-4. Plan with both at 30 and at 4 CEM iterations, then fill in seeds and ablations.
-5. Occluded Push-T.
+3. Wire belief-based CEM planning (`encode_goal` / `goal_cost`) and train `kwm_rec` (1 seed first) to establish the reconstruction baseline and diagnostics.
+4. Implement `kwm_jepa` on the same cached DINOv2 tokens and compare directly against `kwm_rec` at 30 and 4 CEM iterations, then fill in seeds and ablations.
+5. Occluded and distractor Push-T.
 
 ## Decided
 

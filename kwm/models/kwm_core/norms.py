@@ -1,4 +1,4 @@
-"""Idempotent per-token normalizations for the knowledge state K (see docs/det_method_overview.md).
+"""Idempotent per-token normalizations for the knowledge state K (see docs/method_overview.md).
 
 Every update to K — by the prediction model P and by the correction model C —
 ends with one of these normalizations so open-loop rollouts stay on a fixed

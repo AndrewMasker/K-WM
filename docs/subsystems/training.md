@@ -55,12 +55,18 @@ backprop through the window; carry K detached into the next window of the same e
 
 **First step.** The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits, 512 at the starting sizes. It may draw more slots than later steps, or be replaced by a burn-in over a few frames and actions.
 
-## Deterministic implementation (`kwm_det`)
+## Shared filter & K-WM-Rec implementation (`kwm_core`, `kwm_rec`)
 
-The deterministic variant has no samples, fold model or KL: its objective and loop are in [../det_method_overview.md](../det_method_overview.md#training-loop). It is implemented as `KWMDet.loss` in [`kwm/models/kwm_det/model.py`](../../kwm/models/kwm_det/model.py), with every loss weight, the free distance τ, the window length, the rollout length and stride, and the number of decoded patches in `LossConfig` ([`kwm/models/kwm_det/config.py`](../../kwm/models/kwm_det/config.py)). It trains through the shared loop in `kwm/train.py`:
+The implemented training loop and objective are in [../method_overview.md](../method_overview.md#training-loop):
+
+- **Shared filter pass (`KWMBase._run_filter_losses` in [`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py)):** runs the closed-loop filter and open-loop rollouts, computes `L_prop`, `L_dyn`, `L_rep`, `L_var`, `L_roll_match`, and `L_roll_prop` (weights and floors in `CoreLossConfig`, [`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)), and returns an autograd-connected `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open`).
+- **Reconstruction grounding (`KWMRec.loss` in [`kwm/models/kwm_rec/model.py`](../../kwm/models/kwm_rec/model.py)):** adds `L_rec_viz` and `L_roll_rec_viz` on `loss.n_rec_patches` random visual patches (`RecLossConfig` in [`kwm/models/kwm_rec/config.py`](../../kwm/models/kwm_rec/config.py)).
+- **JEPA grounding (planned `kwm_jepa`):** will attach `L_obs`, `L_roll_obs`, and `L_rdmreg` on top of the same `FilterRollout` from `KWMBase._run_filter_losses`.
+
+`kwm_rec` trains through the shared loop in `kwm/train.py`:
 
 ```
-uv run python -m kwm.train experiment=kwm_det_pusht data.use_cache=true model.load_encoder=false model.loss.tau=0.02
+uv run python -m kwm.train experiment=kwm_rec_pusht data.use_cache=true model.load_encoder=false model.loss.tau=0.02
 ```
 
 ## Data

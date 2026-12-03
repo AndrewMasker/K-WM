@@ -1,21 +1,20 @@
-"""Deterministic K-WM's settings: the one place each setting and its default is written.
+"""Shared K-WM filter configuration dataclasses (single source of truth for kwm_core).
 
-Shared state, observation and action dimensions live on ``KWMDetConfig`` so
-each value is defined once. Module-specific settings live in nested dataclasses
-so fields do not need per-module suffixes:
+All runnable K-WM model variants (such as ``kwm_rec``) inherit their filter
+settings from ``KWMCoreConfig`` and their core training-loss settings from
+``CoreLossConfig``, adding only their own visual grounding head and loss keys:
 
-- ``PerceptionConfig``: ``cfg.perception`` (perception.py, embeddings.py)
-- ``PredictorConfig``:  ``cfg.predictor``  (predictor.py)
-- ``CorrectorConfig``:  ``cfg.corrector``  (corrector.py)
-- ``DecoderConfig``:    ``cfg.decoder``    (decoder.py)
-- ``LossConfig``:       ``cfg.loss``       (model.py)
+- ``PerceptionConfig``:     ``cfg.perception``      (perception.py, embeddings.py)
+- ``PredictorConfig``:      ``cfg.predictor``       (predictor.py)
+- ``CorrectorConfig``:      ``cfg.corrector``       (corrector.py)
+- ``ProprioReadoutConfig``: ``cfg.proprio_readout`` (proprio.py)
+- ``CoreLossConfig``:       base for each model's ``cfg.loss`` (base.py)
 
-Hydra and ``KWMDet.from_config(...)`` merge nested dicts and dotted overrides
-(e.g. ``model.predictor.depth=4``, ``model.corrector.n_heads=4``) onto
-``KWMDetConfig``, so unknown keys or wrong types inside any sub-config fail
-at startup.
+``KWMCoreConfig`` deliberately omits ``name`` and ``loss`` so each concrete
+model dataclass declares them once with its own exact type (no field-type
+overrides in OmegaConf structured configs).
 
-Kept free of torch so the config schemas can load without the model code.
+Kept free of torch so Hydra schemas load without importing PyTorch or model code.
 """
 
 from __future__ import annotations
@@ -56,39 +55,32 @@ class CorrectorConfig:
 
 
 @dataclass
-class DecoderConfig:
-    """Observation decoder D (decoder.py)."""
+class ProprioReadoutConfig:
+    """Standalone proprioception readout head on K (proprio.py)."""
 
-    d_dec: int = 256                    # query token width inside the decoder; must be divisible by n_heads
-    depth: int = 2                      # depth of the decoder's cross-attention transformer
-    n_heads: int = 8                    # attention heads for the decoder; must divide d_dec
-    d_pos: int = 64                     # width of the visual sin-cos position code; must be divisible by 4
-    hidden_ratio: float = 4.0           # MLP expansion factor inside the decoder's transformer
-    dropout: float = 0.0                # dropout for the decoder during training
-    viz_target_layernorm: bool = True   # whether to use parameter-free layernorm on the visual targets
+    d_prop: int = 128                   # query token width inside the readout; must be divisible by n_heads
+    depth: int = 1                      # depth of the readout's cross-attention transformer
+    n_heads: int = 4                    # attention heads for the readout; must divide d_prop
+    hidden_ratio: float = 4.0           # MLP expansion factor inside the readout's transformer
+    dropout: float = 0.0                # dropout for the readout during training
 
 
 @dataclass
-class LossConfig:
-    """Training-loss settings for ``KWMDet.loss`` and ``KWMDet.train_window`` (see docs/det_method_overview.md)."""
+class CoreLossConfig:
+    """Shared filter and proprioception loss settings for ``KWMBase._run_filter_losses`` (see docs/method_overview.md)."""
 
-    # Windows and patch subsampling
+    # Windows and open-loop rollouts
     window_len: int = 21                # frames per training window: n * rollout_steps + 1, so the rollout chunks tile it
-    n_rec_patches: int = 64             # visual patches decoded per state for L_rec_viz and L_roll_rec_viz (of n_patches)
-
-    # Open-loop rollouts
     rollout_steps: int = 4              # P steps per open-loop chunk (0 skips Stage 2 open-loop rollouts)
     rollout_stride: int = 1             # frames between chunk starts: 1 starts a chunk at every frame, rollout_steps tiles them
 
     # Loss weights (each term is multiplied by its l_<term>)
-    l_rec_viz: float = 1.0              # L_rec_viz: decoded visual tokens of the corrected states vs. the real frames
-    l_rec_proprio: float = 1.0          # L_rec_proprio: decoded proprio of the corrected states vs. the measured proprio
+    l_prop: float = 1.0                 # L_prop: proprio readout of the corrected states vs. the measured proprio (0 disables)
     l_dyn: float = .5                   # L_dyn: P's prediction K_hat vs. C's corrected K (trains P)
     l_rep: float = .1                   # L_rep: C's corrected K vs. P's prediction K_hat (keeps C's corrections small)
     l_var: float = 1.0                  # L_var: floor on the across-batch std of K and z_obs
     l_roll_match: float = .1            # L_roll_match: open-loop K_hats vs. the closed-loop Ks at the same steps
-    l_roll_rec_viz: float = .1          # L_roll_rec_viz: decoded visual tokens of the open-loop states vs. the real frames
-    l_roll_rec_proprio: float = .1      # L_roll_rec_proprio: decoded proprio of the open-loop states vs. the measured proprio
+    l_roll_prop: float = .1             # L_roll_prop: proprio readout of the open-loop states vs. the real proprio
 
     # Floors
     tau: float = .01                    # free distance: L_dyn, L_rep and L_roll_match do not penalize distances below this
@@ -97,11 +89,9 @@ class LossConfig:
     gamma_var: float = 0.5              # std that L_var asks of every position of K and z_obs, across the batch
 
     def __post_init__(self) -> None:
-        """Reject invalid window, rollout, patch-count and floor settings at startup."""
+        """Reject invalid window, rollout and floor settings at startup."""
         if self.window_len < 2:                                        # closed loop needs at least one predict/correct transition
             raise ValueError(f"loss.window_len must be >= 2; got {self.window_len}")
-        if self.n_rec_patches < 1:                                     # L_rec_viz must decode at least one patch
-            raise ValueError(f"loss.n_rec_patches must be >= 1; got {self.n_rec_patches}")
         if self.rollout_steps < 0:                                     # 0 disables open-loop rollouts; negatives are invalid
             raise ValueError(f"loss.rollout_steps must be >= 0; got {self.rollout_steps}")
         if self.rollout_steps > 0 and self.window_len <= self.rollout_steps:  # leaves zero open-loop chunks -> NaN loss
@@ -115,14 +105,13 @@ class LossConfig:
 
 
 @dataclass
-class KWMDetConfig:
-    """Every deterministic K-WM model setting, with Push-T defaults."""
+class KWMCoreConfig:
+    """Shared K-WM filter settings inherited by every concrete K-WM model config, with Push-T defaults."""
 
-    # How to build it (read by the registry and KWMDet.from_config, not by the network)
-    name: str = "kwm_det"               # the package kwm/registry.py imports (kwm/models/kwm_det/)
+    # How to build the frozen visual backbone (read by KWMBase.__init__, not by the network)
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
-    # Knowledge state K (shared across perception, predictor, corrector and decoder)
+    # Knowledge state K (shared across perception, predictor, corrector, proprio readout and grounding heads)
     n_K: int = 32                       # number of knowledge tokens in K
     d_K: int = 256                      # width of each knowledge token (divisible by perception/predictor/corrector n_heads)
     K_norm: str = "rmsnorm"             # idempotent norm on updated K: layernorm | rmsnorm | sphericalnorm
@@ -138,24 +127,21 @@ class KWMDetConfig:
     img_size: int = 224                 # frames arrive at this size; DINOv2 then sees 196 px
     encoder: str = "dinov2_vits14"      # torch.hub name of the frozen encoder
 
-    # Submodule architectures (nested dataclasses: model.<part>.<field>)
+    # Shared submodule architectures (nested dataclasses: model.<part>.<field>)
     perception: PerceptionConfig = field(default_factory=PerceptionConfig)
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
     corrector: CorrectorConfig = field(default_factory=CorrectorConfig)
-    decoder: DecoderConfig = field(default_factory=DecoderConfig)
-    loss: LossConfig = field(default_factory=LossConfig)
+    proprio_readout: ProprioReadoutConfig = field(default_factory=ProprioReadoutConfig)
 
     # Optimizers (read by configure_optimizers)
     lr: float = 5e-4
 
     def __post_init__(self) -> None:
-        """Reject invalid knowledge-state counts and cross-field mismatches at startup."""
+        """Reject invalid knowledge-state counts at startup."""
         if self.n_K < 1:                                               # K must hold at least one token
             raise ValueError(f"n_K must be >= 1; got {self.n_K}")
         if self.init_belief_steps < 1:                                 # K_0 must run C on O_0 at least once
             raise ValueError(f"init_belief_steps must be >= 1; got {self.init_belief_steps}")
-        if self.loss.n_rec_patches > self.n_patches:                   # cannot sample more distinct patches than exist
-            raise ValueError(f"loss.n_rec_patches ({self.loss.n_rec_patches}) must be <= n_patches ({self.n_patches})")
 
     @property
     def model_action_dim(self) -> int:
