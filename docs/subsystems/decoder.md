@@ -19,10 +19,10 @@ Visual queries come from D's own `PatchPositionEmbedding` (separate from R's, at
 
 ### Target
 
-In `kwm_det`, `Decoder.visual_head` predicts full `visual_dim` (384) features directly (no PCA layer in `Decoder`), and `loss(batch)` / target preprocessing is not yet wired in `model.py`. The planned target-shaping pipeline (with PCA as a variant/potential change if full-dim reconstruction wastes capacity):
+In `kwm_det`, `Decoder.visual_head` predicts full `visual_dim` (384) features directly (no PCA layer in `Decoder`), and `KWMDet.visual_target` ([`model.py`](../../kwm/models/kwm_det/model.py)) shapes the real tokens before every comparison. The target-shaping pipeline (with PCA as a variant/potential change if full-dim reconstruction wastes capacity):
 
 1. Take the cached raw patch tokens Oₜ₊₁.
-2. Optionally LayerNorm each token with no learned parameters (so an untrained MSE loss starts near 1 per element, matching the scale the KL/distance weights assume).
+2. Optionally LayerNorm each token with no learned parameters (implemented as `decoder.viz_target_layernorm`, on by default) (so an untrained MSE loss starts near 1 per element, matching the scale the KL/distance weights assume).
 3. **Variant:** project with a fixed per-dataset PCA basis (64–128 components fitted on the training split), shrinking `visual_head`'s output width accordingly.
 4. Stop-gradient (nothing upstream is trainable, but say it anyway).
 
@@ -30,7 +30,7 @@ Loss is MSE per element.
 
 ### Which patches per step
 
-`Decoder.forward` accepts `patch_idx` as `None` (all patches), 1D `(M,)` (one shared subset across the batch, e.g. planning cost), or 2D `(B, M)` (a different subset per example). In training, the plan is M patches per step, half sampled uniformly and half sampled in proportion to how much each patch changed since the last frame (L2 of the normalized features). The uniform half keeps static but relevant content, like the goal region, answerable. In reserve: average 2×2 neighboring patches to go from 196 (14×14) to 49 targets (or 256 to 64 for a 16×16 encoder).
+`Decoder.forward` accepts `patch_idx` as `None` (all patches), 1D `(M,)` (one shared subset across the batch, e.g. planning cost), or 2D `(B, M)` (a different subset per example). In training, `KWMDet.decode_random_patches` decodes `loss.n_rec_patches` (M) patches per state, chosen uniformly at random. The plan is to sample half of them in proportion to how much each patch changed since the last frame (L2 of the normalized features), which is not implemented yet. The uniform half keeps static but relevant content, like the goal region, answerable. In reserve: average 2×2 neighboring patches to go from 196 (14×14) to 49 targets (or 256 to 64 for a 16×16 encoder).
 
 ### Uses
 

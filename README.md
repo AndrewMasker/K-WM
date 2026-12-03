@@ -20,13 +20,15 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth
 # Retrain DINO-WM:
 uv run python -m kwm.train
+# Train deterministic K-WM (training only for now; kwm.eval has no planner for it yet):
+uv run python -m kwm.train experiment=kwm_det_pusht data.use_cache=true model.load_encoder=false
 ```
 
-DINO-WM on Push-T is the default experiment, so these need no `experiment=`. See [docs/subsystems/dino_wm_baseline.md](docs/subsystems/dino_wm_baseline.md#running-it) for what the download fetches, training and the token cache.
+DINO-WM on Push-T is the default experiment, so the DINO-WM commands need no `experiment=`. See [docs/subsystems/dino_wm_baseline.md](docs/subsystems/dino_wm_baseline.md#running-it) for what the download fetches, training and the token cache.
 
 ## Code layout
 
-The DINO-WM baseline and the pipeline it runs on are complete. Deterministic K-WM's core modules live in `kwm/models/kwm_det/` (with training loss, Hydra config and planner wiring in progress); stochastic K-WM is designed in the docs with no code yet.
+The DINO-WM baseline and the pipeline it runs on are complete. Deterministic K-WM lives in `kwm/models/kwm_det/` and trains through the same pipeline (`experiment=kwm_det_pusht`); its planner integration is in progress; stochastic K-WM is designed in the docs with no code yet.
 
 ```
 kwm/

@@ -6,7 +6,7 @@ Deterministic Knowledge-State World Model (**K-WM-Det**): continuous knowledge t
 
 | File | What it holds |
 | --- | --- |
-| [config.py](config.py) | `torch`-free `KWMDetConfig` and nested `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, and `DecoderConfig` dataclasses (single source of truth for all implemented `kwm_det` settings, types, and defaults) |
+| [config.py](config.py) | `torch`-free `KWMDetConfig` and nested `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, `DecoderConfig`, and `LossConfig` dataclasses (single source of truth for all implemented `kwm_det` settings, types, and defaults; registered as the `kwm_det_schema` Hydra schema for [`configs/model/kwm_det.yaml`](../../../configs/model/kwm_det.yaml)) |
 | [norms.py](norms.py) | `K_NORMS`, `SphericalNorm`, and `make_K_norm`: idempotent, parameter-free per-token normalizations (`rmsnorm`, `layernorm`, `sphericalnorm`) applied after P and C |
 | [blocks.py](blocks.py) | Shared pre-norm `MultiHeadAttention` (fused SDPA with optional `return_attn` explicit fallback), `TransformerMLP`, `TransformerBlock`, `Transformer` (with trailing LayerNorm), and `make_2d_sincos` |
 | [embeddings.py](embeddings.py) | `PatchPositionEmbedding` (fixed 2D sin-cos grid + learned modality offset), `VisualEmbedding`, and `Vec2TokensEmbedding` (bias-free linear projections + per-token `mod_emb`) |
@@ -21,5 +21,5 @@ Deterministic Knowledge-State World Model (**K-WM-Det**): continuous knowledge t
 ## Implementation status
 
 - **Implemented and unit-tested (`tests/test_kwm_det.py`):** `config.py`, `norms.py`, `blocks.py`, `embeddings.py`, `encoder.py`, `perception.py`, `predictor.py`, `corrector.py`, `decoder.py`, and `KWMDet` construction / `from_config`.
-- **Written, not yet unit-tested:** `model.py` belief methods and training contract (`loss`, `configure_optimizers`, `train_window`, `trainable_state_dict`).
-- **In progress:** Hydra schema registration (`kwm/config/schema.py`, `configs/model/`) and planner integration.
+- **Trained end to end (`tests/test_pipeline.py::test_kwm_det_trains_from_cache_and_reloads_from_its_run_folder`):** the training contract in `model.py` (`loss`, `configure_optimizers`, `train_window`, `trainable_state_dict`) through `experiment=kwm_det_pusht`, the Hydra schema (`kwm_det_schema` in `kwm/config/schema.py`, `configs/model/kwm_det.yaml`), and reloading from the run folder (`load_run`).
+- **In progress:** planner integration, so `kwm.eval` can run K-WM-Det.

@@ -6,7 +6,8 @@ at the top of its YAML), so a misspelled key or wrong type fails at startup
 instead of being silently ignored.
 
 How it fits together: the dataclass fields below (plus ``DinoWMConfig`` and
-``CEMConfig`` in kwm/models/dino_wm/config.py) are the single source of truth
+``CEMConfig`` in kwm/models/dino_wm/config.py, and ``KWMDetConfig`` in
+kwm/models/kwm_det/config.py) are the single source of truth
 for every setting, its type and its default. Hydra starts from each dataclass
 and merges the YAML and command-line overrides on top, so ``seed=abc``,
 ``train.batch_size=lots``, ``data.use_cahce=true`` or ``suite.n_goal=5`` all
@@ -186,4 +187,4 @@ def register_schemas() -> None:
     cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)         # configs/model/dino_wm.yaml
     cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)      # configs/planner/dino_wm_cem.yaml
     from kwm.models.kwm_det.config import KWMDetConfig                        # torch-free
-    cs.store(group="model", name="kwm_det_schema", node=KWMDetConfig)         # configs/model/dino_wm.yaml
+    cs.store(group="model", name="kwm_det_schema", node=KWMDetConfig)         # configs/model/kwm_det.yaml

@@ -1,7 +1,7 @@
-# KWM-Det (kwm/models/kwm_det). Every setting, its type and its default
-# (DINO-WM's Push-T values) is in DinoWMConfig, kwm/models/dino_wm/config.py.
-# This file only links the model to the data config. Override any setting from
-# the command line, e.g. model.depth=4 or model.checkpoint=<path>/model_latest.pth.
+# Deterministic K-WM (kwm/models/kwm_det). Every setting, its type and its default
+# (Push-T values) is in KWMDetConfig, kwm/models/kwm_det/config.py, with the training-loss
+# settings in its nested LossConfig. This file only links the model to the data config.
+# Override any setting from the command line, e.g. model.n_K=64 or model.loss.tau=0.02.
 defaults:
   - kwm_det_schema    # KWMDetConfig: unknown keys and wrong types fail at startup
   - _self_
