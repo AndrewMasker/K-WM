@@ -390,7 +390,7 @@ class KWMDet(nn.Module):
         """KWMDet's optimizer.
         """
         return [
-            torch.optim.AdamW([p for p in self.param() if p.requires_grad], lr=self.cfg.lr, fused=self._fused_optimizer),
+            torch.optim.AdamW([p for p in self.parameters() if p.requires_grad], lr=self.cfg.lr, fused=self._fused_optimizer),
         ]
 
 def build(cfg: dict) -> "KWMDet":
