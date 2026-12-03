@@ -8,6 +8,7 @@ so fields do not need per-module suffixes:
 - ``PredictorConfig``:  ``cfg.predictor``  (predictor.py)
 - ``CorrectorConfig``:  ``cfg.corrector``  (corrector.py)
 - ``DecoderConfig``:    ``cfg.decoder``    (decoder.py)
+- ``LossConfig``:       ``cfg.loss``       (model.py)
 
 Hydra and ``KWMDet.from_config(...)`` merge nested dicts and dotted overrides
 (e.g. ``model.predictor.depth=4``, ``model.corrector.n_heads=4``) onto
@@ -66,6 +67,7 @@ class DecoderConfig:
     dropout: float = 0.0                # dropout for the decoder during training
     viz_target_layernorm: bool = True   # whether to use parameter-free layernorm on the visual targets
 
+
 @dataclass
 class LossConfig:
     """Training-loss settings for ``KWMDet.loss`` and ``KWMDet.train_window`` (see docs/det_method_overview.md)."""
@@ -75,7 +77,7 @@ class LossConfig:
     n_rec_patches: int = 64             # visual patches decoded per state for L_rec_viz and L_roll_rec_viz (of n_patches)
 
     # Open-loop rollouts
-    rollout_steps: int = 4              # P steps per open-loop chunk
+    rollout_steps: int = 4              # P steps per open-loop chunk (0 skips Stage 2 open-loop rollouts)
     rollout_stride: int = 1             # frames between chunk starts: 1 starts a chunk at every frame, rollout_steps tiles them
 
     # Loss weights (each term is multiplied by its l_<term>)
@@ -90,7 +92,26 @@ class LossConfig:
 
     # Floors
     tau: float = .01                    # free distance: L_dyn, L_rep and L_roll_match do not penalize distances below this
-    gamma_var: float = 1.0              # std that L_var asks of every position of K and z_obs, across the batch
+    # RMSNorm/LayerNorm pin per-token RMS to 1, so 1.0 sits at the ceiling and penalizes shared non-zero means.
+    # Scale by 1 / sqrt(d_K) if ablating sphericalnorm.
+    gamma_var: float = 0.5              # std that L_var asks of every position of K and z_obs, across the batch
+
+    def __post_init__(self) -> None:
+        """Reject invalid window, rollout, patch-count and floor settings at startup."""
+        if self.window_len < 2:                                        # closed loop needs at least one predict/correct transition
+            raise ValueError(f"loss.window_len must be >= 2; got {self.window_len}")
+        if self.n_rec_patches < 1:                                     # L_rec_viz must decode at least one patch
+            raise ValueError(f"loss.n_rec_patches must be >= 1; got {self.n_rec_patches}")
+        if self.rollout_steps < 0:                                     # 0 disables open-loop rollouts; negatives are invalid
+            raise ValueError(f"loss.rollout_steps must be >= 0; got {self.rollout_steps}")
+        if self.rollout_steps > 0 and self.window_len <= self.rollout_steps:  # leaves zero open-loop chunks -> NaN loss
+            raise ValueError(f"loss.window_len ({self.window_len}) must be > loss.rollout_steps ({self.rollout_steps})")
+        if self.rollout_stride < 1:                                    # torch.arange requires a positive step
+            raise ValueError(f"loss.rollout_stride must be >= 1; got {self.rollout_stride}")
+        if self.tau < 0:                                               # squared distance is non-negative
+            raise ValueError(f"loss.tau must be >= 0; got {self.tau}")
+        if self.gamma_var < 0:                                         # standard deviation is non-negative
+            raise ValueError(f"loss.gamma_var must be >= 0; got {self.gamma_var}")
 
 
 @dataclass
@@ -126,6 +147,15 @@ class KWMDetConfig:
 
     # Optimizers (read by configure_optimizers)
     lr: float = 5e-4
+
+    def __post_init__(self) -> None:
+        """Reject invalid knowledge-state counts and cross-field mismatches at startup."""
+        if self.n_K < 1:                                               # K must hold at least one token
+            raise ValueError(f"n_K must be >= 1; got {self.n_K}")
+        if self.init_belief_steps < 1:                                 # K_0 must run C on O_0 at least once
+            raise ValueError(f"init_belief_steps must be >= 1; got {self.init_belief_steps}")
+        if self.loss.n_rec_patches > self.n_patches:                   # cannot sample more distinct patches than exist
+            raise ValueError(f"loss.n_rec_patches ({self.loss.n_rec_patches}) must be <= n_patches ({self.n_patches})")
 
     @property
     def model_action_dim(self) -> int:

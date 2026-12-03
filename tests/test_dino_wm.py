@@ -599,3 +599,34 @@ def test_cem_encodes_start_image_once():
     mu_tok, hist_tok = plan_cem(model, tok_0, tok_g, cem, generator=torch.Generator().manual_seed(0),
                                 rollout_batch_size=4)
     assert torch.allclose(mu_img, mu_tok, atol=1e-6) and np.allclose(hist_img, hist_tok, atol=1e-6)
+
+
+def test_dino_wm_belief_batch_helpers_and_decode_patch_idx():
+    """DinoWMBelief supports len/expand_one/select and DinoWM.decode supports 1D and 2D patch_idx."""
+    model = tiny_model()
+    obs = random_obs(model, 3, 1)
+    belief = model.init_belief(obs)
+    assert len(belief) == 3
+
+    # expand_one returns a zero-copy batch of n copies of one goal; select gathers arbitrary indices.
+    exp = belief.expand_one(1, 4)
+    assert len(exp) == 4 and torch.equal(exp.z[0], belief.z[1]) and torch.equal(exp.z[3], belief.z[1])
+    sel = belief.select(torch.tensor([2, 0, 2]))
+    assert len(sel) == 3 and torch.equal(sel.z[0], belief.z[2]) and torch.equal(sel.z[1], belief.z[0])
+
+    full = model.decode(belief)
+    idx_1d = torch.tensor([0, 3, 1])
+    sub_1d = model.decode(belief, patch_idx=idx_1d)
+    assert torch.equal(sub_1d["visual"], full["visual"][:, idx_1d])
+    assert torch.equal(sub_1d["proprio"], full["proprio"])
+
+    idx_2d = torch.tensor([[0, 2], [3, 1], [1, 1]])
+    sub_2d = model.decode(belief, patch_idx=idx_2d)
+    expected = torch.stack([full["visual"][b, idx_2d[b]] for b in range(3)], dim=0)
+    assert torch.equal(sub_2d["visual"], expected)
+    assert torch.equal(sub_2d["proprio"], full["proprio"])
+
+    with pytest.raises(ValueError, match="batch size"):
+        model.decode(belief, patch_idx=torch.zeros(2, 2, dtype=torch.long))
+    with pytest.raises(ValueError, match="patch_idx"):
+        model.decode(belief, patch_idx=torch.zeros(3, 2, 1, dtype=torch.long))

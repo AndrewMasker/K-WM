@@ -212,8 +212,8 @@ def make_2d_sincos(h: int , w: int , dim: int) -> torch.Tensor:
     Returns:
         (h * w , dim) float tensor, row 0 left to right, then row 1, etc.
     """
-    if dim % 4 != 0:                                                   # 4 channels per frequency: sin(x), cos(x), sin(y), cos(y)
-        raise ValueError(f"dim must be divisible by 4; got {dim}")
+    if dim <= 0 or dim % 4 != 0:                                       # 4 channels per frequency: sin(x), cos(x), sin(y), cos(y)
+        raise ValueError(f"dim must be positive and divisible by 4; got {dim}")
     x = torch.linspace(-1.0 , 1.0 , w)                                 # column coordinates in [-1, 1]
     y = torch.linspace(-1.0 , 1.0 , h)                                 # row coordinates in [-1, 1]
     gy , gx = torch.meshgrid(y , x , indexing="ij")                    # each (h , w): gy varies down rows, gx across cols

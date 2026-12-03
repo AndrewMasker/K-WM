@@ -67,12 +67,26 @@ class KWMDetBelief:
 
     K: (b, n_K, d_K), normalized by ``K_norm`` (``norms.py``).
 
-    ``extras`` is unused by KWMDet; it is a place for a caller to hang extra
-    per-belief data without changing the class.
+    ``extras`` holds optional per-step diagnostics when ``correct`` is called
+    with ``record_diagnostics=True`` or ``return_attn=True`` (``delta_K``,
+    ``z_obs``, ``z_glob``, ``attn``), and is otherwise empty for callers to
+    use as needed.
     """
 
     K: torch.Tensor
     extras: dict[str, Any] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        """Batch size B of this belief."""
+        return self.K.shape[0]
+
+    def expand_one(self , index: int , n: int) -> "KWMDetBelief":
+        """Take batch element ``index`` and repeat it ``n`` times as a zero-copy view (for CEM candidates)."""
+        return KWMDetBelief(K=self.K[index : index + 1].expand(n , -1 , -1))
+
+    def select(self , indices: torch.Tensor) -> "KWMDetBelief":
+        """Gather batch elements by 1D integer tensor ``indices`` (for multi-goal CEM batching)."""
+        return KWMDetBelief(K=self.K[indices])
 
 
 class KWMDet(nn.Module):
@@ -263,39 +277,60 @@ class KWMDet(nn.Module):
     # The step-by-step predict/correct filter, for K-WM's belief planner and
     # rollout diagnostics. Each method returns a new belief and leaves the
     # caller's belief untouched.
-    def _init_K(self , obs_t: Mapping[str, torch.Tensor]) -> torch.Tensor:
+    def _init_K(self , obs_t: Mapping[str, torch.Tensor] ,
+                generator: torch.Generator | None = None) -> torch.Tensor:
         """One encoded frame {"visual": (b, n_patches, visual_dim), "proprio": (b, proprio_dim)} -> K_0 (b, n_K, d_K).
 
-        K starts as unlearned standard-normal draws, so the tokens start
-        distinct, and C corrects it ``init_belief_steps`` times on the same
-        frame. There is no P step: nothing leads into the first frame.
+        K starts as unlearned standard-normal draws projected onto ``K_norm``'s
+        manifold so the tokens start distinct and on-scale (including under
+        ``sphericalnorm``), and C corrects it ``init_belief_steps`` times on the
+        same frame. There is no P step: nothing leads into the first frame.
         """
         b = obs_t["visual"].shape[0]                                                    # batch size
-        K = torch.randn(b , self.cfg.n_K , self.cfg.d_K , device=obs_t["visual"].device)  # random start, one draw per token
+        K = torch.randn(b , self.cfg.n_K , self.cfg.d_K , device=obs_t["visual"].device ,
+                        dtype=obs_t["visual"].dtype , generator=generator)              # random start, one draw per token
+        K = self.corrector.norm(K)                                                      # start on K's manifold before pass 0
         for _ in range(self.cfg.init_belief_steps):                                     # each pass brings in more of the scene
             K , _ , _ = self.corrector(K=K , obs=obs_t)
         return K
 
-    def init_belief(self , obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
-        """First frame (b, 1, ...) -> the belief K_0 (see ``_init_K``)."""
-        return KWMDetBelief(K=self._init_K(self._encode_single_obs(obs)))
+    def init_belief(self , obs: Mapping[str, torch.Tensor] ,
+                    generator: torch.Generator | None = None) -> KWMDetBelief:
+        """First frame (b, 1, ...) -> the belief K_0 (see ``_init_K``).
+
+        Pass a ``generator`` to make K_0 reproducible per goal regardless of
+        batch size (e.g. matching a 1-goal viz run against a 50-goal plan run).
+        """
+        return KWMDetBelief(K=self._init_K(self._encode_single_obs(obs) , generator=generator))
 
     def predict(self , belief: KWMDetBelief , action: torch.Tensor) -> KWMDetBelief:
         """P: K_t and one action chunk (b, model_action_dim) -> the predicted belief K_hat_{t+1}."""
         return KWMDetBelief(K=self.predictor(K=belief.K , a=action))
 
-    def correct(self , belief: KWMDetBelief , obs: Mapping[str, torch.Tensor]) -> KWMDetBelief:
-        """C: the prediction K_hat_{t+1} and the frame that followed (b, 1, ...) -> the corrected belief K_{t+1}."""
-        K , _ , _ = self.corrector(K=belief.K , obs=self._encode_single_obs(obs))  # drop delta_K and z: only training logs them
+    def correct(self , belief: KWMDetBelief , obs: Mapping[str, torch.Tensor] , * ,
+                record_diagnostics: bool = False , return_attn: bool = False) -> KWMDetBelief:
+        """C: the prediction K_hat_{t+1} and the frame that followed (b, 1, ...) -> the corrected belief K_{t+1}.
+
+        When ``record_diagnostics`` or ``return_attn`` is True, the returned
+        belief's ``extras`` stores ``delta_K``, ``z_obs``, ``z_glob`` and
+        ``attn`` (softmax weights if ``return_attn=True``, else None) for
+        visualization and diagnostic suites. Both default to False for speed.
+        """
+        K , delta_K , z = self.corrector(K=belief.K , obs=self._encode_single_obs(obs) , return_attn=return_attn)
+        if record_diagnostics or return_attn:                                           # expose innovation and readout for viz/diagnostics
+            extras = {"delta_K": delta_K , "z_obs": z["z_obs"] , "z_glob": z["z_glob"] , "attn": z["attn"]}
+            return KWMDetBelief(K=K , extras=extras)
         return KWMDetBelief(K=K)
 
-    def decode(self , belief: KWMDetBelief) -> dict[str, torch.Tensor]:
-        """D: K -> {"visual": (b, n_patches, visual_dim), "proprio": (b, proprio_dim)}, every patch decoded.
+    def decode(self , belief: KWMDetBelief , patch_idx: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """D: K -> {"visual": (b, n_vis, visual_dim), "proprio": (b, proprio_dim)}.
 
+        ``patch_idx`` selects a 1D ``(M,)`` shared subset or 2D ``(b, M)``
+        per-example subset of patches (``None`` decodes all ``n_patches``).
         "visual" is in ``visual_target`` space, so compare it with real tokens
         only after passing them through ``visual_target``.
         """
-        return self.decoder(K=belief.K)
+        return self.decoder(K=belief.K , patch_idx=patch_idx)
 
     def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:
         """P alone, no corrections: K (b, n_K, d_K) and actions (b, h, model_action_dim) -> K_hat (b, h, n_K, d_K).
@@ -327,6 +362,11 @@ class KWMDet(nn.Module):
         obs = batch["obs"]
         action = batch["action"]                                     # (B, T, model_action_dim)
         B , T = action.shape[:2]                                     # batch size and frames per window
+        rollout_steps = self.cfg.loss.rollout_steps                  # steps per open-loop chunk (0 skips Stage 2)
+        if T < 2:                                                    # closed loop needs at least one transition
+            raise ValueError(f"loss needs at least 2 frames per window, got T={T}")
+        if rollout_steps > 0 and T <= rollout_steps:                 # Stage 2 needs at least one rollout chunk
+            raise ValueError(f"loss window length T={T} must be > loss.rollout_steps ({rollout_steps})")
 
         # ------------------------------------------ stage 1: closed loop
         # The filter, as it runs on a real robot: P predicts, C corrects.
@@ -336,7 +376,7 @@ class KWMDet(nn.Module):
         Ks = [K]                                                     # T corrected states K_0 .. K_{T-1}
         K_hats = []                                                  # T - 1 predictions K_hat_1 .. K_hat_{T-1}
         z_obs = []                                                   # T - 1 perception tokens, for L_var
-        delta_Ks = []                                                # T - 1 pre-norm corrections, for logging
+        delta_Ks = []                                                # T - 1 pre-norm corrections, for L_rep and logging
 
         for t in range(T - 1):
             K_hat = self.predictor(K=K , a=action[: , t])                                       # a_t: K_t -> K_hat_{t+1}
@@ -357,8 +397,11 @@ class KWMDet(nn.Module):
         L_rec_proprio = F.mse_loss(pred["proprio"] , obs["proprio"])
 
         # L_dyn and L_rep: one distance, with the stop-gradient on opposite sides.
+        # For d_rep, detach K_hats inside the residual skip norm(K_hat + delta_K) too:
+        # otherwise the identity skip sends a gradient into P opposing L_dyn.
         d_dyn = self.token_dist(K_hats , Ks[: , 1:].detach())        # (B, T - 1): trains P toward C's state
-        d_rep = self.token_dist(K_hats.detach() , Ks[: , 1:])        # (B, T - 1): prices C's correction
+        K_rep = self.corrector.norm(K_hats.detach() + delta_Ks)      # same value as Ks[: , 1:], skip detached from P
+        d_rep = self.token_dist(K_hats.detach() , K_rep)             # (B, T - 1): prices C's correction
         L_dyn = d_dyn.clamp(min=self.cfg.loss.tau).mean()            # floor per step, then average, so quiet steps
         L_rep = d_rep.clamp(min=self.cfg.loss.tau).mean()            # do not switch off the gradient of busy ones
 
@@ -369,29 +412,33 @@ class KWMDet(nn.Module):
         # P alone, as when planning: from each start state, roll rollout_steps
         # steps with the actions actually taken and no corrections. All chunks
         # are independent, so they are folded into the batch and rolled together.
-        rollout_steps = self.cfg.loss.rollout_steps                                    # steps per chunk
-        start_index = torch.arange(start=0 , end=T - rollout_steps ,                    # (n_chunks,): last start + rollout_steps = T - 1
-                                   step=self.cfg.loss.rollout_stride , device=Ks.device)
-        steps = torch.arange(start=1 , end=rollout_steps + 1 , device=Ks.device)        # (rollout_steps,): 1 .. rollout_steps
-        target_index = start_index[: , None] + steps[None , :]                          # (n_chunks, rollout_steps): frame of each imagined state
-        n_chunks = start_index.shape[0]
+        if rollout_steps > 0:
+            start_index = torch.arange(start=0 , end=T - rollout_steps ,                    # (n_chunks,): last start + rollout_steps = T - 1
+                                       step=self.cfg.loss.rollout_stride , device=Ks.device)
+            steps = torch.arange(start=1 , end=rollout_steps + 1 , device=Ks.device)        # (rollout_steps,): 1 .. rollout_steps
+            target_index = start_index[: , None] + steps[None , :]                          # (n_chunks, rollout_steps): frame of each imagined state
+            n_chunks = start_index.shape[0]
 
-        K_start = Ks[: , start_index].detach()                                          # (B, n_chunks, n_K, d_K): detached, so only P trains
-        action_roll = action[: , target_index - 1]                                      # (B, n_chunks, rollout_steps, model_action_dim): a_s .. a_{s+h-1}
-        K_roll = self.open_loop_rollout(K=K_start.flatten(0 , 1) ,                      # (B * n_chunks, n_K, d_K)
-                                        action=action_roll.flatten(0 , 1))              # (B * n_chunks, rollout_steps, model_action_dim)
-        K_roll = K_roll.unflatten(0 , (B , n_chunks))                                   # (B, n_chunks, rollout_steps, n_K, d_K)
+            K_start = Ks[: , start_index].detach()                                          # (B, n_chunks, n_K, d_K): detached, so only P trains
+            action_roll = action[: , target_index - 1]                                      # (B, n_chunks, rollout_steps, model_action_dim): a_s .. a_{s+h-1}
+            K_roll = self.open_loop_rollout(K=K_start.flatten(0 , 1) ,                      # (B * n_chunks, n_K, d_K)
+                                            action=action_roll.flatten(0 , 1))              # (B * n_chunks, rollout_steps, model_action_dim)
+            K_roll = K_roll.unflatten(0 , (B , n_chunks))                                   # (B, n_chunks, rollout_steps, n_K, d_K)
 
-        # L_roll_match: imagined states against the closed-loop states at the same steps.
-        K_roll_target = Ks[: , target_index].detach()                                   # (B, n_chunks, rollout_steps, n_K, d_K): detached, so C is not pulled toward P
-        d_roll = self.token_dist(K_roll , K_roll_target)                                # (B, n_chunks, rollout_steps)
-        L_roll_match = d_roll.clamp(min=self.cfg.loss.tau).mean()
+            # L_roll_match: imagined states against the closed-loop states at the same steps.
+            K_roll_target = Ks[: , target_index].detach()                                   # (B, n_chunks, rollout_steps, n_K, d_K): detached, so C is not pulled toward P
+            d_roll = self.token_dist(K_roll , K_roll_target)                                # (B, n_chunks, rollout_steps)
+            L_roll_match = d_roll.clamp(min=self.cfg.loss.tau).mean()
 
-        # L_roll_rec: D decodes the imagined states against the real frames at the same steps.
-        obs_roll = self.extract_obs(obs=obs , at=target_index)                          # (B, n_chunks, rollout_steps, ...) for both entries
-        pred_roll , visual_targets_roll = self.decode_random_patches(K=K_roll , obs=obs_roll)
-        L_roll_rec_viz = F.mse_loss(pred_roll["visual"] , visual_targets_roll)
-        L_roll_rec_proprio = F.mse_loss(pred_roll["proprio"] , obs_roll["proprio"])
+            # L_roll_rec: D decodes the imagined states against the real frames at the same steps.
+            obs_roll = self.extract_obs(obs=obs , at=target_index)                          # (B, n_chunks, rollout_steps, ...) for both entries
+            pred_roll , visual_targets_roll = self.decode_random_patches(K=K_roll , obs=obs_roll)
+            L_roll_rec_viz = F.mse_loss(pred_roll["visual"] , visual_targets_roll)
+            L_roll_rec_proprio = F.mse_loss(pred_roll["proprio"] , obs_roll["proprio"])
+        else:                                                                               # rollout_steps == 0: Stage 2 disabled
+            L_roll_match = Ks.new_zeros(())
+            L_roll_rec_viz = Ks.new_zeros(())
+            L_roll_rec_proprio = Ks.new_zeros(())
 
         # ------------------------------------------------------- total
         w = self.cfg.loss                                            # the loss weights
@@ -416,9 +463,9 @@ class KWMDet(nn.Module):
             "L_roll_rec_viz"     : L_roll_rec_viz ,
             "L_roll_rec_proprio" : L_roll_rec_proprio ,
             # Diagnostics, logged only:
-            "d_dyn"              : d_dyn.mean() ,                    # K_hat-to-K distance before the tau floor
-            "d_rep"              : d_rep.mean() ,                    # the same distance (equal in value to d_dyn)
-            "delta_K_norm"       : delta_Ks.norm(dim=-1).mean() ,    # mean size of C's correction per token
+            "d_dyn"              : d_dyn.detach().mean() ,                  # K_hat-to-K distance before the tau floor
+            "d_rep"              : d_rep.detach().mean() ,                  # the same distance (equal in value to d_dyn)
+            "delta_K_norm"       : delta_Ks.detach().norm(dim=-1).mean() ,  # mean size of C's correction per token
         }
 
         return total_loss , components
@@ -477,9 +524,12 @@ class KWMDet(nn.Module):
         For every position after the batch axis (time step, token, feature),
         the std over the batch is compared with ``loss.gamma_var``; only the
         shortfall below it counts. A constant token, the start of collapse,
-        costs the most. The 1e-4 keeps the sqrt's gradient finite at zero
-        variance.
+        costs the most. Returns 0 when ``B < 2`` (e.g. a trailing size-1
+        validation batch) instead of NaN. The 1e-4 keeps the sqrt's gradient
+        finite at zero variance.
         """
+        if x.shape[0] < 2:                                           # variance across the batch is undefined for B < 2
+            return x.new_zeros(())
         std = (x.var(dim=0) + 1e-4).sqrt()                           # (...) std over the batch, per position
         return F.relu(self.cfg.loss.gamma_var - std).mean()
 
@@ -492,7 +542,7 @@ class KWMDet(nn.Module):
         kwm/runs.py saves this instead of the full state dict, so run
         checkpoints do not carry a copy of DINOv2's roughly 21M frozen parameters.
         """
-        # state_dict() keys look like "predictor.transformer.layers.0.0.to_qkv.weight";
+        # state_dict() keys look like "predictor.transformer.blocks.0.attention.to_q.weight";
         # everything under "encoder." is DINOv2.
         return {k: v for k, v in self.state_dict().items() if not k.startswith("encoder.")}
 

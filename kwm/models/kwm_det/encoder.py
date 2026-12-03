@@ -3,24 +3,22 @@
 Follows gaoyuezhou/dino_wm@0a9492f: models/dino.py (the encoder),
 datasets/img_transforms.py (the dataset transform) and
 models/visual_world_model.py:57-63 (the extra resize before the encoder).
-MIT licence, see LICENSE_DINO_WM.
+MIT licence, see kwm/models/dino_wm/LICENSE_DINO_WM.
 
 The image pipeline has a detail that is easy to miss
 ---------------------------------------------------
 1. The dataset transform (``preprocess_frames`` in kwm/data/pusht.py) resizes frames to 224, centre-crops 224 x 224 and
    normalizes with mean 0.5 and std 0.5, so pixels lie in [-1, 1]. This is
-   *not* DINOv2's ImageNet normalization; DINO-WM simply uses 0.5/0.5, and the
-   released checkpoint was trained on features of images normalized that way.
+   *not* DINOv2's ImageNet normalization; DINO-WM simply uses 0.5/0.5, and
+   K-WM-Det matches it so both models share one feature cache.
 2. Inside the world model, frames are resized again, to
    ``(img_size // 16) * 14 = 196`` pixels, before DINOv2 sees them. The 16
-   comes from the VQ-VAE decoder's upsampling factor: DINO-WM wants a 14 x 14
-   patch grid so the decoder can upsample it 16x back to 224.
+   comes from DINO-WM's VQ-VAE decoder upsampling factor: keeping the same
+   14 x 14 patch grid lets both models read the same cached tokens.
 
-So DINO-WM's Push-T state is **196 patches (14 x 14) of 384 dims per frame**,
-not 256 (16 x 16). The paper's A.9 says 196 x 196 for this reason while
-conf/train.yaml says ``img_size: 224``; both are right. Cached tokens for the
-released checkpoint must be made with this pipeline, since the predictor's
-positional embedding has exactly 3 * 196 positions.
+So each Push-T frame is **196 patches (14 x 14) of 384 dims**, not 256
+(16 x 16). The paper's A.9 says 196 x 196 for this reason while
+conf/train.yaml says ``img_size: 224``; both are right.
 
 The whole path, with shapes, for one Push-T frame::
 
@@ -52,7 +50,7 @@ class DinoV2Encoder(nn.Module):
     weights from dl.fbaipublicfiles.com on first use.
 
     The encoder is frozen: its parameters never get gradients and it always
-    stays in eval mode, as in DINO-WM (``train_encoder: False``).
+    stays in eval mode.
 
     Args:
         name: torch.hub model name; ``dinov2_vits14`` is ViT-S/14 with 384-dim tokens.
@@ -93,7 +91,7 @@ class DinoV2Encoder(nn.Module):
         # Patches per side (196 // 14 = 14), squared: 196 patches per frame.
         self.n_patches = (self.encoder_image_size // self.patch_size) ** 2
         # Freeze: no parameter of DINOv2 will ever receive a gradient, so the
-        # optimizers built in DinoWM.configure_optimizers never touch it.
+        # optimizer built in KWMDet.configure_optimizers never touches it.
         for p in self.backbone.parameters():  # every weight tensor inside DINOv2
             p.requires_grad_(False)           # autograd will never compute a gradient for it
         self.backbone.eval()                  # eval mode: no dropout / stochastic depth inside DINOv2
@@ -101,8 +99,8 @@ class DinoV2Encoder(nn.Module):
     def train(self, mode: bool = True) -> "DinoV2Encoder":
         """Ignore ``mode``: the encoder stays in eval mode even when the world model trains.
 
-        ``DinoWM.train()`` calls ``train()`` on every submodule. Overriding it
-        here keeps DINOv2 deterministic while the predictor trains with dropout.
+        ``KWMDet.train()`` calls ``train()`` on every submodule. Overriding it
+        here keeps DINOv2 deterministic while P, C and D train with dropout.
         """
         # Frozen: ignore model.train() so DINOv2 never switches to train mode.
         return super().train(False)  # nn.Module.train(False) == .eval(), applied to every submodule

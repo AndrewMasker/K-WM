@@ -60,9 +60,11 @@ class PatchPositionEmbedding(nn.Module):
 
         # Fixed sin-cos code for the patch grid. As a buffer it moves with
         # .to(device) and is saved in the state dict, but is never trained.
+        if n_patches < 1:                                                               # must have at least one patch
+            raise ValueError(f"n_patches must be a positive square number; got {n_patches}")
         grid_size = int(math.isqrt(n_patches))                                          # patches per side
         if grid_size**2 != n_patches:                                                   # not a square grid
-            raise ValueError(f"n_patches must be a square number; got {n_patches}")
+            raise ValueError(f"n_patches must be a positive square number; got {n_patches}")
         self.register_buffer("pos_2d" , make_2d_sincos(grid_size , grid_size , d_pos))  # (n_patches , d_pos)
 
         # No bias: mod_emb is the one constant added to every token.
