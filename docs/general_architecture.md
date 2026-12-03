@@ -9,7 +9,7 @@ This guide explains how the repository is organized and how its pieces connect e
 Right now, the repository has three parts:
 
 - **Working pipeline and DINO-WM baseline (`kwm/`, `kwm/models/dino_wm/`):** A model-agnostic training, evaluation, data, and simulator pipeline, plus a faithful port of the **DINO-WM** baseline on **Push-T** (ported from `gaoyuezhou/dino_wm@0a9492f` so its released checkpoint loads with `strict=True` and reproduces paper numbers).
-- **Deterministic K-WM (`kwm/models/kwm_det/`, in progress):** The core modules for the deterministic variant ([det_method_overview.md](det_method_overview.md))—nested config, idempotent K norms, shared transformer blocks, embeddings, frozen DINOv2 encoder, perception readout **R**, predictor **P**, corrector **C**, decoder **D**, and `KWMDet` assembly—with `loss(batch)`, Hydra registration, and planner integration still being wired up.
+- **Deterministic K-WM (`kwm/models/kwm_det/`, planner in progress):** The deterministic variant ([det_method_overview.md](det_method_overview.md))—nested config, idempotent K norms, shared transformer blocks, embeddings, frozen DINOv2 encoder, perception readout **R**, predictor **P**, corrector **C**, decoder **D**, and `KWMDet` assembly with its training loss. It trains through the shared pipeline with `experiment=kwm_det_pusht`; planner integration (and so `kwm.eval`) is still being wired up.
 - **Stochastic K-WM design (no code yet):** The full stochastic method (**P**, **C**, **F**, sample slots **Q**, categorical samples **S**), subsystem specifications, and experiment proposals live in [method_overview.md](method_overview.md), [subsystems/](subsystems/README.md), and [experiments/](experiments/README.md).
 
 K-WM models are built to plug into this same pipeline without changing the training or evaluation runners.
@@ -64,7 +64,7 @@ The configuration system enforces one rule: **every setting, its type, and its d
 1. **Dataclasses are the single source of truth** (kept `torch`-free so Hydra schemas load without importing PyTorch or model code):
    - Top-level train/eval, perf, data, env, and suite schemas live in [`kwm/config/schema.py`](../kwm/config/schema.py): `TrainSchema`, `TrainSettings`, `EvalSchema`, `PerfSettings`, `TrainPerfSettings`, `EvalPerfSettings`, `PushTDataConfig`, `PushTEnvConfig`, `PlanSuiteConfig`, and `VizSuiteConfig`. See [performance.md](performance.md) for all `perf.*` runtime speedups (`kwm/perf.py`).
    - DINO-WM and its CEM planner schemas live in [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py): `DinoWMConfig` and `CEMConfig`.
-   - Deterministic K-WM's nested schemas live in [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py): `KWMDetConfig`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, and `DecoderConfig` (not yet registered in `schema.py` until training/eval wiring is complete).
+   - Deterministic K-WM's nested schemas live in [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py): `KWMDetConfig`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, `DecoderConfig`, and `LossConfig`, registered as `kwm_det_schema` for [`configs/model/kwm_det.yaml`](../configs/model/kwm_det.yaml).
 2. **Schema registration:** `register_schemas()` in [`kwm/config/schema.py`](../kwm/config/schema.py) registers every dataclass into Hydra's `ConfigStore`. Both [`kwm/train.py`](../kwm/train.py) and [`kwm/eval.py`](../kwm/eval.py) call it at import time before `@hydra.main` composes the config.
 3. **YAML files in [`configs/`](../configs/README.md) only compose and link groups:**
    - Entry configs ([`configs/train.yaml`](../configs/train.yaml), [`configs/eval.yaml`](../configs/eval.yaml)) pick default config groups (`data`, `model`, `planner`, `suite`, `experiment`) and Hydra output paths.
@@ -107,7 +107,7 @@ Detailed equations and design comparison live in [subsystems/dino_wm_baseline.md
 - [`model.py`](../kwm/models/dino_wm/model.py) (`DinoWM`): wraps encoder, embeddings, and predictor; implements teacher-forced MSE `loss`, autoregressive `rollout`, the `init_belief`/`predict`/`correct`/`decode` interface, and `load_released_checkpoint` (which uses a custom unpickler with `_StandIn` shells to extract state dicts from DINO-WM's pickled modules without requiring the original repository on `sys.path`).
 - [`planning.py`](../kwm/models/dino_wm/planning.py): DINO-WM's `plan_cem` (Cross-Entropy Method in normalized action space minimizing final-frame feature MSE) and `plan_mpc` (receding-horizon MPC restarting from the latest single observation, with sticky success).
 
-### Deterministic K-WM (`kwm/models/kwm_det/`, in progress)
+### Deterministic K-WM (`kwm/models/kwm_det/`, planner in progress)
 Method details live in [det_method_overview.md](det_method_overview.md); settings and defaults live in [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py).
 - [`norms.py`](../kwm/models/kwm_det/norms.py) (`make_K_norm`, `SphericalNorm`): idempotent, parameter-free per-token normalizations (`rmsnorm`, `layernorm`, `sphericalnorm`) applied after P and C.
 - [`blocks.py`](../kwm/models/kwm_det/blocks.py) and [`embeddings.py`](../kwm/models/kwm_det/embeddings.py): shared pre-norm `MultiHeadAttention` / `TransformerMLP` / `Transformer`, 2D sin-cos `PatchPositionEmbedding`, `VisualEmbedding`, and `Vec2TokensEmbedding`.
@@ -116,7 +116,7 @@ Method details live in [det_method_overview.md](det_method_overview.md); setting
 - [`predictor.py`](../kwm/models/kwm_det/predictor.py) (`Predictor`): projects chunked actions into `n_A` tokens, runs joint self-attention over `[K, A]`, and applies a zero-initialized residual + `K_norm`.
 - [`corrector.py`](../kwm/models/kwm_det/corrector.py) (`Corrector`): runs `PerceptionReadout`, pairs `[K̂, z_obs]` through `pair_proj`, mixes with `z_glob + glob_emb` via self-attention, and applies a zero-initialized residual + `K_norm`.
 - [`decoder.py`](../kwm/models/kwm_det/decoder.py) (`Decoder`): shared cross-attention trunk (no self-attention among queries) decoding visual patches (with optional 1D/2D `patch_idx` subsampling) and proprioception (`proprio_emb`) through per-modality linear heads.
-- [`model.py`](../kwm/models/kwm_det/model.py) (`KWMDet`, `KWMDetBelief`): wires the submodules, `from_config`, `configure_perf`, and the `init_belief`/`predict`/`correct`/`decode` interface (`loss(batch)` and training/planner hooks are still in progress).
+- [`model.py`](../kwm/models/kwm_det/model.py) (`KWMDet`, `KWMDetBelief`): wires the submodules, `from_config`, `configure_perf`, the `init_belief`/`predict`/`correct`/`decode` interface, the closed- and open-loop `loss(batch)`, and the training hooks (`configure_optimizers`, `train_window`, `trainable_state_dict`). Planner hooks are still in progress.
 
 ### Push-T simulator (`kwm/envs/`)
 - [`kwm/envs/pusht.py`](../kwm/envs/pusht.py) (`PushTEnv`): exact PyMunk + Pygame port of DINO-WM's Push-T world (512 × 512 board, 7-D state `[agent x, agent y, T x, T y, T angle, agent vx, agent vy]`, relative PD controller, rendered RGB frames, and DINO-WM's `eval_state` success test).

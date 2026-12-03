@@ -55,6 +55,14 @@ backprop through the window; carry K detached into the next window of the same e
 
 **First step.** The first step has to bring in the whole scene, and one step adds at most N_s · n_g · log₂ n_c bits, 512 at the starting sizes. It may draw more slots than later steps, or be replaced by a burn-in over a few frames and actions.
 
+## Deterministic implementation (`kwm_det`)
+
+The deterministic variant has no samples, fold model or KL: its objective and loop are in [../det_method_overview.md](../det_method_overview.md#training-loop). It is implemented as `KWMDet.loss` in [`kwm/models/kwm_det/model.py`](../../kwm/models/kwm_det/model.py), with every loss weight, the free distance τ, the window length, the rollout length and stride, and the number of decoded patches in `LossConfig` ([`kwm/models/kwm_det/config.py`](../../kwm/models/kwm_det/config.py)). It trains through the shared loop in `kwm/train.py`:
+
+```
+uv run python -m kwm.train experiment=kwm_det_pusht data.use_cache=true model.load_encoder=false model.loss.tau=0.02
+```
+
 ## Data
 
 - Push-T trajectories with frames, actions and agent state. For the DINO-WM comparison, use DINO-WM's released dataset and split (see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md)).

@@ -4,7 +4,7 @@ The agent's whole belief lives in one set of continuous knowledge tokens **K**. 
 
 This is the deterministic variant of K-WM: no sample tokens, no probabilities and no fold model. It is the simplest version of the method, and the baseline the stochastic version is compared against.
 
-The model's core modules live in [`kwm/models/kwm_det/`](../kwm/models/kwm_det/README.md), and every implemented architectural setting, type and default lives in [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py) (`KWMDetConfig` and its nested `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig` and `DecoderConfig`). Training losses, the training loop and planner integration are not wired up yet; settings for those unimplemented parts (loss weights, rollout horizon, planner settings) remain in [method_overview.md](method_overview.md) until their code is written.
+The model's core modules live in [`kwm/models/kwm_det/`](../kwm/models/kwm_det/README.md), and every implemented architectural setting, type and default lives in [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py) (`KWMDetConfig` and its nested `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig` and `DecoderConfig`). The training loss is `KWMDet.loss` in [`kwm/models/kwm_det/model.py`](../kwm/models/kwm_det/model.py), with its settings (loss weights, τ, window length, rollout length, patch subsampling) in the nested `LossConfig`, and it trains with `python -m kwm.train experiment=kwm_det_pusht`. Planner integration is not wired up yet; its settings remain in [method_overview.md](method_overview.md) until its code is written.
 
 ## At a glance
 
@@ -240,11 +240,13 @@ Constant values in the readout map every observation to the same vector, so Z ca
 
 ### The distance between prediction and correction
 
-The distance is the mean squared difference between paired tokens, measured after normalization:
+The distance is the mean squared difference between paired tokens, measured after normalization and averaged over both tokens and features (`KWMDet.token_dist`):
 
 $$
-d(\hat{\mathbf{K}}, \mathbf{K}) = \frac{1}{N_k} \sum_{i=1}^{N_k} \|\hat{\mathbf{k}}^{i} - \mathbf{k}^{i}\|^2
+d(\hat{\mathbf{K}}, \mathbf{K}) = \frac{1}{N_k\, d} \sum_{i=1}^{N_k} \|\hat{\mathbf{k}}^{i} - \mathbf{k}^{i}\|^2
 $$
+
+Averaging over the d features too keeps its scale from growing with `d_K`: it is O(1) under `rmsnorm` and `layernorm`.
 
 It is computed once and used twice, with the stop-gradient on a different side each time, as with Dreamer's KL balancing:
 
@@ -252,7 +254,7 @@ $$
 \mathcal{L}_{dyn} = \max\big(\tau,\; d(\hat{\mathbf{K}}_{t+1}, \mathrm{sg}(\mathbf{K}_{t+1}))\big), \qquad \mathcal{L}_{rep} = \max\big(\tau,\; d(\mathrm{sg}(\hat{\mathbf{K}}_{t+1}), \mathbf{K}_{t+1})\big)
 $$
 
-**Free distance.** The floor τ switches the gradient off once P and C roughly agree. It plays the role of free bits: without it, L_rep wins early in training, shrinks Δ to zero, and C stops using the observation. Unlike free bits, τ has no meaning in bits, so set it relative to the typical distance between consecutive real states, for example a tenth of it, and tune from there.
+**Free distance.** The floor τ (`loss.tau`) switches the gradient off once P and C roughly agree. It is applied per step before averaging, so quiet steps do not switch off the gradient of busy ones. It plays the role of free bits: without it, L_rep wins early in training, shrinks Δ to zero, and C stops using the observation. Unlike free bits, τ has no meaning in bits, so set it relative to the typical distance between consecutive real states, for example a tenth of it, and tune from there.
 
 ### Loss terms
 
@@ -265,7 +267,20 @@ $$
 | Proprioception, L_prop | D's proprioception output (a learned content query sharing D's cross-attention trunk) against measured agent state (position and velocity in Push-T) | Grounds the agent-state content of K in real values |
 | Variance floor, L_var | Per-dimension standard deviation of Z (`z_obs` and `z_glob`) and of the knowledge tokens across the batch, for each token, against a threshold | Backstop against constant perception or knowledge tokens |
 
-Start from the overview's [loss weights](method_overview.md#loss-terms). They were set against a KL, and the distance is on a different scale (and depends on `K_norm`, especially `sphericalnorm` vs. `rmsnorm`/`layernorm`), so λ_dyn, λ_rep and τ will need retuning.
+In `KWMDet.loss`, each term is logged under its own name and weighted by the `LossConfig` field `l_<name>`:
+
+| Term above | Logged as | Notes |
+| --- | --- | --- |
+| L_rec | `L_rec_viz` | On every corrected state of the window, K₀ included |
+| L_prop | `L_rec_proprio` | |
+| L_roll | `L_roll_rec_viz`, `L_roll_rec_proprio` | Fixed `loss.rollout_steps`; the growing horizon is not implemented |
+| Latent overshooting | `L_roll_match` | See [Training P's rollouts](#training-ps-rollouts) |
+| L_dyn, L_rep | `L_dyn`, `L_rep` | Also logged before the τ floor as `d_dyn` and `d_rep` (the same value: the stop-gradient changes only where the gradient goes) |
+| L_var | `L_var` | On the knowledge tokens and `z_obs`; `z_glob` is not floored |
+
+`delta_K_norm`, the mean size of C's pre-norm correction per token, is logged alongside them.
+
+The starting weights in `LossConfig` follow the overview's [loss weights](method_overview.md#loss-terms). Those were set against a KL, and the distance is on a different scale (and depends on `K_norm`, especially `sphericalnorm` vs. `rmsnorm`/`layernorm`), so λ_dyn, λ_rep and τ will need retuning.
 
 ### Training P's rollouts
 
@@ -284,44 +299,43 @@ Implemented in `Decoder` ([`kwm/models/kwm_det/decoder.py`](../kwm/models/kwm_de
 
 ### Shaping the grounding target
 
-L_rec (with L_prop) is the grounding loss, so what it rewards is what K holds. Currently `Decoder.visual_head` outputs the **full frozen encoder feature width** (`visual_dim`, 384 for DINOv2 ViT-S/14) rather than a PCA-reduced width, and `Decoder.forward` already accepts `patch_idx` so the training loss can subsample patches (half chosen at random, half weighted by change since the last frame). Target preprocessing and `loss(batch)` are not wired into `model.py` yet.
+L_rec (with L_prop) is the grounding loss, so what it rewards is what K holds. Currently `Decoder.visual_head` outputs the **full frozen encoder feature width** (`visual_dim`, 384 for DINOv2 ViT-S/14) rather than a PCA-reduced width, and `Decoder.forward` accepts `patch_idx`, so the training loss decodes only `loss.n_rec_patches` patches per state. `KWMDet.decode_random_patches` chooses them uniformly at random; the planned change-weighted half (patches weighted by how much they changed since the last frame) is not implemented yet. `KWMDet.visual_target` applies the target shaping, and everything that compares D's visual output with real tokens (the reconstruction losses, and the planning cost once it exists) must pass the real tokens through it.
 
 **Variants / potential changes** (from the [method overview](method_overview.md#shaping-the-grounding-target)):
-- **Parameter-free LayerNorm** on each visual target token so the loss starts near 1 per element.
+- **Parameter-free LayerNorm** on each visual target token so the loss starts near 1 per element. Implemented, and on by default: `decoder.viz_target_layernorm`.
 - **Fixed PCA reduction** (top 64–128 components fitted on the training split) if full-width DINOv2 targets make K spend capacity on irrelevant variation or slow training down.
 - **2×2 spatial patch pooling** (196 → 49 targets on a 14×14 grid) as a reserve option if fewer visual targets are preferred.
 
 ## Training loop
 
-`loss(batch)` and the training hooks (`configure_optimizers`, `train_window`, `trainable_state_dict`) are not yet wired into `kwm/models/kwm_det/model.py`; the planned loop matching the implemented module signatures runs over single episodes with backpropagation through a window of a few dozen steps. Each real step runs in this order:
+`KWMDet.loss(batch)` (`model.py`) trains on windows of `loss.window_len` frames (`train_window()`), backpropagating through the whole window. Every window starts from a fresh K₀; K is not carried from one window to the next. One window runs in two stages:
 
-1. P predicts K̂ from K and the executed action chunk (optionally with noise added to K in the training loop).
-2. C reads the next observation (visual + proprio) and corrects K̂ into K, returning `(K_next, delta_K, z)`.
-3. D decodes visual patches (at `patch_idx`) and proprioception from K to compute L_rec and L_prop, L_var checks K and `z`, and the distance terms train P and price C's correction.
-4. Every few steps, an open-loop rollout of P adds L_roll and latent overshooting.
+1. **Closed loop.** From K₀, P predicts K̂ from K and the executed action chunk, and C corrects it with the next observation, returning `(K_next, delta_K, z)`. This runs for every step of the window. Then, once over all steps: D decodes `loss.n_rec_patches` random patches and the proprioception from every corrected state (L_rec, L_prop), the distance terms train P and price C's correction (L_dyn, L_rep), and L_var checks K and `z_obs`.
+2. **Open loop.** From detached closed-loop states every `loss.rollout_stride` frames, P rolls `loss.rollout_steps` steps with the executed actions and no corrections. Every chunk is independent, so all of them are folded into the batch and rolled together. The imagined states are compared with the detached closed-loop states at the same steps (latent overshooting) and, through D, with the real observations (L_roll). Both detaches keep these terms training P and D only.
 
 ```python
-K = torch.randn(B, n_K, d_K, device=device)     # unlearned standard normal (init_belief)
-for _ in range(init_belief_steps):              # iterative refinement on O[0]
-    K, _, _ = C(K, O[0])
-for t in range(T):
-    K_hat = P(K + noise(), a[t])                # predict
-    K_next, delta_K, z = C(K_hat, O[t + 1])     # correct: norm(K_hat + delta_K)
+K = C(...C(randn(B, n_K, d_K), O[0])...)              # init_belief_steps corrections on O[0] (_init_K)
+for t in range(T - 1):                                # closed loop
+    K_hat[t + 1] = P(K[t], a[t])                      # predict
+    K[t + 1], delta_K, z = C(K_hat[t + 1], O[t + 1])  # correct: norm(K_hat + delta_K)
 
-    O_hat = D(K_next, patch_idx)                # {"visual": ..., "proprio": ...}
-    L_rec = mse(O_hat["visual"], target(O[t + 1]["visual"], patch_idx))
-    L_prop = mse(O_hat["proprio"], O[t + 1]["proprio"])
-    d_dyn = token_dist(K_hat, K_next.detach())
-    d_rep = token_dist(K_hat.detach(), K_next)
-    L_dyn = torch.clamp(d_dyn, min=tau)
-    L_rep = torch.clamp(d_rep, min=tau)
+L_rec  = mse(D(K[0:T], patch_idx)["visual"], visual_target(O[0:T]["visual"] at patch_idx))
+L_prop = mse(D(K[0:T])["proprio"], O[0:T]["proprio"])
+L_dyn  = mean(max(tau, d(K_hat, sg(K[1:]))))          # tau floor per step, then the mean
+L_rep  = mean(max(tau, d(sg(K_hat), K[1:])))
+L_var  = var_floor(K) + var_floor(z_obs)
 
-    loss += (L_rec + lam_dyn * L_dyn + lam_rep * L_rep
-             + lam_prop * L_prop + lam_var * L_var(K_next, z["z_obs"], z["z_glob"]))
-    K = K_next
+for s in range(0, T - h, stride):                     # open loop: in the code, all chunks at once
+    K_roll = [P^1(sg(K[s])), ..., P^h(sg(K[s]))]      # with a[s], ..., a[s + h - 1]
+    L_roll_match += mean(max(tau, d(K_roll, sg(K[s + 1 : s + h + 1]))))
+    L_roll       += mse(D(K_roll), O[s + 1 : s + h + 1])
+
+loss = sum(l_term * L_term)                           # LossConfig weights
 ```
 
-**Starting an episode.** In `KWMDet.init_belief` (`model.py`), K starts as unlearned standard-normal draws (`torch.randn`) and runs C iteratively `KWMDetConfig.init_belief_steps` times on the first frame O₀ so the random tokens specialize and bring in the scene over multiple rounds of cross-attention and mixing. Because the initial draw is random noise rather than a prediction, L_rep is skipped during initialization.
+**Not implemented yet** (variants): noise on P's inputs, a rollout horizon that grows during training, change-weighted patch sampling, and carrying K (detached) from one window into the next window of the same episode.
+
+**Starting an episode.** In `KWMDet._init_K` (`model.py`, used by both `init_belief` and `loss`), K starts as unlearned standard-normal draws (`torch.randn`) and runs C iteratively `KWMDetConfig.init_belief_steps` times on the first frame O₀ so the random tokens specialize and bring in the scene over multiple rounds of cross-attention and mixing. Because the initial draw is random noise rather than a prediction, L_rep is skipped during initialization.
 
 **Variants / potential changes for initialization:**
 - **Learned Gaussian start** (trained by L_dyn on the first step toward what scenes usually hold).
@@ -392,8 +406,8 @@ Roll P open-loop from a real-loop state, decode each imagined state with D, and 
 
 ### Watching the correction
 
-- **Correction size over an episode.** ‖Δ‖ (from `Corrector`'s returned `delta_K`) should be large on the first step, small while the world is predictable, and spike at contacts and other surprises.
-- **Distance stuck at the floor while L_rec stays high.** C is copying P and ignoring the observation. Lower λ_rep or raise τ.
+- **Correction size over an episode.** ‖Δ‖ (from `Corrector`'s returned `delta_K`; its training-window mean is logged as `delta_K_norm`) should be large on the first step, small while the world is predictable, and spike at contacts and other surprises.
+- **Distance stuck at the floor while L_rec stays high** (`d_dyn` at or below `loss.tau`). C is copying P and ignoring the observation. Lower λ_rep or raise τ.
 - **Distance high and open-loop rollouts poor.** C is encoding detail P cannot predict. Raise λ_rep a little, or add the noisy correction.
 - **Correction in static scenes.** If ‖Δ‖ stays well above τ every step while nothing moves, C is encoding noise. Lower L_rec's weight relative to the distance terms, or add PCA target reduction.
 
@@ -420,7 +434,7 @@ The expected result: little difference on fully observed Push-T, and a clear gap
 
 ## Open questions and variants to ablate
 
-Architectural starting defaults (`n_K`, `d_K`, `K_norm`, `init_belief_steps`, and submodule widths/depths/heads/token counts) are now set in [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py); the items below remain open for `loss(batch)` and ablations:
+Architectural starting defaults (`n_K`, `d_K`, `K_norm`, `init_belief_steps`, and submodule widths/depths/heads/token counts) and the training-loss settings (`LossConfig`) are set in [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py); the items below remain open for ablations:
 
 - **Which distance?** Squared distance on normalized tokens is the default plan. Cosine distance ignores the remaining scale entirely, and a per-token Huber loss is less sensitive to a few large corrections at contacts.
 - **How to set τ**, given that it has no meaning in bits, whether it should scale with `n_K`, and how it changes under `sphericalnorm` vs. `rmsnorm`/`layernorm`.
@@ -430,4 +444,4 @@ Architectural starting defaults (`n_K`, `d_K`, `K_norm`, `init_belief_steps`, an
 - **Episode initialization.** Compare `torch.randn` + `init_belief_steps` applications of C against a learned Gaussian start, per-token learned initial values, single-step init (`init_belief_steps = 1`), or a short multi-frame burn-in.
 - **Normalization ablation.** Compare the three implemented norms (`rmsnorm`, `layernorm`, `sphericalnorm`) and whether SimNorm is worth adding.
 - **Decoder targets and proprioception.** `Decoder` currently predicts full-width visual features (`visual_dim`) and proprioception through one shared cross-attention trunk. Open: whether target LayerNorm alone is enough or fixed PCA (64–128) / 2×2 spatial pooling is needed, and whether a separate proprioception readout head or visual-only R (proprio as target only) helps.
-- **Training hyperparameters still to add to config:** λ_dyn, λ_rep, λ_roll (and its horizon schedule), λ_prop, λ_var (and its std threshold matching `K_norm`), the input-noise scale on P, patch subsampling count M, and training window length.
+- **Training settings not in `LossConfig` yet:** the input-noise scale on P, a horizon schedule for the open-loop rollouts, and change-weighted patch sampling.
