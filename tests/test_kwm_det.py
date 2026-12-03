@@ -288,7 +288,7 @@ def test_corrector_and_perception_validate_args_shapes_and_allow_zero_glob():
         _tiny_corrector(n_glob=-1)
     with pytest.raises(ValueError, match="n_glob"):
         PerceptionReadout(d_obs=16, n_glob=-1, d_K=16, n_heads=4,
-                          n_patches=9, d_pos=8, d_viz=12, n_proprio=2, d_proprio=4)
+                          n_patches=9, d_pos=8, d_viz=12, n_proprio=2, d_proprio=4, norm="rmsnorm")
 
     # n_glob=0 ablation runs cleanly with empty z_glob.
     corr0 = _tiny_corrector(n_glob=0)
