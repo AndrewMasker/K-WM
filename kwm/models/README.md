@@ -9,3 +9,4 @@ Each model package defines its own `torch`-free config dataclass (registered in 
 | Folder | What it holds |
 | --- | --- |
 | [dino_wm/](dino_wm/README.md) | Port of the DINO-WM baseline (`gaoyuezhou/dino_wm@0a9492f`), including its config, encoder, embeddings, ViT predictor, released checkpoint loader, and CEM/MPC planner |
+| [kwm_det/](kwm_det/README.md) | Deterministic K-WM modules: nested `KWMDetConfig`, idempotent K norms, shared transformer blocks, embeddings, frozen DINOv2 encoder, perception readout R, predictor P, corrector C, decoder D, and `KWMDet` assembly with its training loss (`model=kwm_det`; planner wiring in progress) |

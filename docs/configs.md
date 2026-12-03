@@ -6,6 +6,7 @@ The central rule is **single source of truth**: every setting, its type, and its
 
 - Top-level, data, env, and suite dataclasses: [`kwm/config/schema.py`](../kwm/config/schema.py)
 - DINO-WM model and CEM planner dataclasses: [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py)
+- Deterministic K-WM model dataclasses (nested sub-configs, including the training loss's `LossConfig`; registered as `kwm_det_schema`): [`kwm/models/kwm_det/config.py`](../kwm/models/kwm_det/config.py)
 - YAML entry points and config groups: [`configs/`](../configs/README.md)
 
 ---
@@ -108,18 +109,23 @@ Two things often surprise newcomers here:
 1. **`name: dino_wm_pusht` does not select the model or dataset.** It is just a label string used to name the output folder (`runs/dino_wm_pusht/<timestamp>/`) and eval results (`results/dino_wm_pusht_plan_<timestamp>.json`). The file is tiny because `train.yaml` and `eval.yaml` already pick `data: pusht_dinowm` and `model: dino_wm`, and every dataclass default already matches DINO-WM's Push-T settings.
 2. **`# @package _global_` targets the root of `cfg`.** Normally, a file inside `configs/experiment/` would be nested under `cfg.experiment`. The `# @package _global_` header tells Hydra to merge its keys into the **top level** of `cfg` instead—so `name: dino_wm_pusht` overwrites `cfg.name`.
 
-An experiment file is a **reusable preset** that can swap groups and override multiple settings in one CLI flag (`experiment=...`). For example, a future K-WM experiment preset might look like:
+An experiment file is a **reusable preset**: a named set of overrides you can select with one flag (`experiment=...`) instead of typing them on every command line. It can swap whole groups, set any key in the composed config, and name the run. `dino_wm_pusht` needs none of that because DINO-WM is already the default everywhere, so it only sets the name. [`configs/experiment/kwm_det_pusht.yaml`](../configs/experiment/kwm_det_pusht.yaml) does the most important one, swapping the model group:
 
 ```yaml
 # @package _global_
 defaults:
-  - override /model: kwm
-name: kwm_pusht
-perf:
-  precision: bf16
+  - override /model: kwm_det
+name: kwm_det_pusht
 ```
 
-Running `uv run python -m kwm.train experiment=kwm_pusht` would then swap the model group, rename the run folder, and set training overrides all at once without editing `configs/train.yaml`.
+Running `uv run python -m kwm.train experiment=kwm_det_pusht` swaps the model group to `kwm_det` and names the run folder `runs/kwm_det_pusht/<timestamp>/`, without editing `configs/train.yaml`. `override /model` is needed because `train.yaml` already picks `model: dino_wm`; without the `defaults:` entry the preset would only rename a DINO-WM run.
+
+What a preset is for, beyond the model swap:
+- **Reproducible comparisons.** A run's whole configuration is one name, saved with the run (`config.yaml`), instead of a long command line that has to be retyped exactly.
+- **Separate run folders and results files per experiment,** because `name` sets both.
+- **Ablations as small files.** A variant such as a different `K_norm` or loss weights becomes its own preset that overrides only those keys, while every default stays in the dataclass.
+
+The rule from the top of this guide still holds: a preset sets values that differ from the defaults, and never copies a default.
 
 ---
 

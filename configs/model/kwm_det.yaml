@@ -1,0 +1,14 @@
+# Deterministic K-WM (kwm/models/kwm_det). Every setting, its type and its default
+# (Push-T values) is in KWMDetConfig, kwm/models/kwm_det/config.py, with the training-loss
+# settings in its nested LossConfig. This file only links the model to the data config.
+# Override any setting from the command line, e.g. model.n_K=64 or model.loss.tau=0.02.
+defaults:
+  - kwm_det_schema    # KWMDetConfig: unknown keys and wrong types fail at startup
+  - _self_
+
+# Taken from the data config, so the model and its data cannot disagree.
+action_dim: ${data.action_dim}               # per env step; the model sees frameskip * action_dim = 10
+frameskip: ${data.action_chunk}              # env actions per model step
+proprio_dim: ${data.proprio_dim}
+n_patches: ${data.modalities.image.n_tokens} # 196 for DINO-WM's tokens, see configs/data/pusht_dinowm.yaml
+visual_dim: ${data.modalities.image.dim}

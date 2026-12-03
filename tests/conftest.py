@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import pickle
 from pathlib import Path
+import os
 
 import numpy as np
 import pytest
 import torch
 from torch import nn
+
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION" , "1")
 
 ROOT = Path(__file__).resolve().parents[1]  # the repository root (tests/ is one level down)
 

@@ -118,6 +118,18 @@ class DinoWMBelief:
         """How many frames of history the belief holds (1 to ``history``)."""
         return self.z.shape[1]
 
+    def __len__(self) -> int:
+        """Batch size B of this belief."""
+        return self.z.shape[0]
+
+    def expand_one(self, index: int, n: int) -> "DinoWMBelief":
+        """Take batch element ``index`` and repeat it ``n`` times as a zero-copy view (for CEM candidates)."""
+        return DinoWMBelief(z=self.z[index : index + 1].expand(n, -1, -1, -1))
+
+    def select(self, indices: torch.Tensor) -> "DinoWMBelief":
+        """Gather batch elements by 1D integer tensor ``indices`` (for multi-goal CEM batching)."""
+        return DinoWMBelief(z=self.z[indices])
+
 class DinoWM(nn.Module):
     """DINO-WM: frozen DINOv2 + action/proprio embeddings + frame-causal ViT predictor.
 
@@ -446,15 +458,28 @@ class DinoWM(nn.Module):
         z[:, -1, :, self._action] = 0.0  # the next action is not chosen yet
         return DinoWMBelief(z=z)
 
-    def decode(self, belief: DinoWMBelief) -> dict[str, torch.Tensor]:
-        """Belief-planning adapter: features of the last frame {"visual": (b, P, 384), "proprio": (b, 10)}.
+    def decode(self, belief: DinoWMBelief, patch_idx: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """Belief-planning adapter: features of the last frame {"visual": (b, n_vis, 384), "proprio": (b, 10)}.
 
         For DINO-WM the state *is* already in feature space, so decoding is
         just reading the right slices (not upstream DINO-WM's pixel VQ-VAE).
+        ``patch_idx`` optionally selects a 1D ``(M,)`` shared subset or 2D
+        ``(b, M)`` per-example subset of patches, matching ``KWMDet.decode``.
         """
         # belief.z[:, -1:] keeps a time axis of size 1 so separate_emb works; [:, 0] drops it.
         z_obs, _ = self.separate_emb(belief.z[:, -1:])
-        return {k: v[:, 0] for k, v in z_obs.items()}  # {"visual": (b, P, 384), "proprio": (b, 10)}
+        visual = z_obs["visual"][:, 0]                  # (b, P, 384)
+        proprio = z_obs["proprio"][:, 0]                # (b, 10)
+        if patch_idx is not None:                       # subsample patches to match KWMDet.decode(..., patch_idx=...)
+            if patch_idx.ndim == 1:                     # shared subset (M,) across the batch
+                visual = visual[:, patch_idx]           # (b, M, 384)
+            elif patch_idx.ndim == 2:                   # per-example subset (b, M)
+                if patch_idx.shape[0] != visual.shape[0]:
+                    raise ValueError(f"expected patch_idx batch size {visual.shape[0]}, got {patch_idx.shape[0]}")
+                visual = torch.gather(visual, 1, patch_idx[..., None].expand(-1, -1, visual.shape[-1]))
+            else:
+                raise ValueError(f"expected 1D (M,) or 2D (B, M) patch_idx, got shape {tuple(patch_idx.shape)}")
+        return {"visual": visual, "proprio": proprio}
 
     # ---------------------------------------------------- framework contract
     # Duck-typed training and checkpointing hooks called by kwm/train.py and

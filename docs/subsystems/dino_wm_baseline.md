@@ -23,7 +23,7 @@ The state holds up to `history = 3` such frames, so at most 588 tokens of width 
 
 The dataset transform resizes and centre-crops frames to 224 × 224 (`datasets/img_transforms.py`). The world model then resizes them again, to (224 // 16) × 14 = 196 pixels, before DINOv2 sees them (`models/visual_world_model.py:57–63`). The 16 is the VQ-VAE decoder's upsampling factor: DINO-WM wants a 14 × 14 grid that the decoder can upsample 16× back to 224. This is why the paper's A.9 says 196 × 196 while `conf/train.yaml` says `img_size: 224`.
 
-Consequence: **the released checkpoint only accepts 196 patches per frame**, because the predictor's positional embedding has exactly 3 × 196 positions. Features encoded at 224 × 224 (256 patches), as the method overview plans for K-WM, cannot be fed to it. Cache DINO-WM's features with its own pipeline: `preprocess_frames` (`kwm/data/pusht.py`) and then `DinoV2Encoder`; `python -m kwm.data.cache` does both.
+Consequence: **the released checkpoint only accepts 196 patches per frame**, because the predictor's positional embedding has exactly 3 × 196 positions. Features encoded at 224 × 224 (256 patches) cannot be fed to it. K-WM uses the same 196-patch pipeline on Push-T so both models share one cache: `preprocess_frames` (`kwm/data/pusht.py`) and then `DinoV2Encoder`; `python -m kwm.data.cache` does both.
 
 ### Normalization
 
@@ -214,5 +214,4 @@ DINOv2 is loaded from `torch.hub` (`facebookresearch/dinov2`, `dinov2_vits14`) o
 
 ## Open questions
 
-- Should K-WM's cache also use 196 patches, so both models see the same tokens, or keep 256 and give DINO-WM its own cache?
 - Should the comparison turn on DINO-WM's simulator early stop to reproduce its published numbers, and then turn it off for the matched rows?
