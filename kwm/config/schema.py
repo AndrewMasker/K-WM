@@ -185,3 +185,5 @@ def register_schemas() -> None:
     from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig             # torch-free
     cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)         # configs/model/dino_wm.yaml
     cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)      # configs/planner/dino_wm_cem.yaml
+    from kwm.models.kwm_det.config import KWMDetConfig                        # torch-free
+    cs.store(group="model", name="kwm_det_schema", node=KWMDetConfig)         # configs/model/dino_wm.yaml

@@ -1,0 +1,14 @@
+# KWM-Det (kwm/models/kwm_det). Every setting, its type and its default
+# (DINO-WM's Push-T values) is in DinoWMConfig, kwm/models/dino_wm/config.py.
+# This file only links the model to the data config. Override any setting from
+# the command line, e.g. model.depth=4 or model.checkpoint=<path>/model_latest.pth.
+defaults:
+  - kwm_det_schema    # KWMDetConfig: unknown keys and wrong types fail at startup
+  - _self_
+
+# Taken from the data config, so the model and its data cannot disagree.
+action_dim: ${data.action_dim}               # per env step; the model sees frameskip * action_dim = 10
+frameskip: ${data.action_chunk}              # env actions per model step
+proprio_dim: ${data.proprio_dim}
+n_patches: ${data.modalities.image.n_tokens} # 196 for DINO-WM's tokens, see configs/data/pusht_dinowm.yaml
+visual_dim: ${data.modalities.image.dim}
