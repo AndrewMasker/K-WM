@@ -464,13 +464,13 @@ class DinoWM(nn.Module):
         For DINO-WM the state *is* already in feature space, so decoding is
         just reading the right slices (not upstream DINO-WM's pixel VQ-VAE).
         ``patch_idx`` optionally selects a 1D ``(M,)`` shared subset or 2D
-        ``(b, M)`` per-example subset of patches, matching ``KWMDet.decode``.
+        ``(b, M)`` per-example subset of patches, matching ``KWMRec.decode``.
         """
         # belief.z[:, -1:] keeps a time axis of size 1 so separate_emb works; [:, 0] drops it.
         z_obs, _ = self.separate_emb(belief.z[:, -1:])
         visual = z_obs["visual"][:, 0]                  # (b, P, 384)
         proprio = z_obs["proprio"][:, 0]                # (b, 10)
-        if patch_idx is not None:                       # subsample patches to match KWMDet.decode(..., patch_idx=...)
+        if patch_idx is not None:                       # subsample patches to match KWMRec.decode(..., patch_idx=...)
             if patch_idx.ndim == 1:                     # shared subset (M,) across the batch
                 visual = visual[:, patch_idx]           # (b, M, 384)
             elif patch_idx.ndim == 2:                   # per-example subset (b, M)

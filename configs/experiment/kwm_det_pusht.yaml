@@ -1,8 +1,0 @@
-# @package _global_
-# Deterministic K-WM on Push-T: swaps the model group to kwm_det and names the run.
-#   python -m kwm.train experiment=kwm_det_pusht                                 # train from videos (runs DINOv2)
-#   python -m kwm.train experiment=kwm_det_pusht data.use_cache=true model.load_encoder=false   # from cached tokens
-# Training only for now: kwm.eval has no planner for kwm_det yet.
-defaults:
-  - override /model: kwm_det
-name: kwm_det_pusht

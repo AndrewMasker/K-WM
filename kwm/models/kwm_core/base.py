@@ -1,47 +1,25 @@
-"""The deterministic K-WM model, K-WM-Det (see docs/det_method_overview.md).
+"""Shared K-WM filter base class: encoder, P, C (with R), proprio readout, and filter losses (see docs/method_overview.md).
 
-``KWMDet`` puts the four parts together: the frozen DINOv2 encoder, the
-prediction model P (``predictor.py``), the correction model C with its
-perception readout R (``corrector.py``, ``perception.py``) and the
-observation decoder D (``decoder.py``). It also holds the training loss and
-the hooks ``kwm/train.py`` calls. Every size and loss weight is a field of
-``KWMDetConfig`` (``config.py``).
+``KWMBase`` owns everything that is identical across K-WM grounding variants:
 
-The predict/correct loop
-------------------------
-The agent's whole belief is one set of knowledge tokens K (b, n_K, d_K). Each
-step runs O_t -> K_t -> a_t (see, know, act), and one filter step crosses from
-one step to the next::
+- The frozen visual encoder (``DinoV2Encoder``, or ``None`` for cached tokens).
+- The prediction model P (``predictor.py``), correction model C with perception
+  readout R (``corrector.py``, ``perception.py``), and standalone proprioception
+  readout head (``proprio.py``).
+- The step-by-step predict/correct belief interface (``KWMBelief``,
+  ``init_belief``, ``predict``, ``correct``, ``open_loop_rollout``).
+- The shared two-stage filter pass ``_run_filter_losses``, which computes the
+  filter dynamics, correction, variance, proprioception, and latent-overshooting
+  losses and returns a ``FilterRollout`` carrying the autograd-connected states
+  for the concrete model's visual grounding loss.
+- The duck-typed training and checkpointing hooks (``from_config``,
+  ``configure_perf``, ``trainable_state_dict``, ``train_window``,
+  ``configure_optimizers``).
 
-    K_t ──P(·, a_t)──▶ K_hat_{t+1} ──C(·, O_{t+1})──▶ K_{t+1} = norm(K_hat_{t+1} + delta_K)
-
-K_0 has no action leading into it: it starts as random draws and is refined
-by ``init_belief_steps`` corrections on O_0.
-
-The training loss
------------------
-``loss(batch)`` runs on a window of T frames in two stages:
-
-1. Closed loop (the filter, as it runs on a real robot). From K_0, P predicts
-   and C corrects for every step of the window, giving K_0 .. K_{T-1} and
-   K_hat_1 .. K_hat_{T-1}. The losses on it:
-
-   - ``L_rec_viz`` / ``L_rec_proprio``: D decodes every corrected K and must
-     match the frozen encoder's tokens (a random subset of patches) and the
-     measured proprio. The fixed target that keeps K from collapsing.
-   - ``L_dyn`` / ``L_rep``: the distance between K_hat and K, with the
-     stop-gradient on opposite sides. L_dyn trains P to land where C lands;
-     L_rep keeps C's corrections small. Both are floored at ``tau``.
-   - ``L_var``: a floor on the across-batch spread of K and z_obs.
-
-2. Open loop (P on its own, as when planning). P rolls forward
-   ``rollout_steps`` steps from detached closed-loop states, with no
-   corrections. The losses on it:
-
-   - ``L_roll_match``: each imagined state against the closed-loop state at
-     the same time step (latent overshooting; trains P only).
-   - ``L_roll_rec_viz`` / ``L_roll_rec_proprio``: D decodes the imagined
-     states, which must match the real observations at those steps.
+Concrete runnable models (such as ``KWMRec`` in ``kwm/models/kwm_rec/``)
+subclass ``KWMBase``, set ``CONFIG_CLS``, attach their visual grounding head,
+and implement ``loss`` (and planning/decoding helpers) on top of
+``_run_filter_losses``.
 """
 
 from __future__ import annotations
@@ -54,16 +32,16 @@ import torch.nn.functional as F
 from omegaconf import OmegaConf
 from torch import nn
 
-from .config import KWMDetConfig
+from .config import KWMCoreConfig
 from .corrector import Corrector
-from .decoder import Decoder
 from .encoder import DinoV2Encoder
 from .predictor import Predictor
+from .proprio import ProprioReadout
 
 
 @dataclass
-class KWMDetBelief:
-    """K-WM-Det's belief: one set of knowledge tokens.
+class KWMBelief:
+    """K-WM's belief: one set of knowledge tokens.
 
     K: (b, n_K, d_K), normalized by ``K_norm`` (``norms.py``).
 
@@ -80,42 +58,51 @@ class KWMDetBelief:
         """Batch size B of this belief."""
         return self.K.shape[0]
 
-    def expand_one(self , index: int , n: int) -> "KWMDetBelief":
+    def expand_one(self , index: int , n: int) -> "KWMBelief":
         """Take batch element ``index`` and repeat it ``n`` times as a zero-copy view (for CEM candidates)."""
-        return KWMDetBelief(K=self.K[index : index + 1].expand(n , -1 , -1))
+        return KWMBelief(K=self.K[index : index + 1].expand(n , -1 , -1))
 
-    def select(self , indices: torch.Tensor) -> "KWMDetBelief":
+    def select(self , indices: torch.Tensor) -> "KWMBelief":
         """Gather batch elements by 1D integer tensor ``indices`` (for multi-goal CEM batching)."""
-        return KWMDetBelief(K=self.K[indices])
+        return KWMBelief(K=self.K[indices])
 
 
-class KWMDet(nn.Module):
-    """K-WM-Det: frozen DINOv2 + prediction model P + correction model C (with readout R) + decoder D.
+@dataclass
+class FilterRollout:
+    """Autograd-connected filter states returned by ``KWMBase._run_filter_losses``.
 
-    Step-by-step interface (the method overview's predict/correct loop):
-        init_belief(obs)          K_0 from the first frame: random draws refined by C
-        predict(belief, action)   P: imagine one model step (frameskip env steps)
-        correct(belief, obs)      C: correct the prediction with the observation that followed
-        decode(belief)            D: visual tokens and proprio from K, for the planning cost
+    Concrete subclasses compute their visual grounding losses on these tensors:
 
-    Training contract (called by kwm/train.py and kwm/runs.py):
-        loss(batch)               closed-loop and open-loop losses (see the module docstring)
-        configure_optimizers()    one AdamW over every trainable parameter
-        train_window()            (window_len, frameskip) for the data windows
-        trainable_state_dict()    the state dict without the frozen encoder
+    - ``obs``: encoded window observations ``{"visual": (B, T, P, D_v), "proprio": (B, T, D_p)}``.
+    - ``K_closed``: ``(B, T, n_K, d_K)`` corrected states K_0 .. K_{T-1} (graph preserved).
+    - ``K_hat_closed``: ``(B, T - 1, n_K, d_K)`` one-step predictions K_hat_1 .. K_hat_{T-1}
+      (graph preserved, so grounding losses on K_hat train P and earlier steps via BPTT).
+    - ``K_open``: ``(B, n_chunks, rollout_steps, n_K, d_K)`` open-loop rollouts of P from
+      detached closed-loop starts (graph preserved through P), or ``None`` when
+      ``rollout_steps == 0``.
+    - ``target_index``: ``(n_chunks, rollout_steps)`` frame index of each imagined state in
+      ``K_open``, or ``None`` when ``rollout_steps == 0``.
+    - ``obs_open``: ``obs`` gathered at ``target_index``, or ``None`` when ``rollout_steps == 0``.
+    """
 
-    Observations are dicts::
+    obs: dict[str, torch.Tensor]
+    K_closed: torch.Tensor
+    K_hat_closed: torch.Tensor
+    K_open: torch.Tensor | None
+    target_index: torch.Tensor | None
+    obs_open: dict[str, torch.Tensor] | None
 
-        {"visual": images (b, t, 3, 224, 224) in [-1, 1]      # see kwm.data.pusht.preprocess_frames
-                   or cached tokens (b, t, n_patches, visual_dim),
-         "proprio": (b, t, proprio_dim), z-scored per dimension}
 
-    Actions are (b, t, frameskip * action_dim), normalized per env step and
-    then concatenated (``model_action_dim``, 10 on Push-T).
+class KWMBase(nn.Module):
+    """Shared K-WM filter: frozen DINOv2 + predictor P + corrector C (with readout R) + proprio readout.
+
+    Subclasses set ``CONFIG_CLS`` to their concrete config dataclass (a subclass
+    of ``KWMCoreConfig`` with ``name`` and ``loss``), add their visual grounding
+    head(s) in ``__init__``, and implement ``loss(batch)`` on top of
+    ``_run_filter_losses(batch)``.
 
     Args:
-        cfg: architecture and loss settings; the Push-T defaults in
-            ``KWMDetConfig`` if omitted.
+        cfg: concrete K-WM config dataclass; defaults to ``self.CONFIG_CLS()`` if omitted.
         encoder: a ready-made frozen encoder (tests pass a tiny stand-in).
         load_encoder: if False and no encoder is given, build without one.
             The model then accepts cached tokens only, and nothing is downloaded.
@@ -124,16 +111,16 @@ class KWMDet(nn.Module):
         encoder          frozen DINOv2 ViT-S/14 (or None)
         predictor        P (predictor.py)
         corrector        C, which holds the perception readout R (corrector.py, perception.py)
-        decoder          D (decoder.py)
+        proprio_readout  standalone agent-state readout head on K (proprio.py)
     """
 
-    def __init__(self, cfg: KWMDetConfig | None = None, encoder: nn.Module | None = None,
+    CONFIG_CLS: type[KWMCoreConfig] = KWMCoreConfig
+
+    def __init__(self, cfg: KWMCoreConfig | None = None, encoder: nn.Module | None = None,
                  load_encoder: bool | None = None):
-        """Build the four submodules from ``cfg`` (see the class docstring for the arguments)."""
+        """Build the shared filter submodules from ``cfg`` (see the class docstring for the arguments)."""
         super().__init__()
-        # `cfg or KWMDetConfig()`: use the defaults when no config is given. Stored
-        # on self so every method can read the sizes.
-        self.cfg = cfg = cfg or KWMDetConfig()
+        self.cfg = cfg = cfg or self.CONFIG_CLS()
         self._fused_optimizer = False                                         # toggled by configure_perf()
         # The encoder is optional: with cached tokens it is never needed, and
         # loading it pulls DINOv2 from torch.hub.
@@ -170,26 +157,24 @@ class KWMDet(nn.Module):
             hidden_ratio       = cfg.corrector.hidden_ratio ,
             dropout            = cfg.corrector.dropout ,
         )
-        # Decoder D: reconstructs visual patch tokens and agent state from K.
-        self.decoder = Decoder(
-            d_dec        = cfg.decoder.d_dec ,
-            depth        = cfg.decoder.depth ,
-            n_heads      = cfg.decoder.n_heads ,
+        # Standalone proprioception readout: shared across grounding variants so proprio is never a confound.
+        self.proprio_readout = ProprioReadout(
+            d_prop       = cfg.proprio_readout.d_prop ,
+            depth        = cfg.proprio_readout.depth ,
+            n_heads      = cfg.proprio_readout.n_heads ,
             d_K          = cfg.d_K ,
-            n_patches    = cfg.n_patches ,
-            d_pos        = cfg.decoder.d_pos ,
-            d_viz        = cfg.visual_dim ,
             d_proprio    = cfg.proprio_dim ,
-            hidden_ratio = cfg.decoder.hidden_ratio ,
-            dropout      = cfg.decoder.dropout ,
+            hidden_ratio = cfg.proprio_readout.hidden_ratio ,
+            dropout      = cfg.proprio_readout.dropout ,
         )
 
     def configure_perf(self, perf: Any) -> None:
-        """Apply resolved runtime perf settings (fused AdamW and transformer compile).
+        """Apply resolved runtime perf settings (fused AdamW and shared transformer compile).
 
         ``perf.attention`` and ``perf.kv_cache`` are DINO-WM settings and are
-        ignored here: kwm_det's attention always uses fused SDPA (blocks.py),
-        and its rollouts keep no KV cache.
+        ignored here: K-WM's attention always uses fused SDPA (blocks.py), and
+        its rollouts keep no KV cache. Subclasses with extra transformer stacks
+        override this, call ``super().configure_perf(perf)``, and compile them.
         """
         self._fused_optimizer = bool(perf.fused_optimizer)
         if perf.compile:
@@ -197,20 +182,18 @@ class KWMDet(nn.Module):
             # (and perception_readout stays uncompiled so toggling return_attn avoids recompiles).
             self.predictor.transformer.compile(mode=perf.compile_mode)
             self.corrector.transformer.compile(mode=perf.compile_mode)
-            self.decoder.transformer.compile(mode=perf.compile_mode)
+            self.proprio_readout.transformer.compile(mode=perf.compile_mode)
 
     @classmethod
-    def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "KWMDet":
-        """Build from the resolved ``model`` config (KWMDetConfig's fields).
+    def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "KWMBase":
+        """Build from the resolved ``model`` config (checked against ``cls.CONFIG_CLS``).
 
-        This is what ``build`` (below) calls for the registry. ``cfg`` is a
-        plain dict. It is checked against ``KWMDetConfig``, so a key the model
-        does not have or a value of the wrong type is an error here, not
-        silently ignored. ``kwargs`` go to ``__init__`` (e.g. a ready-made ``encoder``).
+        Unknown keys raise ``ConfigKeyError`` and wrong types raise
+        ``ValidationError`` rather than being silently ignored. ``kwargs`` go
+        to ``__init__`` (e.g. a ready-made ``encoder``).
         """
-        # Merge onto the dataclass schema: unknown keys raise ConfigKeyError, bad types ValidationError.
-        config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(KWMDetConfig), dict(cfg)))
-        return cls(config, **kwargs)                     # cls is KWMDet (or a subclass)
+        config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(cls.CONFIG_CLS), dict(cfg)))
+        return cls(config, **kwargs)
 
     # --------------------------------------------------------- observations
     def encode_obs(self, obs: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -220,7 +203,7 @@ class KWMDet(nn.Module):
         through the frozen encoder, or already-encoded tokens (4 dims:
         b, t, P, 384), which are used as they are. Either way the result has
         exactly ``n_patches`` tokens per frame, or this raises. Proprio is
-        passed through unchanged: R embeds it, and D predicts it as it is.
+        passed through unchanged: R embeds it, and ``proprio_readout`` predicts it.
         """
         visual = obs["visual"]        # images or tokens; the number of dims tells them apart
         if visual.dim() == 5:         # raw images: run the frozen encoder
@@ -260,18 +243,11 @@ class KWMDet(nn.Module):
         """
         return {k: v[: , at] for k , v in obs.items()}
 
-    def visual_target(self , visual: torch.Tensor) -> torch.Tensor:
-        """Frozen encoder tokens (..., visual_dim) -> the space D's visual outputs live in.
-
-        With ``decoder.viz_target_layernorm``, each token is normalized over
-        its own features (mean 0, variance 1, no learned scale or shift).
-        Everything that compares D's visual output with real tokens (the
-        reconstruction losses, the planning cost) must pass the real tokens
-        through here first.
-        """
-        if self.cfg.decoder.viz_target_layernorm:
-            visual = F.layer_norm(visual , visual.shape[-1:])  # per token, over its visual_dim features
-        return visual
+    def read_proprio(self , K: torch.Tensor) -> torch.Tensor:
+        """Predict agent proprioception from knowledge states K (..., n_K, d_K) -> (..., proprio_dim)."""
+        lead = K.shape[:-2]                                                   # leading axes, e.g. (B, T) or (B, n_chunks, h)
+        pred = self.proprio_readout(K=K.flatten(0 , -3))                      # (N, proprio_dim)
+        return pred.unflatten(0 , lead)                                       # (..., proprio_dim)
 
     # ---------------------------------------------- belief-planning adapter
     # The step-by-step predict/correct filter, for K-WM's belief planner and
@@ -295,20 +271,20 @@ class KWMDet(nn.Module):
         return K
 
     def init_belief(self , obs: Mapping[str, torch.Tensor] ,
-                    generator: torch.Generator | None = None) -> KWMDetBelief:
+                    generator: torch.Generator | None = None) -> KWMBelief:
         """First frame (b, 1, ...) -> the belief K_0 (see ``_init_K``).
 
         Pass a ``generator`` to make K_0 reproducible per goal regardless of
         batch size (e.g. matching a 1-goal viz run against a 50-goal plan run).
         """
-        return KWMDetBelief(K=self._init_K(self._encode_single_obs(obs) , generator=generator))
+        return KWMBelief(K=self._init_K(self._encode_single_obs(obs) , generator=generator))
 
-    def predict(self , belief: KWMDetBelief , action: torch.Tensor) -> KWMDetBelief:
+    def predict(self , belief: KWMBelief , action: torch.Tensor) -> KWMBelief:
         """P: K_t and one action chunk (b, model_action_dim) -> the predicted belief K_hat_{t+1}."""
-        return KWMDetBelief(K=self.predictor(K=belief.K , a=action))
+        return KWMBelief(K=self.predictor(K=belief.K , a=action))
 
-    def correct(self , belief: KWMDetBelief , obs: Mapping[str, torch.Tensor] , * ,
-                record_diagnostics: bool = False , return_attn: bool = False) -> KWMDetBelief:
+    def correct(self , belief: KWMBelief , obs: Mapping[str, torch.Tensor] , * ,
+                record_diagnostics: bool = False , return_attn: bool = False) -> KWMBelief:
         """C: the prediction K_hat_{t+1} and the frame that followed (b, 1, ...) -> the corrected belief K_{t+1}.
 
         When ``record_diagnostics`` or ``return_attn`` is True, the returned
@@ -319,18 +295,8 @@ class KWMDet(nn.Module):
         K , delta_K , z = self.corrector(K=belief.K , obs=self._encode_single_obs(obs) , return_attn=return_attn)
         if record_diagnostics or return_attn:                                           # expose innovation and readout for viz/diagnostics
             extras = {"delta_K": delta_K , "z_obs": z["z_obs"] , "z_glob": z["z_glob"] , "attn": z["attn"]}
-            return KWMDetBelief(K=K , extras=extras)
-        return KWMDetBelief(K=K)
-
-    def decode(self , belief: KWMDetBelief , patch_idx: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
-        """D: K -> {"visual": (b, n_vis, visual_dim), "proprio": (b, proprio_dim)}.
-
-        ``patch_idx`` selects a 1D ``(M,)`` shared subset or 2D ``(b, M)``
-        per-example subset of patches (``None`` decodes all ``n_patches``).
-        "visual" is in ``visual_target`` space, so compare it with real tokens
-        only after passing them through ``visual_target``.
-        """
-        return self.decoder(K=belief.K , patch_idx=patch_idx)
+            return KWMBelief(K=K , extras=extras)
+        return KWMBelief(K=K)
 
     def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:
         """P alone, no corrections: K (b, n_K, d_K) and actions (b, h, model_action_dim) -> K_hat (b, h, n_K, d_K).
@@ -344,25 +310,29 @@ class KWMDet(nn.Module):
             K_hats.append(K)
         return torch.stack(K_hats , dim=1)                  # (b, h, n_K, d_K)
 
-    # ---------------------------------------------------------------- losses
-    def loss(self , batch: Mapping[str, Any]) -> tuple[torch.Tensor , dict[str, torch.Tensor]]:
-        """The K-WM-Det training loss on one batch of windows (see the module docstring).
+    # ----------------------------------------------------------- filter loss
+    def _run_filter_losses(
+        self , batch: Mapping[str, Any]
+    ) -> tuple[torch.Tensor , dict[str, torch.Tensor] , FilterRollout]:
+        """Run the two-stage filter pass and compute all grounding-agnostic losses.
 
-        batch: {"obs": {"visual": (B, T, ...), "proprio": (B, T, proprio_dim)},
-                "action": (B, T, model_action_dim)}
-        In training, T is ``loss.window_len`` (``train_window()``). The window's last
-        action is never used: nothing after the last frame is predicted.
+        Stage 1 (closed loop): runs ``_init_K`` on frame 0, then ``P`` + ``C``
+        across the window, computing ``L_prop``, ``L_dyn``, ``L_rep``, and
+        ``L_var``.
+        Stage 2 (open loop): detaches closed-loop starting states and rolls
+        ``P`` alone for ``loss.rollout_steps`` steps, computing ``L_roll_match``
+        and ``L_roll_prop``.
 
-        Returns (total_loss, components). ``total_loss`` is the sum of the
-        loss terms, each times its ``loss.l_<term>`` weight. ``components``
-        holds every term plus three diagnostics, each a 0-dim tensor:
-        ``d_dyn`` and ``d_rep`` (the K_hat-to-K distance before the ``tau``
-        floor) and ``delta_K_norm`` (the mean size of C's correction).
+        The returned ``FilterRollout`` keeps the autograd graph intact on
+        ``K_closed``, ``K_hat_closed``, and ``K_open`` (only the starting
+        states of ``K_open`` are detached), so subclasses can attach their
+        visual grounding losses directly to them.
         """
         obs = batch["obs"]
         action = batch["action"]                                     # (B, T, model_action_dim)
         B , T = action.shape[:2]                                     # batch size and frames per window
-        rollout_steps = self.cfg.loss.rollout_steps                  # steps per open-loop chunk (0 skips Stage 2)
+        w = self.cfg.loss                                            # concrete subclass loss config (inherits CoreLossConfig)
+        rollout_steps = w.rollout_steps                              # steps per open-loop chunk (0 skips Stage 2)
         if T < 2:                                                    # closed loop needs at least one transition
             raise ValueError(f"loss needs at least 2 frames per window, got T={T}")
         if rollout_steps > 0 and T <= rollout_steps:                 # Stage 2 needs at least one rollout chunk
@@ -391,10 +361,8 @@ class KWMDet(nn.Module):
         z_obs = torch.stack(z_obs , dim=1)                           # (B, T - 1, n_K, d_K)
         delta_Ks = torch.stack(delta_Ks , dim=1)                     # (B, T - 1, n_K, d_K)
 
-        # L_rec: D decodes every corrected state, K_0 included, against the real frames.
-        pred , visual_targets = self.decode_random_patches(K=Ks , obs=obs)  # (B, T, M, visual_dim) twice, and proprio (B, T, proprio_dim)
-        L_rec_viz = F.mse_loss(pred["visual"] , visual_targets)
-        L_rec_proprio = F.mse_loss(pred["proprio"] , obs["proprio"])
+        # L_prop: standalone proprioception readout on every corrected state, K_0 included.
+        L_prop = F.mse_loss(self.read_proprio(Ks) , obs["proprio"])
 
         # L_dyn and L_rep: one distance, with the stop-gradient on opposite sides.
         # For d_rep, detach K_hats inside the residual skip norm(K_hat + delta_K) too:
@@ -402,8 +370,8 @@ class KWMDet(nn.Module):
         d_dyn = self.token_dist(K_hats , Ks[: , 1:].detach())        # (B, T - 1): trains P toward C's state
         K_rep = self.corrector.norm(K_hats.detach() + delta_Ks)      # same value as Ks[: , 1:], skip detached from P
         d_rep = self.token_dist(K_hats.detach() , K_rep)             # (B, T - 1): prices C's correction
-        L_dyn = d_dyn.clamp(min=self.cfg.loss.tau).mean()            # floor per step, then average, so quiet steps
-        L_rep = d_rep.clamp(min=self.cfg.loss.tau).mean()            # do not switch off the gradient of busy ones
+        L_dyn = d_dyn.clamp(min=w.tau).mean()                        # floor per step, then average, so quiet steps
+        L_rep = d_rep.clamp(min=w.tau).mean()                        # do not switch off the gradient of busy ones
 
         # L_var: a floor on the across-batch spread of K and of the perception tokens.
         L_var = self.var_floor(Ks) + self.var_floor(z_obs)
@@ -414,7 +382,7 @@ class KWMDet(nn.Module):
         # are independent, so they are folded into the batch and rolled together.
         if rollout_steps > 0:
             start_index = torch.arange(start=0 , end=T - rollout_steps ,                    # (n_chunks,): last start + rollout_steps = T - 1
-                                       step=self.cfg.loss.rollout_stride , device=Ks.device)
+                                       step=w.rollout_stride , device=Ks.device)
             steps = torch.arange(start=1 , end=rollout_steps + 1 , device=Ks.device)        # (rollout_steps,): 1 .. rollout_steps
             target_index = start_index[: , None] + steps[None , :]                          # (n_chunks, rollout_steps): frame of each imagined state
             n_chunks = start_index.shape[0]
@@ -428,84 +396,50 @@ class KWMDet(nn.Module):
             # L_roll_match: imagined states against the closed-loop states at the same steps.
             K_roll_target = Ks[: , target_index].detach()                                   # (B, n_chunks, rollout_steps, n_K, d_K): detached, so C is not pulled toward P
             d_roll = self.token_dist(K_roll , K_roll_target)                                # (B, n_chunks, rollout_steps)
-            L_roll_match = d_roll.clamp(min=self.cfg.loss.tau).mean()
+            L_roll_match = d_roll.clamp(min=w.tau).mean()
 
-            # L_roll_rec: D decodes the imagined states against the real frames at the same steps.
+            # L_roll_prop: proprio readout of the imagined states against the real agent state.
             obs_roll = self.extract_obs(obs=obs , at=target_index)                          # (B, n_chunks, rollout_steps, ...) for both entries
-            pred_roll , visual_targets_roll = self.decode_random_patches(K=K_roll , obs=obs_roll)
-            L_roll_rec_viz = F.mse_loss(pred_roll["visual"] , visual_targets_roll)
-            L_roll_rec_proprio = F.mse_loss(pred_roll["proprio"] , obs_roll["proprio"])
+            L_roll_prop = F.mse_loss(self.read_proprio(K_roll) , obs_roll["proprio"])
         else:                                                                               # rollout_steps == 0: Stage 2 disabled
+            K_roll = None
+            target_index = None
+            obs_roll = None
             L_roll_match = Ks.new_zeros(())
-            L_roll_rec_viz = Ks.new_zeros(())
-            L_roll_rec_proprio = Ks.new_zeros(())
+            L_roll_prop = Ks.new_zeros(())
 
-        # ------------------------------------------------------- total
-        w = self.cfg.loss                                            # the loss weights
-        total_loss = (
-            w.l_rec_viz          * L_rec_viz          +
-            w.l_rec_proprio      * L_rec_proprio      +
-            w.l_dyn              * L_dyn              +
-            w.l_rep              * L_rep              +
-            w.l_var              * L_var              +
-            w.l_roll_match       * L_roll_match       +
-            w.l_roll_rec_viz     * L_roll_rec_viz     +
-            w.l_roll_rec_proprio * L_roll_rec_proprio
+        core_loss = (
+            w.l_prop       * L_prop       +
+            w.l_dyn        * L_dyn        +
+            w.l_rep        * L_rep        +
+            w.l_var        * L_var        +
+            w.l_roll_match * L_roll_match +
+            w.l_roll_prop  * L_roll_prop
         )
 
         components = {
-            "L_rec_viz"          : L_rec_viz ,
-            "L_rec_proprio"      : L_rec_proprio ,
-            "L_dyn"              : L_dyn ,
-            "L_rep"              : L_rep ,
-            "L_var"              : L_var ,
-            "L_roll_match"       : L_roll_match ,
-            "L_roll_rec_viz"     : L_roll_rec_viz ,
-            "L_roll_rec_proprio" : L_roll_rec_proprio ,
+            "L_prop"       : L_prop ,
+            "L_dyn"        : L_dyn ,
+            "L_rep"        : L_rep ,
+            "L_var"        : L_var ,
+            "L_roll_match" : L_roll_match ,
+            "L_roll_prop"  : L_roll_prop ,
             # Diagnostics, logged only:
-            "d_dyn"              : d_dyn.detach().mean() ,                  # K_hat-to-K distance before the tau floor
-            "d_rep"              : d_rep.detach().mean() ,                  # the same distance (equal in value to d_dyn)
-            "delta_K_norm"       : delta_Ks.detach().norm(dim=-1).mean() ,  # mean size of C's correction per token
+            "d_dyn"        : d_dyn.detach().mean() ,                  # K_hat-to-K distance before the tau floor
+            "d_rep"        : d_rep.detach().mean() ,                  # the same distance (equal in value to d_dyn)
+            "delta_K_norm" : delta_Ks.detach().norm(dim=-1).mean() ,  # mean size of C's correction per token
         }
 
-        return total_loss , components
+        rollout = FilterRollout(
+            obs=obs ,
+            K_closed=Ks ,
+            K_hat_closed=K_hats ,
+            K_open=K_roll ,
+            target_index=target_index ,
+            obs_open=obs_roll ,
+        )
 
-    def decode_random_patches(self , K: torch.Tensor , obs: Mapping[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor] , torch.Tensor]:
-        """Decode a random subset of patches from every state, and pick out the matching real tokens.
-
-        K: (..., n_K, d_K), any leading axes, e.g. (B, T) or (B, n_chunks, rollout_steps).
-        obs: the matching encoded frames, {"visual": (..., n_patches, visual_dim), ...}
-            with the same leading axes as K.
-
-        Each state gets its own ``loss.n_rec_patches`` (M) distinct random
-        patches. D decodes only those, and its output row m is patch
-        ``patch_idx[m]``, so the real tokens are gathered with the same
-        indices. D's queries never attend to each other, so decoding a subset
-        gives the same values as decoding all patches and picking these out.
-
-        Returns:
-            pred: {"visual": (..., M, visual_dim), "proprio": (..., proprio_dim)}
-            visual_targets: (..., M, visual_dim), the real tokens at the same
-                patches, passed through ``visual_target``.
-        """
-        lead = K.shape[:-2]                                                          # leading axes, e.g. (B, T)
-        K_flat = K.flatten(0 , -3)                                                   # (N, n_K, d_K) with N = B * T, one state per row
-        n_states = K_flat.shape[0]
-
-        # M distinct random patches per state: sorting random keys gives a random
-        # permutation of 0 .. n_patches - 1 per row, and the first M are kept.
-        patch_idx = torch.rand(n_states , self.cfg.n_patches , device=K.device).argsort(dim=1)[: , :self.cfg.loss.n_rec_patches]  # (N, M)
-
-        pred = self.decoder(K=K_flat , patch_idx=patch_idx)                          # visual (N, M, visual_dim), proprio (N, proprio_dim)
-        pred = {k: v.unflatten(0 , lead) for k , v in pred.items()}                  # leading axes back: (..., M, visual_dim), (..., proprio_dim)
-
-        # gather along the patch axis: visual_targets[n , m] = visual[n , patch_idx[n , m]].
-        # The index needs the feature axis too, so it is expanded across visual_dim.
-        visual = obs["visual"].flatten(0 , len(lead) - 1)                            # (N, n_patches, visual_dim)
-        visual_targets = torch.gather(visual , 1 , patch_idx[... , None].expand(-1 , -1 , visual.shape[-1]))  # (N, M, visual_dim)
-        visual_targets = self.visual_target(visual_targets).unflatten(0 , lead)      # (..., M, visual_dim)
-
-        return pred , visual_targets
+        return core_loss , components , rollout
 
     @staticmethod
     def token_dist(a: torch.Tensor , b: torch.Tensor) -> torch.Tensor:
@@ -551,14 +485,9 @@ class KWMDet(nn.Module):
         return self.cfg.loss.window_len , self.cfg.frameskip
 
     def configure_optimizers(self) -> list[torch.optim.Optimizer]:
-        """One AdamW over every trainable parameter: P, C (with R) and D; the encoder is frozen.
+        """One AdamW over every trainable parameter; the frozen encoder is excluded.
 
         kwm/train.py steps every optimizer in this list after each backward pass.
         """
         trainable = [p for p in self.parameters() if p.requires_grad]  # DINOv2's parameters have requires_grad=False (encoder.py)
         return [torch.optim.AdamW(trainable , lr=self.cfg.lr , fused=self._fused_optimizer)]
-
-
-def build(cfg: dict) -> "KWMDet":
-    """``model=kwm_det`` -> KWMDet: what kwm/registry.py calls for this package (exported in ``__init__.py``)."""
-    return KWMDet.from_config(cfg)

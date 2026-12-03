@@ -45,30 +45,29 @@ When P's prediction is right, π matches π̂ and C adds nothing; the difference
 
 With no observation, C is skipped and the sample is drawn from π̂. This is the same code path as imagination, which keeps missing-frame handling free.
 
-## Deterministic implementation (`kwm_det`)
+## Shared core implementation (`kwm_core`)
 
-In deterministic K-WM (no sample slots or fold model; see [../det_method_overview.md](../det_method_overview.md)), `Corrector` ([`kwm/models/kwm_det/corrector.py`](../../kwm/models/kwm_det/corrector.py), configured by `CorrectorConfig` in [`kwm/models/kwm_det/config.py`](../../kwm/models/kwm_det/config.py)) writes a priced residual directly into K̂ in three stages:
+In the shared K-WM filter (no sample slots or fold model; see [../method_overview.md](../method_overview.md)), `Corrector` ([`kwm/models/kwm_core/corrector.py`](../../kwm/models/kwm_core/corrector.py), configured by `CorrectorConfig` in [`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)) writes a priced residual directly into K̂ in three stages:
 
-1. **Look:** `PerceptionReadout` (`perception.py`) returns `z_obs` (one per knowledge token), `z_glob` (`n_glob` global perception tokens), and optional `attn` weights (`return_attn=True`).
+1. **Look:** `PerceptionReadout` (`kwm_core/perception.py`) returns `z_obs` (one per knowledge token), `z_glob` (`n_glob` global perception tokens), and optional `attn` weights (`return_attn=True`).
 2. **Correct:** Concatenate each `(k̂ⁱ, z_obsⁱ)` pair (`2 * d_K`) and project back to `d_K` via one shared `pair_proj` (its bias serves as the K-pair type offset, preserving permutation equivariance over K). Add per-slot learned `glob_emb` to `z_glob`, concatenate `[K_tokens, glob_tokens]`, and run a pre-norm self-attention `Transformer` (`corrector.depth` blocks + final LayerNorm). Split off the `n_K` knowledge rows and project through a zero-initialized `out_proj` (weights and bias 0) to get `delta_K`.
-3. **Normalize:** Return `(norm(K̂ + delta_K), delta_K, {"z_obs", "z_glob", "attn"})` using the idempotent `K_norm` (`norms.py`).
+3. **Normalize:** Return `(norm(K̂ + delta_K), delta_K, {"z_obs", "z_glob", "attn"})` using the idempotent `K_norm` (`kwm_core/norms.py`).
 
 `Corrector` currently takes `(K̂, obs)` only (no action input) and applies no noise before normalizing (`σ = 0`). Setting `perception.n_glob = 0` is supported; passing `aₜ` or adding Gaussian noise `σ ε` before `norm` remain variants/potential changes.
 
 ## Interface
 
 ```python
-class Corrector(nn.Module):               # stochastic K-WM (design)
-    def forward(self, k_hat, slots, obs_tokens, action_chunk=None) -> Tensor:
-        """Returns pi of shape (B, N_s, n_g, n_c). Nothing else."""
-
-class DetCorrector(nn.Module):            # kwm/models/kwm_det/corrector.py (Corrector)
+class Corrector(nn.Module):               # kwm/models/kwm_core/corrector.py (implemented)
     def forward(self, K: Tensor, obs: dict, return_attn: bool = False) -> tuple[Tensor, Tensor, dict[str, Tensor | None]]:
         """Returns (K_next, delta_K, {"z_obs", "z_glob", "attn"})."""
+
+class StochasticCorrector(nn.Module):     # future stochastic extension (design)
+    def forward(self, k_hat, slots, obs_tokens, action_chunk=None) -> Tensor:
+        """Returns pi of shape (B, N_s, n_g, n_c). Nothing else."""
 ```
 
 ## Open questions
 
-- **Residual on P's logits?** (stochastic K-WM) The head reads K̂, Q and Z but not π̂, so "add nothing when P is right" must be learned. The alternative is logits_C = logits_P + correction, which makes it the default. Cheap to ablate.
 - **Should C get the action?** It is the only place episode-level properties like friction can be inferred.
-- **Should the slots read O directly?** (stochastic K-WM) See [samples.md](samples.md).
+- **Residual on P's logits? / Should the slots read O directly?** (future stochastic extension; see [../stochastic_extension.md](../stochastic_extension.md) and [samples.md](samples.md)).

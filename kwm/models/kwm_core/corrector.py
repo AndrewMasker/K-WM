@@ -1,4 +1,4 @@
-"""Correction model C for deterministic K-WM: K_{t+1} = C(K̂_{t+1} , O_{t+1}) (see docs/det_method_overview.md).
+"""Correction model C for K-WM: K_{t+1} = C(K̂_{t+1} , O_{t+1}) (see docs/method_overview.md).
 
 C updates P's predicted knowledge tokens K̂ with what the real observation O
 that followed the executed action shows. Rather than rebuilding K from scratch,

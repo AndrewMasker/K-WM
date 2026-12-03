@@ -1,11 +1,11 @@
 # K-WM
 Latent belief world model.
 
-The agent's belief is a set of continuous knowledge tokens K. A prediction model P moves it forward from an action, a correction model C gives probabilities for what the observation changes, and a fold model F writes a sample from them into K.
+The agent's belief is a set of continuous knowledge tokens **K**. A prediction model **P** moves it forward from an action, and a correction model **C** (with perception readout **R**) writes what the observation changes as a priced residual into **P**'s prediction. On top of that shared filter core (`kwm_core`), we compare visual grounding losses: **reconstruction** against frozen encoder tokens (`kwm_rec`, implemented) versus **JEPA-style** latent prediction without a visual decoder (`kwm_jepa`, planned next).
 
 - Architecture: [docs/general_architecture.md](docs/general_architecture.md)
 - Performance: [docs/performance.md](docs/performance.md)
-- Method: [docs/method_overview.md](docs/method_overview.md) (deterministic variant: [docs/det_method_overview.md](docs/det_method_overview.md))
+- Method: [docs/method_overview.md](docs/method_overview.md) (future stochastic extension: [docs/stochastic_extension.md](docs/stochastic_extension.md))
 - Subsystems: [docs/subsystems/](docs/subsystems/README.md)
 - Experiments: [docs/experiments/](docs/experiments/README.md)
 
@@ -20,15 +20,15 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth
 # Retrain DINO-WM:
 uv run python -m kwm.train
-# Train deterministic K-WM (training only for now; kwm.eval has no planner for it yet):
-uv run python -m kwm.train experiment=kwm_det_pusht data.use_cache=true model.load_encoder=false
+# Train K-WM-Rec (training only for now; kwm.eval has no planner for it yet):
+uv run python -m kwm.train experiment=kwm_rec_pusht data.use_cache=true model.load_encoder=false
 ```
 
 DINO-WM on Push-T is the default experiment, so the DINO-WM commands need no `experiment=`. See [docs/subsystems/dino_wm_baseline.md](docs/subsystems/dino_wm_baseline.md#running-it) for what the download fetches, training and the token cache.
 
 ## Code layout
 
-The DINO-WM baseline and the pipeline it runs on are complete. Deterministic K-WM lives in `kwm/models/kwm_det/` and trains through the same pipeline (`experiment=kwm_det_pusht`); its planner integration is in progress; stochastic K-WM is designed in the docs with no code yet.
+The DINO-WM baseline and the pipeline it runs on are complete. The shared K-WM predict-correct filter lives in `kwm/models/kwm_core/` and the reconstruction-grounded variant lives in `kwm/models/kwm_rec/`, training through the same pipeline (`experiment=kwm_rec_pusht`); its planner integration is in progress. The JEPA-grounded variant (`kwm_jepa`) and the future stochastic extension are designed in `docs/` with no code yet.
 
 ```
 kwm/
@@ -43,12 +43,14 @@ kwm/
   envs/                  base.py (batch env), pusht.py (the simulator)
   models/dino_wm/        DINO-WM, ported from its released code: config.py (every setting and its default),
                          model.py, predictor.py, embeddings.py, encoder.py, planning.py
-  models/kwm_det/        Deterministic K-WM: config.py (nested sub-configs), norms.py, blocks.py,
-                         embeddings.py, encoder.py, perception.py, predictor.py, corrector.py,
-                         decoder.py, model.py
+  models/kwm_core/       Shared K-WM filter library (no build()): config.py (KWMCoreConfig, CoreLossConfig),
+                         norms.py, blocks.py, embeddings.py, encoder.py, perception.py, predictor.py,
+                         corrector.py, proprio.py, base.py
+  models/kwm_rec/        Reconstruction-grounded K-WM: config.py (KWMRecConfig, DecoderConfig, RecLossConfig),
+                         decoder.py (vision-only D), model.py (KWMRec)
   suites/                plan.py, viz.py (one goal as a video), common.py (shared helpers), episodes.py (saved episodes)
 configs/                 train.yaml, eval.yaml, and groups data/ model/ planner/ suite/ experiment/
-tests/                   test_dino_wm.py, test_kwm_det.py, test_pipeline.py, test_download.py, test_progress.py
+tests/                   test_dino_wm.py, test_kwm_rec.py, test_pipeline.py, test_download.py, test_progress.py
 ```
 
-Every setting is defined once in a dataclass (DINO-WM's in `kwm/models/dino_wm/config.py`, deterministic K-WM's in `kwm/models/kwm_det/config.py`, the top level plus data and suite groups in `kwm/config/schema.py`). Hydra checks the YAML and the command line against the dataclasses, so a misspelled key or wrong type fails at startup.
+Every setting is defined once in a dataclass (DINO-WM's in `kwm/models/dino_wm/config.py`, K-WM's shared filter in `kwm/models/kwm_core/config.py`, K-WM-Rec's in `kwm/models/kwm_rec/config.py`, the top level plus data and suite groups in `kwm/config/schema.py`). Hydra checks the YAML and the command line against the dataclasses, so a misspelled key or wrong type fails at startup.

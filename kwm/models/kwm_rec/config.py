@@ -1,0 +1,72 @@
+"""Reconstruction-grounded K-WM settings (``kwm_rec``): the one place each setting and default is written.
+
+Inherits the shared filter settings from ``KWMCoreConfig`` and ``CoreLossConfig``
+(``kwm/models/kwm_core/config.py``) and adds only the visual observation decoder
+and visual reconstruction loss fields:
+
+- ``DecoderConfig``: ``cfg.decoder`` (decoder.py)
+- ``RecLossConfig``: ``cfg.loss``    (extends ``CoreLossConfig`` with patch subsampling and visual MSE weights)
+- ``KWMRecConfig``:  top-level ``model=kwm_rec`` schema (``kwm_rec_schema``)
+
+Hydra and ``KWMRec.from_config(...)`` merge nested dicts and dotted overrides
+(e.g. ``model.decoder.depth=3``, ``model.loss.n_rec_patches=32``) onto
+``KWMRecConfig``, so unknown keys or wrong types inside any sub-config fail
+at startup.
+
+Kept free of torch so Hydra schemas load without importing PyTorch or model code.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from kwm.models.kwm_core.config import CoreLossConfig, KWMCoreConfig
+
+
+@dataclass
+class DecoderConfig:
+    """Vision-only observation decoder D (decoder.py)."""
+
+    d_dec: int = 256                    # query token width inside the decoder; must be divisible by n_heads
+    depth: int = 2                      # depth of the decoder's cross-attention transformer
+    n_heads: int = 8                    # attention heads for the decoder; must divide d_dec
+    d_pos: int = 64                     # width of the visual sin-cos position code; must be divisible by 4
+    hidden_ratio: float = 4.0           # MLP expansion factor inside the decoder's transformer
+    dropout: float = 0.0                # dropout for the decoder during training
+    viz_target_layernorm: bool = True   # whether to use parameter-free layernorm on the visual targets
+
+
+@dataclass
+class RecLossConfig(CoreLossConfig):
+    """Training-loss settings for ``KWMRec.loss`` (extends ``CoreLossConfig`` with visual reconstruction terms)."""
+
+    # Patch subsampling
+    n_rec_patches: int = 64             # visual patches decoded per state for L_rec_viz and L_roll_rec_viz (of n_patches)
+
+    # Visual reconstruction loss weights (each term is multiplied by its l_<term>)
+    l_rec_viz: float = 1.0              # L_rec_viz: decoded visual tokens of the corrected states vs. the real frames
+    l_roll_rec_viz: float = .1          # L_roll_rec_viz: decoded visual tokens of the open-loop states vs. the real frames
+
+    def __post_init__(self) -> None:
+        """Validate inherited core loss settings plus ``n_rec_patches``."""
+        super().__post_init__()
+        if self.n_rec_patches < 1:                                     # L_rec_viz must decode at least one patch
+            raise ValueError(f"loss.n_rec_patches must be >= 1; got {self.n_rec_patches}")
+
+
+@dataclass
+class KWMRecConfig(KWMCoreConfig):
+    """Every reconstruction-grounded K-WM setting, with Push-T defaults."""
+
+    # How to build it (read by the registry and KWMRec.from_config, not by the network)
+    name: str = "kwm_rec"               # the package kwm/registry.py imports (kwm/models/kwm_rec/)
+
+    # Visual grounding head and full training-loss config
+    decoder: DecoderConfig = field(default_factory=DecoderConfig)
+    loss: RecLossConfig = field(default_factory=RecLossConfig)
+
+    def __post_init__(self) -> None:
+        """Validate inherited core counts plus the visual patch subsampling bound."""
+        super().__post_init__()
+        if self.loss.n_rec_patches > self.n_patches:                   # cannot sample more distinct patches than exist
+            raise ValueError(f"loss.n_rec_patches ({self.loss.n_rec_patches}) must be <= n_patches ({self.n_patches})")

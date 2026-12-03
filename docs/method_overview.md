@@ -1,72 +1,70 @@
 # Knowledge-State (K) World Model — Method
 
-The agent's whole belief lives in one set of continuous knowledge tokens **K**. A prediction model P moves it forward, a correction model C chooses what the observation changes, and a fold model F writes that change into **K** ("P predicts, C corrects").
+The agent's whole belief lives in one set of continuous knowledge tokens **K**. A prediction model **P** moves it forward from an action, and a correction model **C** (with perception readout **R**) writes what the observation changes directly into **P**'s prediction ("P predicts, C corrects"). A distance between **P**'s prediction and **C**'s corrected state trains **P** to anticipate **C** and keeps **C**'s corrections small.
 
-Working doc (Claude Docs): https://claude.ai/artifact/2uDgCkJvYZ2sFWqPyNJ3Qp
+On top of this shared predict-correct filter (`kwm/models/kwm_core/`), our primary research comparison is **how K is visually grounded** to prevent collapse and score plans:
+
+1. **Reconstruction grounding (`kwm_rec`, implemented):** A vision-only decoder **D** reconstructs frozen visual encoder tokens **O** (`L_rec_viz`, `L_roll_rec_viz`).
+2. **JEPA grounding (`kwm_jepa`, planned next):** A stateless observation encoder **E** produces sparse, non-negative target embeddings regularized with RDMReg (following LpWM), and a lightweight head **H** predicts those embeddings from **K** (`L_obs`, `L_roll_obs`, `L_rdmreg`) with no visual decoder.
+
+Both variants share the exact same filter (**P**, **C**, **R**), standalone `ProprioReadout`, core loss terms, cached visual backbone, and optimizer so visual grounding can be compared cleanly. A future stochastic extension (adding sample slots **Q**, categorical samples **S**, fold model **F**, and KL balancing for branching under uncertainty) is documented separately in [stochastic_extension.md](stochastic_extension.md).
+
+The shared filter lives in [`kwm/models/kwm_core/`](../kwm/models/kwm_core/README.md) (`KWMCoreConfig`, `CoreLossConfig`, `KWMBase`, `KWMBelief`, `FilterRollout`) and the implemented reconstruction model lives in [`kwm/models/kwm_rec/`](../kwm/models/kwm_rec/README.md) (`KWMRecConfig`, `DecoderConfig`, `RecLossConfig`, `KWMRec`), training with `python -m kwm.train experiment=kwm_rec_pusht`. Planner integration is not wired up yet; CEM starting settings remain in [Planning](#planning) until its code is written.
 
 ## At a glance
 
 ```mermaid
 flowchart LR
-    Kt["K_t<br/>current belief"] --> P["P · predict<br/>K̂, slots Q, π̂"]
+    Kt["K_t<br/>current belief"] --> P["P · predict<br/>K̂"]
     a["a_t<br/>candidate action"] --> P
-    P --> C["C · correct<br/>π from O_t+1"]
-    O["O_t+1<br/>frozen encoder"] --> C
-    C -->|"sample S ~ π"| F["F · fold<br/>S into K̂"]
-    P -->|"K̂, Q"| F
-    F --> Kn["K_t+1<br/>updated belief"]
-    Kn --> D["D · decode<br/>vs O_t+1: L_rec"]
+    P --> C["C · correct<br/>K = norm(K̂ + Δ)"]
+    O["O_t+1<br/>frozen visual + proprio"] --> C
+    C --> Kn["K_t+1<br/>updated belief"]
+    Kn --> Prop["ProprioReadout<br/>L_prop (shared)"]
+    Kn --> Ground["Visual grounding<br/>kwm_rec: D(K) vs O_t+1<br/>kwm_jepa: H(K̂) vs E(O_t+1) + RDMReg"]
     Kn -. next step .-> Kt
-    P -. "KL between π and π̂: trains P, prices C" .- C
+    P -. "distance between K̂ and K: trains P, prices C" .- C
 ```
 
-When planning, P and F run alone over many candidate actions, with the samples drawn from P's own probabilities. In the real loop, C draws the samples instead, from what the observation that followed the executed action shows.
+When planning, **P** runs alone over many candidate actions. In the real loop, **C** corrects **P**'s prediction for the executed action with the observation that followed.
 
 ## Core ideas
 
-Five choices define the method; the sections below develop each one.
+- **Predict, then correct.** **P** imagines the next **K** from **K** and a candidate action, with no observation, and is what planning searches over. **C** takes **P**'s prediction for the action actually taken and adds a correction from the observation that followed, rather than rebuilding **K** from scratch. These are the predict and update steps of a filter.
+- **The correction is a residual, priced by its size.** **C** outputs a change Δ to each predicted knowledge token. The distance between the corrected state and **P**'s prediction trains **P** to anticipate **C**, and limits how far **C** moves **K** away from what **P** expected. When **P** is right, Δ is zero.
+- **Shared filter, swappable visual grounding.** All filter modules (**P**, **C**, **R**), the standalone `ProprioReadout`, and the filter losses (`L_prop`, `L_dyn`, `L_rep`, `L_var`, `L_roll_match`, `L_roll_prop`) live in `kwm_core`. Only the visual anti-collapse grounding head and loss differ between `kwm_rec` (decoder **D** against frozen **O**) and `kwm_jepa` (readout **H** against a stateless, RDMReg-regularized encoder **E**).
+- **A set of tokens.** **K** is an unordered set. Each knowledge token reads the observation by querying the observation tokens where it expects its content to be, through the perception readout **R** (alongside a small set of learned global queries that can pick up anything no knowledge token asked for), and **C** corrects each token in place, so token *i* of the prediction and token *i* of the corrected state are the same token.
 
-- **Predict, then correct.** P imagines the next K from K and a candidate action, with no observation, and is what planning searches over. C takes P's prediction for the action actually taken and corrects it with the observation that followed, rather than rebuilding K from scratch. These are the predict and update steps of a Bayes filter, as in Dreamer's RSSM.
-- **Continuous memory, sampled possibilities.** K is made only of continuous vectors, which carry memory reliably over long rollouts. What could turn out more than one way enters through a separate set of sample tokens **S**, each a set of categorical picks. A sample exists for one step: the fold F writes it into K and it is discarded. An imagined rollout samples one coherent branch at each step, so P can imagine several distinct futures instead of blurring them into an average.
-- **New information enters only through samples, at a price.** K depends on the observation only through the samples C draws. A KL between C's and P's probabilities prices every pick: it trains P to anticipate C and limits what C lets in. Once folded into K, the new information is predicted from then on, so keeping it costs nothing.
-- **Grounded on a fixed target.** A decoder D must recover the frozen encoders' observation tokens O from the folded state. No trained parameter can make O easier to predict, so it is the one target that keeps K from collapsing; every other loss is a stabilizer.
-- **Sets of tokens, sized freely.** K and S are both unordered sets, and their sizes are independent. Each knowledge token reads the observation by querying the encoder tokens where it expects its content to be, through the perception readout R. The sample slots are made fresh at each step from the prediction, so their number can change without retraining.
-
-Slow properties of the world such as friction have two homes: the network weights, when they are fixed across the dataset, or K, re-inferred from scratch each episode when they vary. Nothing stops P from changing them mid-rollout.
+Slow properties of the world such as friction have two homes: the network weights, when they are fixed across the dataset, or **K**, re-inferred from scratch each episode when they vary. Nothing stops **P** from changing them mid-rollout.
 
 ## Notation
 
-Bold capitals are sets of tokens. A hat marks what P produces before the observation.
+Bold capitals are sets of tokens. A hat marks what **P** produces before the observation.
 
 ### States and tokens
 
 | Symbol | Name | What it is |
 | --- | --- | --- |
 | **K**ₜ | Knowledge state | Unordered set of N_k continuous knowledge tokens kⁱ ∈ ℝ^d: what the agent knows about itself and the world after seeing **O**ₜ |
-| **K̂**ₜ₊₁ | Predicted knowledge state | P's prediction of the next knowledge tokens from **K**ₜ and aₜ, before any sample is folded in |
-| **Q**ₜ₊₁ | Sample slots | Unordered set of N_s continuous slot vectors qʲ ∈ ℝ^d, made from **K̂**ₜ₊₁ and fresh noise. They say which part of the prediction each sample is about, and carry no information from the observation |
-| **S**ₜ₊₁ | Sample tokens | One per slot: sʲ ∈ {0,1}^(n_g × n_c), n_g groups each a one-hot pick from n_c options. Drawn from C's probabilities in the real loop, from P's when imagining. Folded into **K** and then discarded |
-| aₜ | Action | A plain vector in ℝ^(d_a), such as an end-effector delta, so it stays lowercase |
-| **O**ₜ | Observation tokens | Outputs of frozen encoders in any modality (image patches, text, audio). Fixed, and the target of the grounding loss |
-| **Z**ₜ₊₁ | Perception tokens | Read out of **O**ₜ₊₁ by queries from **K̂**ₜ₊₁: one per knowledge token. Learned, and only ever an input to C |
-
-### Probabilities
-
-| Symbol | Name | What it is |
-| --- | --- | --- |
-| π̂ₜ₊₁, πₜ₊₁ | P's and C's probabilities | Per slot and group, over the n_c options: from P before the observation, from C after it. Kept beside the state, never folded into it |
+| **K̂**ₜ₊₁ | Predicted knowledge state | **P**'s prediction of the next knowledge tokens from **K**ₜ and aₜ |
+| **Δ**ₜ₊₁ | Correction | One pre-norm residual δⁱ ∈ ℝ^d per knowledge token, output by **C** from the observation |
+| aₜ | Action | A plain vector in ℝ^(d_a), such as a chunk of end-effector deltas, so it stays lowercase |
+| **O**ₜ | Observation tokens | Frozen encoder outputs (visual patches on Push-T) plus normalized agent state (`proprio`). Input to **R**, and the fixed grounding target for `kwm_rec` |
+| **Z**ᵒᵇˢₜ₊₁, **Z**ᵍˡᵒᵇₜ₊₁ | Perception tokens | Read out of **O**ₜ₊₁ by **R**: one per knowledge token (**Z**ᵒᵇˢ, queried from **K̂**ₜ₊₁) plus `n_glob` global tokens (**Z**ᵍˡᵒᵇ, queried from learned global queries). Learned, and only ever an input to **C** |
+| **e**ₜ₊₁ | JEPA observation target (`kwm_jepa`) | Stateless sparse non-negative vector output by **E**(**O**ₜ₊₁), regularized by RDMReg |
 
 ### Models
 
 | Symbol | Name | Signature | Role |
 | --- | --- | --- | --- |
-| P | Prediction model | (**K̂**ₜ₊₁, **Q**ₜ₊₁, π̂ₜ₊₁) = P(**K**ₜ, aₜ, εₜ₊₁) | Predict step: the next knowledge tokens, the sample slots and P's probabilities. Searched over candidate actions when planning |
-| C | Correction model | πₜ₊₁ = C(**K̂**ₜ₊₁, **Q**ₜ₊₁, **O**ₜ₊₁) | Correction step: C's probabilities for each slot, from the observation. The perception readout R is its first stage |
-| F | Fold model | **K**ₜ₊₁ = F(**K̂**ₜ₊₁, **Q**ₜ₊₁, **S**ₜ₊₁) | Writes the samples into the predicted knowledge tokens. The same F serves the real loop and imagination, and never sees the observation |
-| R | Perception readout | **Z**ₜ₊₁ = R(**K̂**ₜ₊₁, **O**ₜ₊₁) | Lets each predicted knowledge token query the observation tokens |
-| D | Observation decoder | D(**K**), compared against **O** | Predicts observation tokens from a knowledge state. The main guard against collapse, and the planning cost |
+| **P** | Prediction model | **K̂**ₜ₊₁ = P(**K**ₜ, aₜ) | Predict step (`kwm_core/predictor.py`). Searched over candidate actions when planning |
+| **C** | Correction model | (**K**ₜ₊₁, **Δ**ₜ₊₁, **Z**ₜ₊₁) = C(**K̂**ₜ₊₁, **O**ₜ₊₁) | Correction step (`kwm_core/corrector.py`): runs **R**, adds a residual from the observation and normalizes. Returns pre-norm `delta_K` and perception dict `z` for logging and `L_var` |
+| **R** | Perception readout | (**Z**ᵒᵇˢₜ₊₁, **Z**ᵍˡᵒᵇₜ₊₁, attn) = R(**K̂**ₜ₊₁, **O**ₜ₊₁) | Lets each predicted knowledge token—plus `n_glob` learned global queries—query the observation tokens (`kwm_core/perception.py`). Optional `attn` weights for entropy diagnostics |
+| `ProprioReadout` | Proprioception readout | `proprio_hat = ProprioReadout(K)` | Standalone content-query cross-attention head on **K** (`kwm_core/proprio.py`), shared identically across grounding variants |
+| **D** | Visual observation decoder (`kwm_rec`) | D(**K**, patch_idx) → `(B, n_vis, visual_dim)` | Vision-only decoder (`kwm_rec/decoder.py`) predicting frozen visual patch tokens from **K** |
+| **E**, **H** | Target encoder & obs head (`kwm_jepa`, planned) | **e**ₜ₊₁ = E(**O**ₜ₊₁), **ê**ₜ₊₁ = H(**K̂**ₜ₊₁) | Stateless sparse target encoder **E** (regularized by RDMReg) and content-query prediction head **H** on **K** |
 
-**Sizes.** N_k knowledge tokens in ℝ^d, and N_s sample slots, each with n_g groups of n_c options. N_k and N_s are independent. The starting sizes are N_k = 64, N_s = 16, n_g = 8 and n_c = 16, all tunable.
+**Sizes.** N_k (`n_K`) knowledge tokens in ℝ^d (`d_K`), together with the shared submodule widths, depths, head counts and token counts, are defined once in `KWMCoreConfig` (`kwm/models/kwm_core/config.py`), with decoder settings in `KWMRecConfig` (`kwm/models/kwm_rec/config.py`).
 
 ### Time convention
 
@@ -76,15 +74,15 @@ Each time step runs **O**ₜ → **K**ₜ → aₜ: the agent sees, knows, then 
 O₀ K₀ a₀ | O₁ K₁ a₁ | O₂ K₂ a₂ | ...
 ```
 
-One filter step crosses a boundary between steps. P predicts from **K**ₜ and a candidate action aₜ, and C corrects that prediction, for the action actually taken, with the observation that followed it:
+One filter step crosses a boundary between steps. **P** predicts from **K**ₜ and a candidate action aₜ, and **C** corrects that prediction, for the action actually taken, with the observation that followed it:
 
 ```
-Kₜ ──P(·, aₜ, εₜ₊₁)──▶ K̂ₜ₊₁, Qₜ₊₁, π̂ₜ₊₁ ──C(·, Oₜ₊₁)──▶ πₜ₊₁ ──sample, F──▶ Kₜ₊₁
+Kₜ ──P(·, aₜ)──▶ K̂ₜ₊₁ ──C(·, Oₜ₊₁)──▶ Kₜ₊₁ = norm(K̂ₜ₊₁ + Δₜ₊₁)
 ```
 
-- **An action carries the index of the step it is chosen in.** A policy chooses aₜ from **K**ₜ, as in RL, and planning from **K**ₜ over a horizon of H steps searches over aₜ, …, aₜ₊H₋₁ and executes aₜ. This matches the Push-T data, where the action stored with frame t is the one taken after seeing it.
-- **An observation carries the index of the step it shows.** **O**ₜ₊₁ is a picture of the world at t+1, so the knowledge about t+1 includes it.
-- **The first step has no action.** Nothing leads into **O**₀, so **K**₀ is the learned start corrected with **O**₀.
+- **An action carries the index of the step it is chosen in.** A policy chooses aₜ from **K**ₜ, as in RL, and planning from **K**ₜ over a horizon of H steps searches over aₜ, …, aₜ₊H₋₁ and executes aₜ. This matches the Push-T data, where the action stored with frame *t* is the one taken after seeing it.
+- **An observation carries the index of the step it shows.** **O**ₜ₊₁ is a picture of the world at *t*+1, so the knowledge about *t*+1 includes it.
+- **The first step has no action.** Nothing leads into **O**₀, so **K**₀ starts from random draws refined by `init_belief_steps` applications of **C** on **O**₀ (see [Starting an episode](#training-loop)).
 - **The other common convention draws the boundaries differently.** Robotics filtering texts such as *Probabilistic Robotics* index an action by the step it leads into, so each step runs aₜ → **O**ₜ → **K**ₜ. The events are the same; only the actions are relabeled, and their aₜ₊₁ is this aₜ:
 
   ```
@@ -94,385 +92,290 @@ Kₜ ──P(·, aₜ, εₜ₊₁)──▶ K̂ₜ₊₁, Qₜ₊₁, π̂ₜ�
 
   This doc keeps the action in the step it is chosen in, which is what RL and the Push-T data use. The cost is that a filter step mixes indices: aₜ is labeled with the step it was chosen in, and **O**ₜ₊₁ with the step it shows.
 
-εₜ₊₁ is the noise that seeds the slots for the step that ends at t+1. Without the hat, π is C's version, made once the observation arrives.
-
 ## Knowledge state K
 
-K holds everything the agent knows about itself and the world. It is an unordered set of N_k continuous tokens:
+**K** holds everything the agent knows about itself and the world. It is an unordered set of N_k continuous tokens:
 
 $$
 \mathbf{K}_t = \{\mathbf{k}_t^{1}, \dots, \mathbf{k}_t^{N_k}\}, \qquad \mathbf{k}_t^{i} \in \mathbb{R}^{d}
 $$
 
-Each token is normalized after every update, so iterating P cannot move it out of the region it was trained on.
+Each token passes through an **idempotent, parameter-free normalization** after every update, by **P** and by **C** (`make_K_norm` in [`kwm/models/kwm_core/norms.py`](../kwm/models/kwm_core/norms.py), selected by `KWMCoreConfig.K_norm`), so iterating **P** cannot move **K** out of the region it was trained on and distances between states are measured on a fixed scale. Because both **P** and **C** start with zero-initialized residual projections, omitting learned affine scale and shift guarantees `norm(K + 0) = K` so "nothing changes" holds strictly at initialization. Three norms are implemented (`K_NORMS`):
 
-### Uncertainty lives in the samples, not in K
+- **`"rmsnorm"`** — parameter-free `RMSNorm` (`eps=1e-6`, explicit so bf16 and fp32 match): projects each token onto the sphere of radius √d_K, keeping O(1) per-coordinate scale.
+- **`"layernorm"`** — parameter-free `LayerNorm`: zero mean and unit variance per token (also L2 norm √d_K).
+- **`"sphericalnorm"`** — `SphericalNorm`: unit L2 sphere (radius 1). Coordinates are scaled by 1/√d_K and squared token distances by 1/d_K relative to `rmsnorm` and `layernorm`, which must be accounted for when setting τ, loss weights and L_var.
 
-K itself is deterministic given its inputs. Whatever could turn out more than one way, such as which way the T rotates or whether an occluded object is still there, is a choice among options in a sample token, made fresh at each step and folded in. PlaNet found both parts are needed: a purely stochastic state forgets over long horizons, and a purely deterministic one cannot branch. Here the memory is K and the branching is S.
-
-### Folding a sample, not the probabilities
-
-P gives probabilities π̂ for each slot's groups, and C gives its own probabilities π after seeing the observation. F folds a sample from them into K, never the probabilities themselves:
-
-- **A sample is one coherent world.** Probabilities are per group, so folding them in would allow combinations that never happen. P would then predict the future of a blend of worlds, which brings back averaging.
-- **A sample is a bottleneck.** A pick from n_c options carries at most log₂ n_c bits, so one step can add at most N_s · n_g · log₂ n_c bits to K. Probabilities are real numbers and would let C pass anything into the state unpriced.
-
-The probabilities live beside the state instead. π̂ can be recomputed from the prediction at any time. C's latest π are kept with the current belief: their spread is what the agent does not know, and planning samples starting worlds from them.
-
-### Categorical groups
-
-The groups are categorical rather than Gaussian because a group can split its probability between distinct options, so a sample can pick between futures with several outcomes. DreamerV3 also found categoricals more stable to train. Sampling uses a straight-through gradient and a 1% uniform mix, so no option ever has zero probability. A starting size is n_g = 8 groups of n_c = 16 options per slot, 32 bits per slot per step. With N_s = 16 slots that is at most 512 bits per step. All three are to be tuned.
-
-In a deterministic world the method needs no change: P's probabilities sharpen to one option per group, C agrees, and the model behaves like a deterministic one with a little sampling noise. A camera view still leaves things the agent cannot know, such as sub-pixel contact details that decide which way the T rotates, and the samples capture those.
+**Variant:** SimNorm (from TD-MPC2) is not implemented and remains a potential alternative if grouped simplex normalization is wanted later.
 
 ### What K holds
 
 | Component | What it holds | Where it lives |
 | --- | --- | --- |
-| Agent state | The currently known state of the agent, e.g. pusher position, joint angles | K |
-| Known world state | What the agent knows about the world, including slow properties such as friction when they vary between episodes | K |
-| Unknown world state | What the agent does not know | Slots and groups where C's probabilities π are spread out |
-| Possible world state | What may be there or happen | Samples from π for the present, from π̂ for imagined futures, each folded into K̂ |
-| Expected observation | What the agent should be seeing | D applied to K |
+| Agent state | The currently known state of the agent, e.g. pusher position and velocity | **K**, read out by shared `ProprioReadout` |
+| Known world state | What the agent knows about the world, including slow properties such as friction when they vary between episodes | **K** |
+| Expected observation | What the agent should be seeing | **D**(**K**) in `kwm_rec`, or **H**(**K**) in `kwm_jepa` |
 
-### The belief and one world drawn from it
-
-Folding a sample commits K to one world. The full belief after seeing **O**ₜ₊₁ is therefore (**K̂**ₜ₊₁, **Q**ₜ₊₁, πₜ₊₁): the prediction, the slots, and C's probabilities. **K**ₜ₊₁ is one world drawn from it. The real loop carries that one world forward; planning draws several from the same belief.
+**K** is one deterministic state, not a distribution. Where the future could go more than one way, **P** predicts a single state for it; see [Future stochastic extension](#future-stochastic-extension).
 
 ### K is a set, with a fixed number of tokens
 
-A token's index carries no meaning; its content says what it holds. Attention without positional embeddings is permutation-equivariant, so P, C, F and D treat K as a set naturally. Each token keeps its identity over time because P and F update it in place: token i at t is the same token at t+1.
+A token's index carries no meaning; its content says what it holds. Attention without positional embeddings is permutation-equivariant, so **P** and **C** are permutation-equivariant over **K**, while `ProprioReadout`, **D**, and **H** are permutation-invariant over **K**. Each token keeps its identity over time because **P** and **C** update it in place: token *i* at *t* is the same token at *t*+1, and token *i* of **K̂** is paired with token *i* of **K**. Distances between the two need no matching.
 
-This version uses a fixed set of N_k = 64 tokens, all always active. Push-T has only three things to track (the agent, the T block and the goal), but one token per object is likely too coarse for its success test, which needs the T's position within 20 pixels and its angle within π/9. DINO-WM's own encoder ablation points the same way: a single global DINOv2 token reached 0.44 success where the full patch grid reached 0.90 (paper Table 2). DINO-WM's state is 196 DINOv2 patch tokens of 384 dimensions per frame (it resizes 224×224 frames to 196×196, a 14×14 grid), with a 3-frame history, so 588 tokens in all. K-WM uses the same 196×196 resize and 14×14 = 196 patch tokens on Push-T so both models train and plan on the exact same cached features. Sixty-four tokens is on the order of a 2×2 pooled patch grid (49 for 14×14, 64 for 16×16) while staying a set. P and F run hundreds of thousands of times per plan, and attention over 64 tokens costs far less per step than DINO-WM's ViT over 588. N_k is tunable, and the DINO-WM comparison sweeps 16, 64 and 196, the last matching one frame's patch count. Two practical costs remain:
+The number of tokens (`KWMCoreConfig.n_K`) is fixed and all tokens are always active. Two practical costs remain:
 
-- **Reading values out needs a content query.** A readout head, for example for the pusher's position, holds a learned query that attends over K to find the right token, as in Perceiver IO's output queries.
-- **Symmetry must be broken.** Identical tokens under an equivariant update stay identical forever. K's tokens start an episode as draws from a learned Gaussian, so they differ, and N_k can change without retraining; the first correction on **O**₀ tells them apart. Giving each token its own learned initial value breaks the symmetry more reliably, at the cost of tying N_k to an index, and is the fallback.
+- **Reading values out needs a content query.** A readout—such as `ProprioReadout` for the pusher's position and velocity, or **H** for a JEPA observation embedding—holds a learned query that attends over **K** to find the right tokens, as in Perceiver IO's output queries. Keeping `ProprioReadout` as its own standalone module in `kwm_core` guarantees that `kwm_rec` and `kwm_jepa` ground proprioception identically (never confounding visual grounding comparisons). Diagnostic pose probes stay separate, stop-gradient linear heads.
+- **Symmetry must be broken.** Identical tokens under an equivariant update stay identical forever. In `KWMBase.init_belief` (`kwm_core/base.py`), **K** starts an episode as unlearned standard-normal draws (`torch.randn`) projected onto `K_norm`'s manifold and refined by `init_belief_steps` applications of **C** on **O**₀, so the tokens start distinct and N_k can change without retraining. **Variants:** starting from a learned Gaussian, giving each token its own learned initial value (breaks symmetry more reliably at the cost of tying N_k to an index), using a single correction on **O**₀ (`init_belief_steps = 1`), or starting from a short multi-frame burn-in.
 
-With a fixed set, per-token losses need no matching. A gated pool, where tokens are switched on and off, is left for multi-object scenes.
+## Shared filter: P, C, R, and `ProprioReadout`
 
-## Sample slots and sample tokens
+Two learned models take the knowledge state forward one step. **P** predicts the next state from an action alone. When the observation arrives, **C** corrects **P**'s prediction, rather than starting again from **K**ₜ.
 
-The samples are their own set, so their number need not match the number of knowledge tokens. Two problems have to be solved for that: P's slot j and C's slot j must be the same slot, so the KL compares like with like, and a one-hot pick must become something attention can read.
+|  | Prediction model **P** | Correction model **C** |
+| --- | --- | --- |
+| Filter step | Predict | Correct |
+| Inputs | **K**ₜ and a candidate action chunk aₜ | **K̂**ₜ₊₁ for the action actually taken, and the observation **O**ₜ₊₁ that followed |
+| Outputs | **K̂**ₜ₊₁ | **K**ₜ₊₁, pre-norm residual **Δ**ₜ₊₁, and perception dict `z` |
+| Sees the observation | No | Yes |
+| Used for | Imagined rollouts searched over when planning | Tracking the real state as observations arrive |
 
-### Slots made from the prediction
-
-P makes the slots after predicting K̂, with Slot Attention: N_s initial slot vectors are drawn from a learned Gaussian with the noise εₜ₊₁, then refined by a few iterations of attention over K̂ₜ₊₁, with the softmax taken over slots so that slots compete for different parts of K̂:
-
-$$
-\mathbf{Q}_{t+1} = \mathrm{SlotAttn}(\hat{\mathbf{K}}_{t+1}, \boldsymbol{\varepsilon}_{t+1}), \qquad \mathbf{Q}_{t+1} = \{\mathbf{q}^{1}, \dots, \mathbf{q}^{N_s}\}
-$$
-
-- **A true set.** The noise breaks the symmetry between slots, and no slot has an index. N_s is only the number of initial slots drawn, so it can change between runs, grow during training, or differ at test time.
-- **P and C agree on the slots by construction.** Both read the same **Q**ₜ₊₁, so π̂ʲ and πʲ are about the same slot and the KL is well defined. The noise is drawn once per step and shared by P, C and F.
-- **The slots carry nothing from the observation.** **Q** depends only on K̂ and the noise, so F can use it freely as each sample's identity.
-- **Starting size.** N_s = 16 slots over N_k = 64 knowledge tokens, about four tokens per slot. Slot Attention divides a set poorly when there are only a few tokens to compete over, which is one more reason for the larger K. Sixteen slots give 512 bits per step, enough for several things to change at once, and idle slots are expected and cost nothing. N_s is tunable, and the DINO-WM comparison sweeps 8, 16 and 32.
-
-### Embedding a pick
-
-Each group has a learned table of n_c vectors, Eᵍ ∈ ℝ^(n_c × d). A one-hot pick passed through that table is a lookup, and the sample token's embedding is the sum over groups, added to its slot:
-
-$$
-\mathbf{e}^{j} = \sum_{g=1}^{n_g} {\mathbf{E}^{g}}^{\top} \mathbf{s}^{j,g}, \qquad \tilde{\mathbf{s}}^{j} = \mathbf{q}^{j} + \mathbf{e}^{j}
-$$
-
-With the straight-through sample, gradients reach both the tables and the probabilities. After this step each sample is an ordinary vector in ℝ^d, and attention reads it like any other token.
-
-## Predict, correct, fold: P, C and F
-
-Three learned models take the knowledge state forward one step, in sequence. P predicts the next state from an action alone. When the observation arrives, C gives probabilities for each slot, a sample is drawn from them, and F folds it into P's prediction, rather than starting again from Kₜ. P and C are the predict and update steps of a Bayes filter and match Dreamer's RSSM; F is where the update is written.
-
-|  | Prediction model P | Correction model C | Fold model F |
-| --- | --- | --- | --- |
-| Filter step | Predict | Correct | Write the correction |
-| Inputs | Kₜ, a candidate action aₜ, slot noise εₜ₊₁ | K̂ₜ₊₁ and Qₜ₊₁ for the action actually taken, and the observation Oₜ₊₁ that followed | K̂ₜ₊₁, Qₜ₊₁ and the sample tokens Sₜ₊₁ |
-| Outputs | K̂ₜ₊₁, Qₜ₊₁ and probabilities π̂ₜ₊₁ | Probabilities πₜ₊₁ | Kₜ₊₁ |
-| Sees the observation | No | Yes | No |
-| Used for | Imagined rollouts searched over when planning | Choosing the samples as observations arrive, to track the real state | Both loops, identically |
+All modules in `kwm_core` (and **D** in `kwm_rec`) are built from the shared pre-norm `MultiHeadAttention`, `TransformerMLP`, `TransformerBlock`, and `Transformer` (with a trailing LayerNorm) in [`kwm/models/kwm_core/blocks.py`](../kwm/models/kwm_core/blocks.py).
 
 ### Prediction model P
 
-P rolls knowledge forward from a potential action, with no observation. The actions given to P are candidates searched over when planning, not actions already taken:
+**P** rolls knowledge forward from a potential action chunk, with no observation (`Predictor` in [`kwm/models/kwm_core/predictor.py`](../kwm/models/kwm_core/predictor.py), configured by `PredictorConfig`):
 
 $$
-(\hat{\mathbf{K}}_{t+1}, \mathbf{Q}_{t+1}, \hat{\boldsymbol{\pi}}_{t+1}) = \mathcal{P}(\mathbf{K}_t, \mathbf{a}_t, \boldsymbol{\varepsilon}_{t+1})
+\hat{\mathbf{K}}_{t+1} = \mathcal{P}(\mathbf{K}_t, \mathbf{a}_t)
 $$
 
-P works in three stages:
+1. **Embed the action.** `Vec2TokensEmbedding` (`kwm_core/embeddings.py`) maps the flat chunked action vector aₜ ∈ ℝ^(frameskip · action_dim) through one bias-free linear layer into `predictor.n_A` action tokens of width d_K, adding a learned per-token embedding `mod_emb` to each.
+2. **Joint self-attention.** Concatenate `[Kₜ, Aₜ]` (`n_K + n_A` tokens, with no positional or index embeddings on **K**ₜ) and pass through a pre-norm self-attention `Transformer` (`predictor.depth` blocks + final LayerNorm).
+3. **Zero-initialized residual and norm.** Split off the `n_K` knowledge rows (discarding the `n_A` action rows), project through `out_proj` (linear layer with weights and bias initialized to exact zero) to get `delta_K`, add in place to **K**ₜ, and apply the idempotent `K_norm`: **K̂**ₜ₊₁ = norm(**K**ₜ + `delta_K`).
 
-1. **Update.** A residual update of every knowledge token from Kₜ and aₜ, then normalization, gives K̂ₜ₊₁. "Nothing changes" is the default.
-2. **Slots.** Slot Attention over K̂ₜ₊₁, seeded by εₜ₊₁, gives Qₜ₊₁.
-3. **Probabilities.** A head in which each slot attends over K̂ₜ₊₁ outputs n_g × n_c logits per slot, and a softmax per group with the 1% uniform mix gives π̂ₜ₊₁.
+Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as the exact identity on normalized **K** for any action ("nothing changes" is the default). On step 0 `out_proj` receives non-zero gradients while the transformer and action embedding receive zero; once `out_proj` steps away from zero, gradients flow through the whole stack. In a multi-step imagined rollout, **P** is applied to its own output.
 
-Everything P knows about the next outcome is in K̂ and Q, and C conditions on the same K̂ and Q, so the gap between their probabilities measures exactly what the observation added. In a multi-step imagined rollout, a sample is drawn from π̂, folded in by F, and P is applied to the result, so each rollout follows one coherent branch.
+**Variants / potential changes:** conditioning on actions via cross-attention or FiLM instead of joint self-attention, emitting one action token per env sub-action, and adding input noise to **K**ₜ in the training loop (`Predictor.forward` itself is deterministic).
 
 ### Correction model C
 
-C gives probabilities for each slot from P's prediction for the action actually taken and the observation that followed it:
+**C** adds a correction to **P**'s prediction for the action actually taken, from the observation that followed it (`Corrector` in [`kwm/models/kwm_core/corrector.py`](../kwm/models/kwm_core/corrector.py), configured by `CorrectorConfig`):
 
 $$
-\boldsymbol{\pi}_{t+1} = \mathcal{C}(\hat{\mathbf{K}}_{t+1}, \mathbf{Q}_{t+1}, \mathbf{O}_{t+1}), \qquad \mathbf{S}_{t+1} \sim \boldsymbol{\pi}_{t+1}
+(\mathbf{Z}^{\mathrm{obs}}_{t+1}, \mathbf{Z}^{\mathrm{glob}}_{t+1}) = \mathcal{R}(\hat{\mathbf{K}}_{t+1}, \mathbf{O}_{t+1}), \qquad \boldsymbol{\Delta}_{t+1} = \mathrm{head}(\hat{\mathbf{K}}_{t+1}, \mathbf{Z}^{\mathrm{obs}}_{t+1}, \mathbf{Z}^{\mathrm{glob}}_{t+1}), \qquad \mathbf{K}_{t+1} = \mathrm{norm}(\hat{\mathbf{K}}_{t+1} + \boldsymbol{\Delta}_{t+1})
 $$
 
-C works in two stages:
+**C** works in three stages:
 
-1. **Look.** The perception readout R turns the observation tokens into perception tokens, one per knowledge token. Its queries come from K̂ₜ₊₁, so each token looks where P expects its content to be.
-2. **Correct.** A head in which each slot attends over the predicted knowledge tokens and their perception tokens outputs logits per slot, and a softmax per group with the 1% uniform mix gives π.
+1. **Look.** `PerceptionReadout` turns the observation tokens into `z_obs` (one perception token per knowledge token, queried from **K̂**ₜ₊₁ so each token looks where **P** expects its content to be) plus `z_glob` (`n_glob` global perception tokens from learned content-independent queries).
+2. **Correct.** Concatenate each `(k̂ⁱ, z_obsⁱ)` pair along the feature axis (`2 · d_K`) and project back to `d_K` with one shared linear layer `pair_proj` (its bias serves as the K-pair type offset, with no index embedding so **C** stays permutation-equivariant over **K**). Add a learned per-slot offset `glob_emb` to `z_glob`, concatenate `[K_tokens, glob_tokens]` (`n_K + n_glob` tokens), and run a pre-norm self-attention `Transformer` (`corrector.depth` blocks + final LayerNorm). Split off the `n_K` knowledge rows and project through a zero-initialized `out_proj` (weights and bias 0) to get `delta_K`.
+3. **Normalize.** Apply the same idempotent `K_norm` to `K̂ₜ₊₁ + delta_K`.
 
-$$
-\mathbf{Z}_{t+1} = \mathcal{R}(\hat{\mathbf{K}}_{t+1}, \mathbf{O}_{t+1}), \qquad \boldsymbol{\pi}_{t+1} = \mathrm{head}(\mathbf{Q}_{t+1}, \hat{\mathbf{K}}_{t+1}, \mathbf{Z}_{t+1})
-$$
+`Corrector.forward` returns `(K_next, delta_K, z)` where `delta_K` is the pre-norm residual (for logging ‖Δ‖) and `z = {"z_obs", "z_glob", "attn"}` is exposed for `L_var` and readout attention-entropy diagnostics.
 
-**C outputs only probabilities.** It has no way to change K except by choosing the sample. A ball C is sure of becomes a confident pick in some slot, and F writes it into K at once. The route matters because the KL terms price only what passes through the samples. If C could write K directly, it would put everything there for free: the samples and the KL would go unused, P would never learn to anticipate C's changes, and imagined rollouts would drift into states the decoder never saw.
+- **C adds nothing by default.** Because `out_proj` starts at zero and `K_norm` is idempotent, **C** begins as the exact identity on normalized **K̂**. When **P**'s prediction is right, Δ is zero; the size of Δ is **C**'s correction, in the spirit of the Kalman innovation.
+- **Global tokens can be turned off.** Setting `perception.n_glob = 0` is supported and reduces **C** to self-attention over the `n_K` paired tokens alone.
+- **The action is not passed to C (potential change).** `Corrector` takes `(K̂, obs)` only, since **K̂**ₜ₊₁ already accounts for aₜ. Passing aₜ to **C** remains a variant if knowing what was attempted helps infer episode-level properties such as friction.
+- **Missing observations are easy.** With no observation at a step, **P**'s prediction stands: **K**ₜ₊₁ = **K̂**ₜ₊₁.
 
-When P's prediction is right, π matches π̂ and C adds nothing; the difference between them is C's correction, in the spirit of the Kalman update.
+#### Why C may write K directly (and optional noisy correction)
 
-- **The action is optional for C.** K̂ₜ₊₁ already accounts for aₜ. Pass it to C as well only if knowing what was attempted helps: C is the only place an episode's friction can be inferred, and a push that moved nothing says something about it.
-- **Missing observations are easy.** With no observation at a step, P's prediction stands: the sample is drawn from π̂ instead of π.
+**C** writes **K** directly, with no bottleneck between it and the state. Two losses keep that from becoming free: `L_dyn` trains **P** to land where **C** lands, so whatever **C** adds is anticipated from then on, and `L_rep` pulls **C**'s corrected state toward **P**'s prediction, so a correction costs something in proportion to its size.
 
-### Fold model F
-
-F writes the sample tokens into the predicted knowledge tokens:
-
-$$
-\mathbf{K}_{t+1} = \mathcal{F}(\hat{\mathbf{K}}_{t+1}, \mathbf{Q}_{t+1}, \mathbf{S}_{t+1})
-$$
-
-1. **Embed.** Each sample becomes a vector s̃ʲ = qʲ + eʲ, as above.
-2. **Attend.** Each predicted knowledge token queries the embedded samples by cross-attention and adds the result as a residual.
-3. **Mix.** A self-attention layer over the knowledge tokens lets them pass the update between each other.
-4. **Normalize** each token, as after P's update.
-
-With no positional embeddings, F is permutation-equivariant over K and permutation-invariant over S, so either set can be resized.
-
-Two properties of F carry the method:
-
-- **F never sees the observation.** K̂, Q and the embedding tables carry nothing from O, so K depends on the observation only through the picks in S, and every bit that enters is priced.
-- **One F for both loops.** The real loop and imagination fold their samples with the same F, so imagined states come from the same map the real loop trains, and F must use its samples in imagination because the real loop needs them to land. Two separate fold functions would lose both properties.
-
-## Observations and perception
-
-The model handles two kinds of tokens, kept strictly apart. Observation tokens O are the actual observations: outputs of frozen pretrained encoders, in any modality. Perception tokens Z are what the model reads out of them, one per knowledge token.
-
-| Tokens | Symbol | What they are | Learned? | Role |
-| --- | --- | --- | --- | --- |
-| Observation tokens | Oₜ = {Oₜᵐ} | Frozen encoder outputs for each modality m: image patch embeddings, text-encoder tokens, audio-encoder tokens | No | Input to the perception readout, and the fixed target of the grounding loss |
-| Perception tokens | Zₜ₊₁ | Read out of Oₜ₊₁ by cross-attention queried from P's prediction K̂ₜ₊₁: one per knowledge token | Yes | Input to C only; never a training target |
-
-The first test uses one modality, the patch tokens of a frozen vision encoder: DINOv2 ViT-S, the encoder DINO-WM plans Push-T with. V-JEPA 2 comes in once motion matters.
-
-### The perception readout R
-
-R is the first stage of C:
+Adding fixed Gaussian noise before normalizing,
 
 $$
-\mathbf{Z}_{t+1} = \mathcal{R}(\hat{\mathbf{K}}_{t+1}, \mathbf{O}_{t+1})
+\mathbf{K}_{t+1} = \mathrm{norm}(\hat{\mathbf{K}}_{t+1} + \boldsymbol{\Delta}_{t+1} + \sigma\,\boldsymbol{\epsilon}), \qquad \boldsymbol{\epsilon} \sim \mathcal{N}(0, I),
 $$
 
-1. Encode each available modality m with its frozen encoder, giving Oₜ₊₁ᵐ ∈ ℝ^(N_m×d_m).
-2. Add position and modality embeddings to every observation token, and project each modality to a shared key and value width.
-3. Each predicted knowledge token issues a query ("this is what I am looking for, and where I expect it now"). The query is compared against the keys of all observation tokens and returns a weighted mix of their values.
-4. The result is one perception token per knowledge token, paired one-to-one with the tokens of K̂.
+turns the squared distance into a KL scaled by $2\sigma^2$ and bounds how many bits one step can bring in. `Corrector` currently implements σ = 0; the noisy version is the first ablation to try if **C** encodes detail **P** can never predict.
 
-Because the encoders are frozen, observation tokens can be precomputed and cached, so only P, C, F and the decoder heads are trained.
+### Observations and perception readout R
 
-### Vision encoder options
+The model keeps two kinds of tokens strictly apart: **observation tokens O** (frozen pretrained visual features plus normalized agent state `proprio`) and **perception tokens Z** (`z_obs` and `z_glob`, learned and only ever an input to **C**).
 
-| Encoder | Tokens per frame | Parameters | Notes |
+Visual frames pass through `DinoV2Encoder` (`kwm/models/kwm_core/encoder.py`), which mirrors DINO-WM's exact 224 → 196 resize (`(img_size // 16) * 14`) so DINO-WM, `kwm_rec`, and `kwm_jepa` all share one 14×14 = 196-patch feature cache (`x_norm_patchtokens`, no CLS token).
+
+Implemented in `PerceptionReadout` ([`kwm/models/kwm_core/perception.py`](../kwm/models/kwm_core/perception.py)) and [`kwm/models/kwm_core/embeddings.py`](../kwm/models/kwm_core/embeddings.py) (configured by `PerceptionConfig`):
+
+1. **Encode.** Raw visual patch tokens come from frozen `DinoV2Encoder` (`(B, n_patches, visual_dim)`), and proprioception arrives as the normalized agent-state vector (`(B, proprio_dim)`).
+2. **Embed each modality to `perception.d_obs`.**
+   - **Visual (`VisualEmbedding`):** bias-free linear projection (`visual_dim → d_obs`) plus `PatchPositionEmbedding` (fixed row-major 2D sin-cos grid on `[-1, 1]` with log-spaced frequencies from π/2 to 4π across `d_pos // 4` bands per axis, projected `d_pos → d_obs` without bias, plus one learned visual `mod_emb`).
+   - **Proprioception (`Vec2TokensEmbedding`):** one bias-free stacked linear layer splitting the vector into `perception.n_proprio` tokens of width `d_obs`, each with its own learned `mod_emb`.
+   - Concatenate both into `(B, n_patches + n_proprio, d_obs)`.
+3. **Form queries.** Concatenate **K̂**ₜ₊₁ (`n_K` tokens of width `d_K`) with `perception.n_glob` learned global queries `x_q_glob` into `(B, n_K + n_glob, d_K)`.
+4. **One cross-attention layer.** Single pre-norm `MultiHeadAttention` (`d_x_q = d_K`, `d_x_kv = d_obs`, inner width `d_K`, `perception.n_heads` heads; fused SDPA by default, explicit softmax when `return_attn=True`), with **no self-attention among queries** and **no residual added to K̂**.
+5. **Split and normalize.** Split into `z_obs` `(B, n_K, d_K)` and `z_glob` `(B, n_glob, d_K)`, apply `K_norm` (`z_norm`) to both, and return `(z_obs, z_glob, attn)`.
+
+### Standalone proprioception readout (`ProprioReadout`)
+
+Implemented in [`kwm/models/kwm_core/proprio.py`](../kwm/models/kwm_core/proprio.py) (configured by `ProprioReadoutConfig` in `kwm_core/config.py`):
+
+- Holds one learned content query `(1, 1, d_prop)`, cross-attends into **K** through a `Transformer` (`proprio_readout.depth` pre-norm blocks + final LayerNorm), and projects via a linear head to `(B, proprio_dim)`.
+- Permutation-invariant over **K**.
+- Lives in `kwm_core` (evaluated in `KWMBase._run_filter_losses` as `L_prop` and `L_roll_prop`) rather than inside `kwm_rec`'s decoder **D**, so `kwm_rec` and `kwm_jepa` ground proprioception identically—or both disable it identically with `model.loss.l_prop=0 model.loss.l_roll_prop=0` for a pure vision-only comparison.
+
+## Shared filter objective (`KWMBase._run_filter_losses`)
+
+All grounding variants share the core filter losses computed in `KWMBase._run_filter_losses` (`kwm/models/kwm_core/base.py`, configured by `CoreLossConfig`):
+
+$$
+\mathcal{L}_{\mathrm{core}} = \lambda_{\mathrm{prop}}\,\mathcal{L}_{\mathrm{prop}} + \lambda_{\mathrm{dyn}}\,\mathcal{L}_{\mathrm{dyn}} + \lambda_{\mathrm{rep}}\,\mathcal{L}_{\mathrm{rep}} + \lambda_{\mathrm{var}}\,\mathcal{L}_{\mathrm{var}} + \lambda_{\mathrm{roll\_match}}\,\mathcal{L}_{\mathrm{roll\_match}} + \lambda_{\mathrm{roll\_prop}}\,\mathcal{L}_{\mathrm{roll\_prop}}
+$$
+
+### The distance between prediction and correction
+
+The distance is the mean squared difference between paired tokens, measured after normalization and averaged over both tokens and features (`KWMBase.token_dist`):
+
+$$
+d(\hat{\mathbf{K}}, \mathbf{K}) = \frac{1}{N_k\, d} \sum_{i=1}^{N_k} \|\hat{\mathbf{k}}^{i} - \mathbf{k}^{i}\|^2
+$$
+
+It is computed twice, with the stop-gradient on opposite sides, as with Dreamer's KL balancing:
+
+$$
+\mathcal{L}_{\mathrm{dyn}} = \max\big(\tau,\; d(\hat{\mathbf{K}}_{t+1}, \mathrm{sg}(\mathbf{K}_{t+1}))\big), \qquad \mathcal{L}_{\mathrm{rep}} = \max\big(\tau,\; d(\mathrm{sg}(\hat{\mathbf{K}}_{t+1}), \mathrm{norm}(\mathrm{sg}(\hat{\mathbf{K}}_{t+1}) + \boldsymbol{\Delta}_{t+1}))\big)
+$$
+
+In `L_rep`, detaching **K̂** inside **C**'s residual skip (`norm(sg(K̂) + Δ)`) keeps the exact same value as `d(K̂, K)` while preventing the identity skip from sending a gradient back into **P** that opposes `L_dyn`. The free-distance floor τ (`loss.tau`) is applied per step before averaging so quiet steps do not switch off the gradient of busy ones.
+
+### Core loss terms
+
+| Term | Logged as | Compares | Role |
 | --- | --- | --- | --- |
-| DINOv2 ViT-S/14 — first test | 196 × 384 at 196×196 | 21M | Used by DINO-WM, which resizes 224×224 frames to 196×196 and plans on Push-T from frozen patch features; K-WM uses the same pipeline so both share one cache. About 150 KB per frame cached at FP16, roughly a fifth of V-JEPA 2's. Image-only |
-| V-JEPA 2 (ViT-g) — once motion matters | 256 × 1408 (16×16 map at 256×256) | ~1B | Pretrained on 1M+ hours of video. A clip encoder, so check how V-JEPA 2-AC feeds it single frames |
-| I-JEPA ViT-H/14 | 256 × 1280 at 224×224 | 631M | Image-only, no notion of motion |
+| Proprioception | `L_prop` | `ProprioReadout(K_closed)` vs. measured `obs["proprio"]` on K₀ .. K_{T-1} | Grounds agent-state content of **K** identically across variants (set `l_prop=0` to disable) |
+| Dynamics | `L_dyn` | Distance from **P**'s `K_hat` to `sg(K_closed[1:])`, floored at τ | Trains **P** to anticipate **C** (raw distance logged as `d_dyn`) |
+| Representation | `L_rep` | Same distance with `sg(K_hat)` (including inside **C**'s skip), floored at τ | Keeps **C**'s corrections small (raw distance logged as `d_rep`) |
+| Variance floor | `L_var` | Across-batch std of `K_closed` and `z_obs` against `loss.gamma_var` (0 when B < 2) | Backstop against constant perception or knowledge tokens |
+| Latent overshooting | `L_roll_match` | Open-loop `K_open` (from detached starts) vs. `sg(K_closed)` at matching steps, floored at τ | Grounds multi-step open-loop **P** rollouts |
+| Open-loop proprio | `L_roll_prop` | `ProprioReadout(K_open)` vs. real future `obs["proprio"]` | Grounds agent-state accuracy over open-loop rollouts |
 
-## Training objective
+`delta_K_norm` (mean per-token norm of **C**'s pre-norm residual) is logged alongside these terms. `_run_filter_losses` returns a `FilterRollout` with live autograd graphs on `K_closed`, `K_hat_closed`, and `K_open` (only the starting states of `K_open` are detached) so each concrete model attaches its visual grounding loss directly.
 
-The main defense against collapse is a grounding loss: the decoder D reads the folded knowledge state and must recover the actual observation tokens O, not the perception tokens Z. O comes from frozen encoders, so no trained parameter can make it easier to predict. The other terms are stabilizers around this one.
+## Visual grounding variants: Reconstruction (`kwm_rec`) vs. JEPA (`kwm_jepa`)
 
-$$
-\mathcal{L} = \mathcal{L}_{rec} + \lambda_{roll}\,\mathcal{L}_{roll} + \lambda_{dyn}\,\mathcal{L}_{dyn} + \lambda_{rep}\,\mathcal{L}_{rep} + \lambda_{prop}\,\mathcal{L}_{prop} + \lambda_{var}\,\mathcal{L}_{var}
-$$
+Without visual grounding, **R** can map every observation to a constant, leaving **C** blind and letting **P** and **C** agree on a constant **K**. The two model packages solve collapse in different ways on top of the exact same `kwm_core` filter:
 
-### Why collapse is possible
-
-Constant values in the readout map every observation to the same vector, so Z carries no information. Once Z is blind, C cannot keep K informative, and a constant K perfectly satisfies any loss that compares only learned quantities, such as P's probabilities against C's. The rule: learned quantities (Z, K) may be inputs, but at least one target must be fixed. That target is O.
-
-### Loss terms
-
-| Term | Compares | Role |
+|  | `kwm_rec` (implemented) | `kwm_jepa` (planned next) |
 | --- | --- | --- |
-| Observation reconstruction, L_rec | D applied to the folded state Kₜ₊₁, against normalized, stop-gradient Oₜ₊₁ | Main collapse guard. Trains P through K̂, C through the straight-through sample, and F |
-| Best-of-N rollout, L_roll | D applied to N imagined open-loop rollouts from the same belief; only the rollout closest to the real observations counts | Grounds long open-loop rollouts without punishing other plausible branches. Low weight; horizon grows during training |
-| Dynamics, L_dyn | KL from C's probabilities π (stop-gradient) to P's π̂, per slot and group | Trains P to put probability on every outcome C actually sees |
-| Representation, L_rep | The same KL with P's probabilities under stop-gradient | Nudges C to stay predictable, so it does not encode details P could never anticipate |
-| Proprioception, L_prop | A content-based readout head on K against measured agent state (pusher position in Push-T) | Grounds the agent-state content of K in real values |
-| Variance floor, L_var | Per-dimension standard deviation of Z and of the knowledge tokens across the batch, for each token, against a threshold | Backstop against constant perception or knowledge tokens |
+| Package | `kwm/models/kwm_rec/` | `kwm/models/kwm_jepa/` |
+| Visual grounding head | Vision-only patch decoder **D** | Stateless target encoder **E** + content-query head **H** |
+| What prevents collapse | Fixed frozen visual target **O**ₜ | RDMReg (or SIGReg) distribution matching on stateless **e**ₜ₊₁ = **E**(**O**ₜ₊₁) |
+| Closed-loop visual loss | `L_rec_viz`: MSE(**D**(**K**ₜ), `visual_target`(**O**ₜ)) on `n_rec_patches` | `L_obs`: ‖**H**(**K̂**ₜ₊₁) − **e**ₜ₊₁‖₂ + `L_rdmreg`: RDMReg(**e**ₜ₊₁) |
+| Open-loop visual loss | `L_roll_rec_viz`: MSE(**D**(**K**_open), `visual_target`(**O**_open)) | `L_roll_obs`: ‖**H**(**K**_open) − **e**_open‖₂ |
+| Planning visual cost | MSE(**D**(**K̂**_T, patch_idx), `visual_target`(**O**_g)) | ‖**H**(**K̂**_T) − **E**(**O**_g)‖₂ |
+| Trade-off | Stationary target; easy to debug; proven Push-T geometry; pays capacity on unpredictable patches | Drops pixel/patch reconstruction; discards unpredictable clutter; sparse codes can simplify dynamics; adds a co-trained target **E** |
 
-Starting weights: λ_dyn = 0.5, λ_rep = 0.1, with L_rec, L_prop and L_var at 1. λ_roll is set per run.
+### Variant 1: Reconstruction grounding (`kwm_rec`, implemented)
 
-### The KL terms
+Implemented in [`kwm/models/kwm_rec/decoder.py`](../kwm/models/kwm_rec/decoder.py) (`Decoder`) and [`kwm/models/kwm_rec/model.py`](../kwm/models/kwm_rec/model.py) (`KWMRec`), configured by `KWMRecConfig`, `DecoderConfig`, and `RecLossConfig` in [`kwm/models/kwm_rec/config.py`](../kwm/models/kwm_rec/config.py):
 
-The KL compares P's and C's probabilities slot by slot and group by group: zero when they match, growing when C lands on options P thought unlikely. It is computed once and used twice, with the stop-gradient on a different side each time. DreamerV3's weights are a good start. This balancing replaces an EMA copy of C as the way to give P a stable target; the EMA copy stays a fallback.
+1. **Vision-only decoder D.** Patch queries come from **D**'s own `PatchPositionEmbedding` (width `decoder.d_dec`), optionally subsampled via `patch_idx`: `None` for all `n_patches`, 1D `(M,)` for one shared subset across the batch (e.g. planning), or 2D `(B, M)` for a per-example subset (training). A pre-norm cross-attention `Transformer` (`decoder.depth` blocks into `x_kv = K` + final LayerNorm, **no self-attention among queries**) and `visual_head` project to `(B, n_vis, visual_dim)`.
+2. **Target shaping.** `KWMRec.visual_target` applies optional parameter-free per-token LayerNorm (`decoder.viz_target_layernorm`, on by default so an untrained MSE starts near 1 per element). Everything that compares **D**'s output with real visual tokens must pass them through `visual_target`.
+3. **Random patch subsampling.** `KWMRec.decode_random_patches` samples `loss.n_rec_patches` (M) distinct random patches per state for `L_rec_viz` (on `K_closed`, K₀ included) and `L_roll_rec_viz` (on `K_open`).
+4. **Combined `decode`.** `KWMRec.decode(belief, patch_idx)` returns `{"visual": self.decoder(belief.K, patch_idx), "proprio": self.proprio_readout(belief.K)}` so the belief planner gets both modalities cleanly.
 
-**Free bits.** The KL is clipped below a floor so its gradient switches off once P and C roughly agree. The floor is set per slot, so changing N_s does not change what a bit costs; start at 0.0625 nat per slot, which is 1 nat per step in total at the starting N_s = 16 (DreamerV3's total) and scales with N_s from there. Without the clip the KL wins early in training, squashes the samples to "always say what P says", and C stops using the observation.
+**Variants / potential changes for `kwm_rec`:** change-weighted patch sampling (half of the M patches sampled in proportion to frame-to-frame L2 change), fixed training-split PCA target reduction (64–128 dims), or 2×2 spatial patch pooling (196 → 49).
 
-### Training P's imagined rollouts
+### Variant 2: JEPA grounding (`kwm_jepa`, planned next)
 
-- **No plain observation loss on P's imagined states.** Decoding one imagined state against the real next observation would punish a rollout that sampled one branch whenever the data took another, so P would learn to stop branching. P learns its probabilities only through the KL. Its prediction K̂ is still grounded every step, because the real-loop state is F(K̂, Q, S) and L_rec on it trains P's prediction directly.
-- **Best of N for long rollouts.** Imagine N futures from the same belief and apply the decoder loss only to the one closest to what happened. Samples that never win can go stale; a small loss on all samples, or watching the entropy of P's probabilities, guards against that.
-- **Multi-step accuracy.** If open-loop rollouts drift, add PlaNet's latent overshooting: the same KL between P's k-step prediction and C's probabilities k steps later, at a lower weight. This needs the k-step slots to match C's, so make both from the same imagined K̂ and noise.
+Inspired by AMI Labs' **LpWM** (*LpWM: A Case for Sparse Representations in World Models*, Kuang et al., 2026) and **LeWorldModel (LeWM)** (Maes et al., 2026), adapted to a stateful predict-correct filter:
 
-### The observation decoder D
-
-For each target observation token, D forms a query from that token's position and modality embedding, attends over K, and predicts the token's frozen features. Each step predicts a subset of tokens, half chosen at random and half by how much they changed.
-
-### Shaping the grounding target
-
-L_rec is the only grounding loss, so what it rewards is what K holds. Anything constant across the dataset costs K nothing, because D learns it as background. The cost is variation that does not matter, such as lighting or sensor noise, which K must encode for D to reproduce it.
-
-- **Normalize the targets.** LayerNorm each target token, with no learned parameters, so the loss starts near 1 per element and the KL weights mean something relative to it.
-- **Shrink each token with a fixed PCA.** Keep the top 64 to 128 components, computed once over the cached dataset.
-- **Weight toward what changes.** Half the sampled patches by change since the last frame, half at random, so static but relevant things stay answerable.
-- **In reserve: fewer target tokens.** Averaging 2×2 neighboring patches turns 196 tokens (14×14) into 49 (or 256 into 64 for a 16×16 encoder).
+- **Why a stateless target encoder E is required.** You cannot drop **D** and simply put RDMReg on **K**ₜ₊₁ directly: because **K**ₜ₊₁ = **C**(**P**(**K**ₜ, aₜ), **O**ₜ₊₁) has a path from **K**ₜ and aₜ, **P** could evolve an arbitrary action- or noise-driven RGG trajectory while **C** sets Δ = 0 and ignores **O**ₜ₊₁, achieving zero dynamics loss and zero RDMReg loss. Computing **e**ₜ₊₁ = **E**(**O**ₜ₊₁) from frame *t*+1 alone (no access to **K** or a) closes that loophole.
+- **No need to encode O₀ for P.** Unlike LpWM (which feeds `E(o_t)` into the predictor), **P** takes **K**ₜ. During training, **E** runs only on target frames **O**₁ .. **O**_{T-1}; at inference time, **E** runs only once to encode the goal image **O**_g.
+- **Target encoder E and RDMReg.** Maps **O**ₜ₊₁ through learned attention pooling + MLP + terminal `RepReLU(x) = sg(ReLU(x)) + GeLU(x) - sg(GeLU(x))` to a non-negative sparse vector **e**ₜ₊₁ ∈ $\mathbb{R}_{\ge 0}^{d_{\mathrm{target}}}$. **RDMReg** matches per-timestep batch distributions of **e**ₜ₊₁ to a Rectified Generalized Gaussian (default: Rectified Laplace, $p=1, \mu=0, \sigma=\sqrt{1/2}$) using the sliced 2-Wasserstein distance over random unit projections $c \sim \operatorname{Unif}(\mathbb{S}^{d-1})$ (setting $p=2$ without rectification recovers LeWM's dense isotropic Gaussian).
+- **Prediction head H.** Content-query readout over **K** (matching `ProprioReadout`'s pattern, ending with `RepReLU`) predicting **ê**ₜ₊₁ = **H**(**K̂**ₜ₊₁) on closed-loop predictions (`L_obs`) and **H**(**K**_open) on open-loop rollouts (`L_roll_obs`). Both `K_hat_closed` and `K_open` retain their autograd graphs in `FilterRollout`, so `L_obs` trains **E**, **H**, **P**, and earlier **C** steps via BPTT without letting **C** copy **e**ₜ₊₁ directly into **K**ₜ₊₁.
+- **Controlled comparison rules (primary benchmark).** To isolate visual grounding cleanly against `kwm_rec`, the primary `kwm_jepa` comparison locks everything else: **E** runs on the same cached frozen DINOv2 14×14 patch tokens (`data.use_cache=true`), with identical **P**, **C**, **R**, `ProprioReadout`, `CoreLossConfig` weights, and AdamW optimizer. Deeper JEPA-specific changes—dropping frozen DINOv2 for an end-to-end pixel ViT, making **K** itself sparse, adding within-episode / temporally centered RDMReg against static background distractors, or adding temporal-Jaccard / inverse-dynamics losses—are run strictly as separate follow-up experiments.
 
 ## Training loop
 
-Training runs over single episodes, with backpropagation through a window of a few dozen steps. Each real step runs in this order:
+`KWMBase._run_filter_losses` (`kwm_core/base.py`) runs on windows of `loss.window_len` frames (`train_window()`), backpropagating through the whole window. Every window starts from a fresh **K**₀; **K** is not carried from one window to the next. One window runs in two stages:
 
-1. P predicts K̂, makes the slots Q and gives its probabilities π̂, with noise added to its inputs.
-2. C reads the next observation and gives its probabilities π, and a sample S is drawn from them.
-3. F folds the sample into K̂.
-4. The decoder and proprioception losses ground the folded state, and the KL terms train P and price C's correction.
-5. Every few steps, a best-of-N imagined rollout adds L_roll.
+1. **Closed loop.** From **K**₀, **P** predicts **K̂** from **K** and the executed action chunk, and **C** corrects it with the next observation, returning `(K_next, delta_K, z)`. Across all steps: `ProprioReadout` produces `L_prop`, the paired token distances produce `L_dyn` and `L_rep`, and `L_var` floors `K_closed` and `z_obs`.
+2. **Open loop.** From detached closed-loop states every `loss.rollout_stride` frames, **P** rolls `loss.rollout_steps` steps with the executed actions and no corrections (skipped when `loss.rollout_steps = 0`). All chunks are folded into the batch and rolled together, producing `L_roll_match` and `L_roll_prop`.
+3. **Visual grounding (subclass).** `KWMRec.loss` attaches `L_rec_viz` (on `K_closed`) and `L_roll_rec_viz` (on `K_open`). Planned `KWMJepa.loss` will attach `L_obs` (on `K_hat_closed`), `L_roll_obs` (on `K_open`), and `L_rdmreg` (on `E(O[1:])`).
 
-Noise on P's inputs, a residual update and per-step normalization of the knowledge tokens carry three of the rollout-stability mitigations.
+```python
+# Shared filter pass (KWMBase._run_filter_losses)
+K = C(...C(norm(randn(B, n_K, d_K)), O[0])...)        # init_belief_steps corrections on O[0] (_init_K)
+for t in range(T - 1):                                # closed loop
+    K_hat[t + 1] = P(K[t], a[t])                      # predict
+    K[t + 1], delta_K, z = C(K_hat[t + 1], O[t + 1])  # correct: norm(K_hat + delta_K)
 
-**Starting an episode.** The knowledge tokens start as draws from a learned Gaussian. P makes slots from them, and its probabilities say what scenes usually hold. One correction on the first frame O₀ draws a sample from C's probabilities, and F folds it in. The KL terms apply to this first step too, so the start is trained like any other step.
+L_prop = mse(ProprioReadout(K[0:T]), O[0:T]["proprio"])
+L_dyn  = mean(max(tau, d(K_hat, sg(K[1:]))))          # tau floor per step, then the mean
+L_rep  = mean(max(tau, d(sg(K_hat), norm(sg(K_hat) + delta_K))))
+L_var  = var_floor(K) + var_floor(z_obs)
 
-The first step has to bring in the whole scene, and one step can add at most N_s · n_g · log₂ n_c bits, 512 at the starting sizes. Because the slots are a set, the first step can draw more slots than later steps. K can also start from a short burn-in of a few frames and actions, as DINO-WM conditions on frame history.
+for s in range(0, T - h, stride):                     # open loop: in the code, all chunks at once
+    K_roll = [P^1(sg(K[s])), ..., P^h(sg(K[s]))]      # with a[s], ..., a[s + h - 1]
+    L_roll_match += mean(max(tau, d(K_roll, sg(K[s + 1 : s + h + 1]))))
+    L_roll_prop  += mse(ProprioReadout(K_roll), O[s + 1 : s + h + 1]["proprio"])
+
+# Visual grounding (KWMRec.loss)
+L_rec_viz      = mse(D(K[0:T], patch_idx), visual_target(O[0:T]["visual"] at patch_idx))
+L_roll_rec_viz = mse(D(K_roll, patch_idx), visual_target(O_roll["visual"] at patch_idx))
+```
+
+**Not implemented yet** (variants): noise on **P**'s inputs, a rollout horizon that grows during training, change-weighted patch sampling, and carrying **K** (detached) from one window into the next window of the same episode.
+
+**Starting an episode.** In `KWMBase._init_K` (used by both `init_belief` and `loss`), **K** starts as unlearned standard-normal draws (`torch.randn`) projected onto `K_norm`'s manifold and runs **C** iteratively `KWMCoreConfig.init_belief_steps` times on the first frame **O**₀ so the random tokens specialize and bring in the scene over multiple rounds of cross-attention and mixing. Because the initial draw is random noise rather than a prediction, `L_rep` is skipped during initialization.
 
 ## Planning
 
-Planning searches over candidate action sequences by rolling P and F forward from the current belief, scoring the imagined states against a goal, and executing the first action of the best sequence. C corrects P's prediction for that action with the observation that follows, and the search runs again (receding-horizon MPC).
+Planning searches over candidate action sequences by rolling **P** forward from the current belief, scoring the imagined states against a goal, and executing the first action of the best sequence. **C** corrects **P**'s prediction for that action with the observation that follows, and the search runs again (receding-horizon MPC).
 
 ### The goal and its cost
 
-For the first tests the goal is an image, compared in feature space. The goal frame is encoded by the frozen encoder and normalized and PCA-reduced like the grounding target. The cost of a rollout is the distance between D applied to its final imagined state and those goal tokens, over a fixed subset of patches per planning step, for example 64. This needs no extra training and makes the comparison with DINO-WM direct.
+To let one shared belief-based CEM planner evaluate every K-WM variant without branching on model type, each model maps the goal image (and optionally goal proprioception) and scores rolled-out beliefs:
 
-| Goal option | How it works | Strength | Weakness |
-| --- | --- | --- | --- |
-| Goal image, feature space (first tests) | Distance between D(final imagined state) and the goal frame's normalized tokens | No extra training; comparable with DINO-WM | Fixes everything in the image, including where the pusher ends up; decoding costs compute |
-| Goal image, K-space | Run C and F on the goal frame from the learned start, compare K directly | No decoding at plan time | Tokens may bind to objects differently; different sampled worlds blur a raw distance |
-| Learned goal head | A head on K that predicts, for example, the number of steps to the goal | Can see past local minima | Needs its own training signal |
+- **`kwm_rec`**: encodes the goal frame with `DinoV2Encoder` + `visual_target`, decodes the final imagined state with `D(K_final, patch_idx)` (plus `ProprioReadout` if matching DINO-WM's α = 1 proprio cost), and computes feature MSE.
+- **`kwm_jepa` (planned)**: encodes the goal frame once to `e_g = E(O_g)` and scores `||H(K_final) - e_g||_2` (plus the same optional `ProprioReadout` cost), avoiding any patch decoder call inside CEM.
 
-Two known limitations of the feature-space cost: a goal image also fixes the pusher's final position, and a cost measured only at the end of the horizon is myopic when Push-T needs the pusher to go around the T first. Short horizons with replanning handle much of the second; a learned distance-to-goal head is the real fix.
+Two known limitations of feature-space image goals: a goal image also fixes the pusher's final position, and a cost measured only at the end of the horizon is myopic when Push-T needs the pusher to go around the T first. Short horizons with replanning handle much of the second; a learned distance-to-goal head is the real fix.
 
-### Search
+### Search and guarding against exploitation
 
-CEM samples many action sequences from a Gaussian, scores them, refits the Gaussian to the best few, and repeats. PlaNet, DINO-WM and V-JEPA 2-AC all use it, so it keeps comparisons fair. MPPI is a smoother alternative. Each planning step warm-starts from the previous plan, shifted by one step.
-
-### Sampled futures: the same worlds for every candidate
-
-Each candidate is scored over N sampled futures. The planner draws one set of N worlds per planning step and scores every candidate against the same N worlds (common random numbers), so differences in score come from the actions alone.
-
-| Sampled | From | Random numbers |
-| --- | --- | --- |
-| Starting world | A sample from C's latest probabilities π, folded into the current prediction K̂: what the agent is unsure of now | One set per world, shared by all candidates |
-| Slot noise at each imagined step | The learned slot Gaussian | One set per world and step, shared by all candidates |
-| Sample at each imagined step | P's probabilities π̂ | One set per world and step, shared by all candidates |
-
-A candidate's N costs are then combined. Start with the mean plus a small β times the standard deviation, which penalizes unpredictable outcomes, and compare against β = 0.
-
-### Guarding against exploitation
-
-The search will find P's mistakes where it can. For the first tests: clamp and smooth the actions so they stay near what the training data covered, and replan every step. Add an ensemble of P with a disagreement penalty if plans look good when imagined and fail when executed.
+CEM samples candidate action sequences from a Gaussian, scores them, refits the Gaussian to the top elites, and repeats, warm-starting each replan from the shifted previous plan. Each candidate is rolled out once. To guard against planner exploitation: keep actions near the training distribution and replan with short horizons; add an ensemble of **P** with a disagreement penalty if imagined plans look good and fail on execution.
 
 ### Starting settings
 
-| Setting | Start at |
-| --- | --- |
-| Candidates per iteration | 300 |
-| Elites | 30 |
-| CEM iterations | 30 |
-| Worlds per candidate | 4 |
-| Horizon | 5 action chunks |
-| Patches in the cost | 64 |
-
-Thirty iterations matches DINO-WM's Push-T planner (300 × 30 × 5 = 45,000 model steps per plan). With 4 worlds per candidate, K-WM takes 300 × 4 × 30 × 5 = 180,000 P and F steps per plan, each over 64 knowledge tokens, plus 36,000 decoder calls. The DINO-WM comparison also runs both methods at 4 iterations as an ablation.
+Match DINO-WM's Push-T CEM settings (`kwm/models/dino_wm/config.py`: 300 candidates, 30 elites, 30 iterations, horizon 5 model steps = 25 env steps, `var_scale = 1.0`, one rollout per candidate = 45,000 **P** steps per plan), with 4 iterations kept as a fast-budget ablation (see [experiments/dino_wm_comparison.md](experiments/dino_wm_comparison.md)).
 
 ## Rollout stability
 
-Rolling K forward with P and F is an autoregressive rollout of a continuous latent state, so errors compound. The P/C pair matches Dreamer's RSSM, so most failure modes have known fixes.
-
 | Risk | What goes wrong | Mitigations |
 | --- | --- | --- |
-| Compounding error | P is trained on states folded from C's samples but rolled out on states folded from its own, and small errors push it off the training distribution | Latent overshooting with a horizon that grows during training. Noise on P's inputs. A residual update, so "nothing changes" is the default |
-| Moving target | There is no ground-truth K; P's target is whatever C produces, and C is still training | Stop-gradients on opposite sides with different weights (L_dyn and L_rep) |
-| Collapse | A constant K is perfectly predictable, so P and C can agree on nothing | Main guard: L_rec against frozen observation tokens. The priced sample bottleneck. L_prop on agent state. Variance floors on Z and the knowledge tokens |
-| Scale drift | Iterating a learned map can explode or shrink K out of the region P was trained on | Normalize each knowledge token after P's update and after F (SimNorm, LayerNorm or a sphere projection). Track token norms against rollout length |
-| Fold ignores its samples | F learns to pass K̂ through almost unchanged, so imagined rollouts stop branching | One F for both loops, so the real loop's need for C's samples to land keeps F using them. Check that one K̂ folded with different samples decodes differently |
-| Slot collapse | Several slots bind to the same part of K̂ and carry the same pick | Slot Attention's softmax over slots and a few refinement iterations. Watch for slots with nearly identical probabilities |
-| Planner exploitation | The search finds sequences where P is wrong in a way that looks like reaching the goal | Short horizons and replanning every step. An ensemble of P with a disagreement penalty. Keep actions near the training data |
-| Too many steps | Compounding grows with the number of autoregressive steps | Coarser time steps, each taking a chunk of actions |
-| Drift in static quantities | Friction and other episode-level properties live in K, so P can change them mid-rollout | No structural guard. Watch probes of these properties along open-loop rollouts; the residual update makes leaving them alone the default |
-| Averaging under uncertainty | A deterministic P trained with L1/L2 predicts the mean of possible outcomes | Handled by the samples: each rollout folds in one branch |
-| Belief certainty | Without observations, belief should get less certain | Handled by C's probabilities π: spread-out slots and groups are what the agent does not know |
+| Compounding error | **P** is trained on corrected states but rolled out on its own predictions | `L_roll_match` and open-loop grounding (`L_roll_rec_viz` / `L_roll_obs`, `L_roll_prop`). Input noise on **P** (variant). Zero-init residual update |
+| Moving target | There is no ground-truth **K**; **P**'s target is whatever **C** produces (and in `kwm_jepa`, **E** also trains) | Stop-gradients on opposite sides with different weights (`L_dyn`, `L_rep`); RDMReg on stateless **E** |
+| Collapse | A constant **K** is perfectly predictable, so **P** and **C** agree on nothing | `kwm_rec`: `L_rec_viz` against frozen **O**. `kwm_jepa`: `L_obs` + RDMReg on stateless **E**(**O**ₜ₊₁). Both: `L_prop` and `L_var` on **K** and `z_obs` |
+| Correction shrinkage | `L_rep` pushes Δ to zero and **C** stops using the observation | Free-distance floor τ (`loss.tau`). Lower `l_rep` |
+| Hidden detail | **C** encodes detail **P** cannot predict in small displacements | Raise `l_rep`, or add the noisy correction (`σ > 0`) |
+| Scale drift | Iterating a learned map can explode or shrink **K** | Idempotent per-token norm (`K_norm`) after **P** and after **C** |
+| Static-background cheat (`kwm_jepa`) | Batch-level RDMReg can be satisfied by episode-constant background features | Clean on Push-T (fixed background); for cluttered scenes, add within-episode temporal centering or inverse-dynamics regularization |
+| Planner exploitation | Search finds sequences where **P** is wrong in a way that looks like the goal | Short horizons, replanning, action bounds; ensemble of **P** with disagreement penalty |
+| Drift in static quantities | Episode-level properties (e.g. friction) live in **K**, so **P** can alter them mid-rollout | Watch linear probes along open-loop rollouts |
 
 ## Diagnostics
 
-### First diagnostic: rollout error against horizon
+- **Rollout error against horizon:** roll **P** open-loop from a real-loop state and measure visual prediction error (`D(K)` vs. `O` for `kwm_rec`, `H(K)` vs. `E(O)` for `kwm_jepa`) and proprio error (`ProprioReadout(K)` vs. real proprio) as a function of horizon.
+- **Collapse signals:** readout attention entropy (`return_attn=True`) near `log(n_patches + n_proprio)`; per-dimension std of `z_obs`, `z_glob`, or **K** falling toward zero; effective rank of **K** (RankMe) shrinking; `L_rec_viz` stuck near predicting the mean patch; or (for `kwm_jepa`) active-coordinate fraction (`l0`) collapsing or saturating.
+- **Correction health:** `delta_K_norm` should be large on step 0, small during smooth motion, and spike at contacts. `d_dyn` stuck at or below `tau` while visual loss stays high means **C** is ignoring observations (lower `l_rep` or raise `tau`).
+- **Capacity and pose probes:** train a stop-gradient linear readout from **K** to T-block pose and pusher pose (plus patch error maps in `kwm_rec`). If training loss falls without improving pose probes, **K** is spending capacity on irrelevant variation.
 
-Roll P and F open-loop from the belief, decode each imagined state with D, and compare against the real observations as a function of rollout horizon. With several samples per start, plot both the best and the average sample. A small best error with a large average means P has found the real branches; both large means it has not.
+## Future stochastic extension
 
-### Watching for collapse
+The core method above is deterministic: **K** is a single state, **P** predicts a single next state (averaging under ambiguity), and **C** writes a continuous residual priced by squared distance rather than bits. Under partial observability or genuinely branching contacts, [stochastic_extension.md](stochastic_extension.md) extends the same predict-correct filter with sample slots **Q**, categorical samples **S**, a fold model **F**, KL balancing with per-slot free bits, and multi-world planning.
 
-- Readout attention entropy near log of the number of observation tokens means the keys have gone uniform.
-- Per-dimension standard deviation of Z or of the knowledge tokens falling toward zero.
-- Effective rank of K (as in RankMe) shrinking to a few directions.
-- L_rec stuck near the error of simply predicting the average observation token.
+## Open questions and variants to ablate
 
-### Watching the samples
+Shared filter defaults (`n_K`, `d_K`, `K_norm`, `init_belief_steps`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, `ProprioReadoutConfig`, `CoreLossConfig`) live in [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py), and reconstruction defaults (`DecoderConfig`, `RecLossConfig`) live in [`kwm/models/kwm_rec/config.py`](../kwm/models/kwm_rec/config.py). Open items:
 
-- **KL stuck at the free-bits floor while L_rec stays high.** C is copying P and ignoring the observation. Lower the KL weights or raise the free bits.
-- **KL high and open-loop rollouts poor.** C is encoding detail P cannot predict. Raise λ_rep a little.
-- **Option usage.** If most groups use only one or two of their n_c options across a batch, the samples are effectively deterministic; fewer, wider groups often help.
-- **Active slots.** Count the slots whose π differs from π̂ or whose probabilities are not sharp. Idle slots are expected and make adding slots safe; if every slot is always active, N_s is too small.
-- **Slot duplication.** Slots with nearly identical probabilities across a batch mean they have bound to the same thing.
-- **Fold sensitivity.** Fold one K̂ with several different samples and decode each. If the decoded observations barely differ, F is ignoring its samples.
-- **Entropy of P's probabilities.** It should be sharp where the world is predictable, such as the pusher, and spread only where it is not, such as contact outcomes.
-
-### Checking what K spends its capacity on
-
-- **Error map.** L_rec per patch, averaged over a batch and shown on the image. The remaining error should sit on hard-to-predict, task-relevant regions.
-- **Probes.** A linear readout of the T block's pose and the pusher's from K. If L_rec falls but these probes do not improve, K is spending its capacity on the wrong things.
-- **KL in static scenes.** If the samples keep paying KL every step while nothing moves, C is encoding noise. Lower L_rec's weight relative to the KL, or cut the PCA further.
-
-## Open questions
-
-### Design
-
-- **Does uncertainty survive more than one step?** F folds one sample into K, so after the fold neither P nor C can tell a confident pick from a lucky draw. Under occlusion the belief can lock onto one guess, and nothing penalizes that until the object reappears. Folding the probabilities π themselves is not an option, since real numbers from C would bring the observation in unpriced. Options: carry M belief particles in the real loop, fold a coarsely quantized entropy of each group beside its sample and price it, or accept Dreamer's behavior and test it with an occlusion diagnostic.
-- **Should C's logits be a residual on P's?** C's head reads K̂, Q and Z but not π̂, so "C adds nothing when P is right" must be learned rather than being the default. One option: C's logits = P's logits + a learned correction.
-- **Should C also get the action?** C is the only place an episode's friction can be inferred, and what was attempted matters for that.
-- **Should the slots read the observation directly?** C's head now reads the perception tokens, which are per knowledge token. Letting each slot query the observation tokens itself would let a slot look for something no knowledge token expected.
-- **How many slots, groups and options?** N_s, n_g and n_c set the bits per step together; the split between them is open. Whether the first step of an episode should draw more slots is part of this.
-- **Should the knowledge tokens start from noise or from per-token learned values?** Noise keeps N_k resizable; per-token values break the symmetry more reliably.
-- **Which normalization for the knowledge tokens** (SimNorm, LayerNorm or a sphere projection), and the variance-floor threshold to match it. A floor set too high for the normalization is always active, and it forces noise into tokens that hold something truly constant, such as Push-T's fixed goal.
-
-### Training details
-
-- Should the KL use the same 1% uniform mix as the sampling? DreamerV3 applies it in both places; without it the KL can spike when C picks an option P gave near-zero probability.
-- Action chunk size, and how a chunk enters P.
-- Values still to set: d, the number of Slot Attention iterations, λ_roll and its horizon schedule, the input-noise scale, the PCA size, and the scale of L_prop. N_k = 64, N_s = 16 and 0.0625 free nats per slot are starting values, to be tuned.
-
-### Perception
-
-- How does V-JEPA 2-AC feed single frames to a clip encoder?
-- Which text or audio encoders to add, and, if a VLM is used, which layers and tokens to take?
-
-### Planning
-
-- How should a learned distance-to-goal head be trained, so the cost can see past local minima of the feature distance?
-
-### Experiments
-
-- What is the DINO-WM comparison: dataset, success metric, matched planning budget, and ablations?
-- Which further test scenarios, beyond fully observed Push-T, show the object-permanence benefit, preferably ones with DINO-WM pretrained checkpoints?
+- **Visual grounding (`kwm_rec` vs. `kwm_jepa`):** how does reconstruction against frozen DINOv2 patches compare to RDMReg-regularized JEPA embeddings on Push-T planning success, open-loop rollout horizon, pose probe accuracy, and robustness to added background distractors?
+- **JEPA target geometry (`kwm_jepa`):** Rectified Laplace (`p = 1`, sparse) vs. isotropic Gaussian (SIGReg / LeWM, dense), target dimension `d_target`, `λ_RDMReg`, and whether matching **H**(**K̂**ₜ₊₁) alone vs. adding a detached posterior check on **H**(**K**ₜ₊₁) works better.
+- **Proprioception grounding (`l_prop`, `l_roll_prop`):** compare shared `ProprioReadout` on vs. off (`l_prop = l_roll_prop = 0`) for both `kwm_rec` and `kwm_jepa`.
+- **Distance & floor τ:** squared token distance vs. cosine or Huber; how to scale τ with `n_K` and `K_norm` (`rmsnorm` / `layernorm` vs. `sphericalnorm`).
+- **Noisy correction:** whether adding Gaussian noise `σ ε` before `norm` improves long open-loop rollouts.
+- **Action input to C & global queries in R:** whether passing `aₜ` into **C** helps infer static properties like friction, and `perception.n_glob > 0` vs. `0`.
+- **Episode initialization:** `torch.randn` + `init_belief_steps` applications of **C** vs. learned Gaussian start, per-token learned initial values, `init_belief_steps = 1`, or multi-frame burn-in.
+- **Decoder target shaping (`kwm_rec`):** full `visual_dim` vs. fixed PCA (64–128), random vs. change-weighted patch subsampling, and 2×2 spatial pooling.

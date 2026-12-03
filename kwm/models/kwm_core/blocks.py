@@ -1,4 +1,4 @@
-"""Shared transformer and positional building blocks for deterministic K-WM.
+"""Shared transformer and positional building blocks for K-WM (kwm/models/kwm_core).
 
 Pre-norm attention, MLP and transformer stacks used across the model:
 

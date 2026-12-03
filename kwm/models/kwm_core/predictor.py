@@ -1,4 +1,4 @@
-"""Prediction model P for deterministic K-WM: K̂_{t+1} = P(K_t , a_t) (see docs/det_method_overview.md).
+"""Prediction model P for K-WM: K̂_{t+1} = P(K_t , a_t) (see docs/method_overview.md).
 
 P rolls the unordered set of knowledge tokens K forward one model step from a
 chunked action vector a, with no observation. It is what the planner searches
