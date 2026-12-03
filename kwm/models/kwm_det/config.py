@@ -65,6 +65,30 @@ class DecoderConfig:
     hidden_ratio: float = 4.0           # MLP expansion factor inside the decoder's transformer
     dropout: float = 0.0                # dropout for the decoder during training
 
+@dataclass
+class LossConfig:
+    """Training-loss settings for KWMDet"""
+
+    window_len: int = 21                # frames per training window: n * rollout_steps + 1
+    n_rec_patches: int = 64             # number of visual patches decoded for L_viz/L_roll
+
+    rollout_steps: int = 4
+    rollout_stride: int = 1
+
+    target_layernorm: bool = True       # parameter-free layernorm on the visual targets
+
+    l_rec_viz: float = 1.0              # lambda on the visual reconstruction loss
+    l_rec_proprio: float = 1.0          # lambda on the proprio reconstrucion loss
+    l_dyn: float = .5                   # lambda on K_hat matching next K loss
+    l_rep: float = .1                   # lambda on corrected K matching K_hat loss
+    l_var: float = 1.0                  # lambda on variance of K and z being big
+    l_roll_match: float = .1            # lambda on K_hats from open rollout matching Ks from closed loop
+    l_roll_dec: float = .1              # lambda on decoded observations actually matching the observation
+    
+
+    tau: float = .01                    # delta for L_dyn/L_rep underwhich we don't penalize (so they can still be different) 
+    gamma_var: float = 1.0              # variance term for L_var
+    
 
 @dataclass
 class KWMDetConfig:
@@ -95,6 +119,7 @@ class KWMDetConfig:
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
     corrector: CorrectorConfig = field(default_factory=CorrectorConfig)
     decoder: DecoderConfig = field(default_factory=DecoderConfig)
+    loss: LossConfig = field(default_factory=LossConfig)
 
     # Optimizers (read by configure_optimizers)
     predictor_lr: float = 5e-4

@@ -208,8 +208,7 @@ class KWMDet(nn.Module):
         """The loss for kwm-det.
 
         batch: {"obs": {"visual", "proprio"} with T frames,
-                "action": (b, T, frameskip * action_dim),
-                "mask": (b , T)} boolean mask of where the observations and actions are valid.
+                "action": (b, T, frameskip * action_dim)
         T is the number of model steps in a rollout. It is padded to the longest in the batch/dataset
 
         Returns (loss, components) with DINO-WM's names: z_loss, z_visual_loss and z_proprio_loss.
@@ -218,7 +217,6 @@ class KWMDet(nn.Module):
 
         obs = batch["obs"]
         action = batch["action"]
-        mask = batch["mask"]
 
         # Stage 1: Closed-loop filtering pass (predict -> correct)
         K = self.init_belief(self.extract_obs(obs=obs , at=0)).K
@@ -237,26 +235,26 @@ class KWMDet(nn.Module):
             z_obs.append(z["z_obs"])
 
         Ks = torch.stack(Ks , dim=1) # (B , T , n_K , d_K)
-        K_hats = torch.stack(Ks , dim=1)
+        K_hats = torch.stack(K_hats , dim=1) # (B , T - 1 , n_K , d_K)
+        z_obs = torch.stack(z_obs , dim=1) # (B , T - 1 , n_K , d_K)
 
         # L_viz and L_prop
         pred = self.decoder(K=Ks)
-        L_viz = F.mse_loss(pred["visual"] , obs["visual"])
-        L_proprio = F.mse_loss(pred["proprio"] , obs["proprio"])
+        L_rec_viz = F.mse_loss(pred["visual"] , obs["visual"])
+        L_rec_proprio = F.mse_loss(pred["proprio"] , obs["proprio"])
 
         # L_dyn and L_rep
         def token_dist(a , b):
             return (a - b).pow(2).mean(dim=(-2 , -1))
         d_dyn = token_dist(K_hats , Ks[: , 1:].detach())
         d_rep = token_dist(K_hats.detatch() , Ks[: , 1:])
-        L_dyn = d_dyn.clamp(min=self.cfg.tau).mean()
-        L_rep = d_rep.clamp(min=self.cfg.tau).mean()
+        L_dyn = d_dyn.clamp(min=self.cfg.loss.tau).mean()
+        L_rep = d_rep.clamp(min=self.cfg.loss.tau).mean()
 
         # L_var
         def var_floor(x , gamma):
             return F.relu(gamma - (x.var(dim=0) + 1e-4).sqrt()).mean()
-        L_var
-
+        L_var = var_floor(Ks , self.cgf.gamma) + var_floor(z_obs , self.cfg.loss.gamma)
 
         # Stage 2: Open-loop 
 
