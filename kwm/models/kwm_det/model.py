@@ -220,7 +220,7 @@ class KWMDet(nn.Module):
         action = batch["action"]
 
     # Stage 1: Closed-loop filtering pass (predict -> correct)
-        K = self.init_belief(self.extract_obs(obs=obs , at=0)).K
+        K = self.init_belief(self.extract_obs(obs=obs , at=slice(0,1))).K # The slice is to keep the time dim alive
 
         obs = self.encode_obs(obs) # (B , T , n_patches , visual_dim) and (B , T , model_action_dim)
 
@@ -239,25 +239,27 @@ class KWMDet(nn.Module):
         K_hats = torch.stack(K_hats , dim=1) # (B , T - 1 , n_K , d_K)
         z_obs = torch.stack(z_obs , dim=1) # (B , T - 1 , n_K , d_K)
 
-        """L_viz and L_prop"""
+        """L_rec_viz and L_rec_proprio"""
         # Reshape Ks to have time in batch axis: (B*T , n_K , d_K)
-        Ks = Ks.reshape(B*T , -1 , -1)
+        Ks_flat = Ks.reshape(B*T , -1 , -1)
 
         # Generate random patch indices: (B*T , n_rec_patches)
         patch_idx = torch.rand(B*T , self.cfg.n_patches).argsort(dim=1)[: , :self.cfg.loss.n_rec_patches] 
 
-        # Get predictions of decoded observations: (B*T , n_rec_patches , visual_dim) and (B*T , model_action_dim)
-        pred = self.decoder(K=Ks , patch_idx=patch_idx)
+        # Get predictions of decoded observations: (B*T , n_rec_patches , visual_dim) and (B*T , proprio_dim)
+        pred = self.decoder(K=Ks_flat , patch_idx=patch_idx)
 
         # Reshape pred back to time having its own axis
-        pred = {"visual": pred["visual"].reshape(B , T , -1 , -1) , # (B , T , n_rec_patches , visual_dim)
+        pred = {"visual": pred["visual"].reshape(B , T , self.cfg.loss.n_rec_patches , -1) , # (B , T , n_rec_patches , visual_dim)
                 "proprio": pred["proprio"].reshape(B , T , -1)}     # (B , T , model_action_dim)
 
-        # Reshape patch_idx so it has a proper time axis (B , T , n_rec_patches)
-        patch_idx = patch_idx.reshape(B , T , -1)
+        # Reshape patch_idx so it has a proper time axis and matches the shape of obs["visual"]
+        patch_idx = patch_idx.reshape(B , T , -1)                                               # (B , T , n_rec_patches)
+        patch_idx = torch.unsqueeze(patch_idx , 3)                                              # (B , T , n_rec_patches , 1)
+        patch_idx = patch_idx.expand(B , T , self.cfg.loss.n_rec_patches , self.cfg.visual_dim) # (B , T , n_rec_patches , visual_dim)
 
         # Gather the actual observations at the correct patch ids
-        visual_obs_rec = torch.gather(obs["visual"] , 1 , patch_idx) # (B , T , n_rec_patches , visual_dim)
+        visual_obs_rec = torch.gather(obs["visual"] , 2 , patch_idx) # (B , T , n_rec_patches , visual_dim)
 
         # Calculate loss
         L_rec_viz = F.mse_loss(pred["visual"] , visual_obs_rec)
@@ -265,7 +267,7 @@ class KWMDet(nn.Module):
 
         """L_dyn and L_rep"""
         d_dyn = self.token_dist(K_hats , Ks[: , 1:].detach())
-        d_rep = self.token_dist(K_hats.detatch() , Ks[: , 1:])
+        d_rep = self.token_dist(K_hats.detach() , Ks[: , 1:])
         L_dyn = d_dyn.clamp(min=self.cfg.loss.tau).mean()
         L_rep = d_rep.clamp(min=self.cfg.loss.tau).mean()
 
@@ -278,8 +280,8 @@ class KWMDet(nn.Module):
         return {k: v[: , at] for k, v in obs.items()}
     def token_dist(self , a , b):
         return (a - b).pow(2).mean(dim=(-2 , -1))
-    def var_floor(self , x , gamma):
-        return F.relu(self.cfg.loss.gamma - (x.var(dim=0) + 1e-4).sqrt()).mean()
+    def var_floor(self , x):
+        return F.relu(self.cfg.loss.gamma_var - (x.var(dim=0) + 1e-4).sqrt()).mean()
 
     def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:
         T = action.shape[1]
