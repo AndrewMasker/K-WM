@@ -227,19 +227,123 @@ class KWMDet(nn.Module):
         Ks = [K] # Will be a T long list of (B , n_K , d_K) Tensors
         K_hats = [] # Will be a T - 1 long list of (B , n_K , d_K) Tensors
         z_obs = []
+        delta_Ks = []
 
         for i in range(T - 1):
             K_hat = self.predictor(K=K , a=action[: , i])
-            K , _ , z = self.corrector(K=K_hat , obs=self.extract_obs(obs=obs , at=i+1))
+            K , delta_K , z = self.corrector(K=K_hat , obs=self.extract_obs(obs=obs , at=i+1))
             Ks.append(K)
             K_hats.append(K_hat)
             z_obs.append(z["z_obs"])
+            delta_Ks.append(delta_K)
 
         Ks = torch.stack(Ks , dim=1) # (B , T , n_K , d_K)
         K_hats = torch.stack(K_hats , dim=1) # (B , T - 1 , n_K , d_K)
         z_obs = torch.stack(z_obs , dim=1) # (B , T - 1 , n_K , d_K)
 
         """L_rec_viz and L_rec_proprio"""
+        pred = visual_obs_rec = self.get_pred_and_visual_obs_rec(Ks=Ks, obs=obs)
+
+        # Calculate loss
+        L_rec_viz = F.mse_loss(pred["visual"] , visual_obs_rec)
+        L_rec_proprio = F.mse_loss(pred["proprio"] , obs["proprio"])
+
+        """L_dyn and L_rep"""
+        d_dyn = self.token_dist(K_hats , Ks[: , 1:].detach())
+        d_rep = self.token_dist(K_hats.detach() , Ks[: , 1:])
+        L_dyn = d_dyn.clamp(min=self.cfg.loss.tau).mean()
+        L_rep = d_rep.clamp(min=self.cfg.loss.tau).mean()
+
+        """L_var"""
+        L_var = self.var_floor(Ks) + self.var_floor(z_obs)
+
+        # Stage 2: Open-loop 
+        W = self.cfg.loss.window_len
+        rollout_steps = self.config.loss.rollout_steps
+        s = self.cfg.loss.rollout_stride
+        starting_index = torch.arange(start=0 , end=W-rollout_steps , step=s) # (ceil(W-rollout_steps/s),) or (n_chunks,)
+        n_chunks = starting_index.shape[0]
+        steps = torch.arange(start=1 , end=rollout_steps+1) # (h,)
+        target_indices = starting_index[: , None] + steps[None , :] # (n_chunks , rollout_steps)
+
+        K_start = Ks[: , starting_index].detatch() # (B , n_chunks , n_K , d_K)
+        K_real = Ks[: , target_indices] # (B , n_chunks , rollout_steps , n_K , d_K)
+        a_roll = action[: , target_indices - 1] # (B , n_chunks , rollout_steps , model_action_dim)
+
+        K_roll = self.open_loop_rollout(K=K_start.reshape(B*n_chunks , self.cfg.n_K , -1) , # (B*n_chunks , n_K , d_K)
+                                        action=a_roll.reshape(B*n_chunks , rollout_steps , -1)) # (B*n_chunks , roullout_steps , model_action_dim)
+        K_roll = torch.stack(K_roll , dim=1) # (B*n_chunks , rollout_steps , n_K , d_K)
+        K_roll = K_roll.reshape(B , n_chunks , rollout_steps, self.cfg.n_K , -1) # (B , n_chunks , rollout_steps , n_K , d_K)
+
+        """L_roll_match"""
+        d_roll = self.token_dist(K_roll , K_real)
+        L_roll_match = d_roll.clamp(min=self.cfg.loss.tau).mean()
+
+        """L_roll_rec_viz and L_roll_rec_proprio"""
+        viz_real = obs["visual"][: , target_indices] # (B , n_chunks , rollout_steps , n_patches , visual_dim)
+        proprio_real = obs["proprio"][: , target_indices] # (B , n_chunks , rollout_steps , proprio_dim)
+
+        viz_real = viz_real.reshape(B*n_chunks , rollout_steps , self.cfg.n_patches , self.cfg.visual_dim) # (B*n_chunks , rollout_steps , n_patches , visual_dim)
+        proprio_real = proprio_real.reshape(B*n_chunks , rollout_steps , self.cfg.proprio_dim) # (B*n_chunks , rollout_steps , proprio_dim)
+        K_roll = K_roll.reshape(B*n_chunks , rollout_steps , self.cfg.n_K , self.cfg.d_K) # (B*n_chunks , rollout_steps , proprio_dim)
+        obs_real = {"visual": viz_real , "proprio": proprio_real}
+        pred , visual_obs_rec = self.get_pred_and_visual_obs_rec(K_roll , obs_real)
+        pred = {
+            "visual": pred["visual"].reshape(B , n_chunks , rollout_steps , self.cfg.loss.n_rec_patches , self.cfg.visual_dim) , # (B , n_chunks , rollout_steps , n_rec_patches , visual_dim)
+            "proprio": pred["proprio"].reshape(B , n_chunks , rollout_steps , self.cfg.proprio_dim) # (B , n_chunks , rollout_steps , proprio_dim)
+        }
+        visual_obs_rec = visual_obs_rec.reshape(B , n_chunks , rollout_steps , self.cfg.n_rec_patches , self.cfg.visual_dim) # (B , n_chunks , rollout_steps , n_rec_patches , visual_dim)
+
+        L_roll_rec_viz = F.mse_loss(pred["visual"] , visual_obs_rec)
+        L_roll_rec_proprio = F.mse_loss(pred["proprio"] , proprio_real)
+
+        """Final Bit"""
+        L = (
+            self.cfg.loss.l_rec_viz          * L_rec_viz          + 
+            self.cfg.loss.l_rec_proprio      * L_rec_proprio      + 
+            self.cfg.loss.l_dyn              * L_dyn              + 
+            self.cfg.loss.l_rep              * L_rep              + 
+            self.cfg.loss.l_var              * L_var              + 
+            self.cfg.loss.l_roll_match       * L_roll_match       + 
+            self.cfg.loss.l_roll_rec_viz     * L_roll_rec_viz     + 
+            self.cfg.loss.l_roll_rec_proprio * L_roll_rec_proprio
+        )
+
+        components = {
+            "L_rec_viz"          : L_rec_viz ,         
+            "L_rec_proprio"      : L_rec_proprio ,     
+            "L_dyn"              : L_dyn ,             
+            "L_rep"              : L_rep ,             
+            "L_var"              : L_var ,             
+            "L_roll_match"       : L_roll_match ,      
+            "L_roll_rec_viz"     : L_roll_rec_viz ,    
+            "L_roll_rec_proprio" : L_roll_rec_proprio ,
+            "d_dyn"              : d_dyn ,
+            "d_rep"              : d_rep
+        }
+
+        return L , components
+
+
+
+    def extract_obs(self , obs: Mapping[str, torch.Tensor] , at: int | slice) -> Mapping[str, torch.Tensor]:
+        return {k: v[: , at] for k, v in obs.items()}
+    def token_dist(self , a , b):
+        return (a - b).pow(2).mean(dim=(-2 , -1))
+    def var_floor(self , x):
+        return F.relu(self.cfg.loss.gamma_var - (x.var(dim=0) + 1e-4).sqrt()).mean()
+
+    def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:
+        T = action.shape[1]
+        K_hats = []
+        for i in range(T):
+            K = self.predictor(K=K , a=action[: , i , :])
+            K_hats.append(K)
+        return K_hats
+
+    def get_pred_and_visual_obs_rec(self , Ks , obs):
+        B = Ks.shape[0]
+        T = Ks.shape[1]
         # Reshape Ks to have time in batch axis: (B*T , n_K , d_K)
         Ks_flat = Ks.reshape(B*T , self.cfg.n_K , -1)
 
@@ -262,35 +366,7 @@ class KWMDet(nn.Module):
         visual_obs_rec = torch.gather(obs["visual"] , 2 , patch_idx) # (B , T , n_rec_patches , visual_dim)
         visual_obs_rec = self.visual_target(visual_obs_rec) # Do the layernorm on the targets if required
 
-        # Calculate loss
-        L_rec_viz = F.mse_loss(pred["visual"] , visual_obs_rec)
-        L_rec_proprio = F.mse_loss(pred["proprio"] , obs["proprio"])
-
-        """L_dyn and L_rep"""
-        d_dyn = self.token_dist(K_hats , Ks[: , 1:].detach())
-        d_rep = self.token_dist(K_hats.detach() , Ks[: , 1:])
-        L_dyn = d_dyn.clamp(min=self.cfg.loss.tau).mean()
-        L_rep = d_rep.clamp(min=self.cfg.loss.tau).mean()
-
-        """L_var"""
-        L_var = self.var_floor(Ks) + self.var_floor(z_obs)
-
-        # Stage 2: Open-loop 
-
-    def extract_obs(self , obs: Mapping[str, torch.Tensor] , at: int | slice) -> Mapping[str, torch.Tensor]:
-        return {k: v[: , at] for k, v in obs.items()}
-    def token_dist(self , a , b):
-        return (a - b).pow(2).mean(dim=(-2 , -1))
-    def var_floor(self , x):
-        return F.relu(self.cfg.loss.gamma_var - (x.var(dim=0) + 1e-4).sqrt()).mean()
-
-    def open_loop_rollout(self , K: torch.Tensor , action: torch.Tensor) -> torch.Tensor:
-        T = action.shape[1]
-        K_hats = []
-        for i in range(T):
-            K = self.predictor(K=K , a=action[: , i , :])
-            K_hats.append(K)
-        return K_hats
+        return pred , visual_obs_rec
 
     def visual_target(self , visual: torch.Tensor) -> torch.Tensor:
         """Frozen encoder tokens -> the space the decoder outputs live in"""

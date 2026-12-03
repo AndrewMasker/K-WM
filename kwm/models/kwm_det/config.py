@@ -82,7 +82,8 @@ class LossConfig:
     l_rep: float = .1                   # lambda on corrected K matching K_hat loss
     l_var: float = 1.0                  # lambda on variance of K and z being big
     l_roll_match: float = .1            # lambda on K_hats from open rollout matching Ks from closed loop
-    l_roll_dec: float = .1              # lambda on decoded observations actually matching the observation
+    l_roll_rec_viz: float = .1          # lambda on the visual reconstructions actually matching the observation during open loop rollout
+    l_roll_rec_proprio: float = .1      # lambda on the proprio reconstructions actually matching the observation during open loop rollout
     
 
     tau: float = .01                    # delta for L_dyn/L_rep underwhich we don't penalize (so they can still be different) 
