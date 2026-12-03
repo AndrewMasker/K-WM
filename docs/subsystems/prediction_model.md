@@ -38,7 +38,7 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as th
 
 **P** learns from:
 
-- **Visual grounding:** `L_rec_viz` through `K_closed` in `kwm_rec`; `L_obs` directly through `K_hat_closed` in planned `kwm_jepa`.
+- **Visual grounding:** `L_rec_viz` through `K_closed` in `kwm_patch`; `L_obs` directly through `K_hat_closed` in planned `kwm_lp`.
 - **Shared proprioception:** `L_prop` and `L_roll_prop` via `ProprioReadout`.
 - **L_dyn:** paired token distance from `K_hat` to `sg(K_closed[1:])`, floored at `tau`.
 - **Open-loop rollouts (Stage 2):** `L_roll_match` (latent overshooting against detached `K_closed`), `L_roll_prop`, and visual open-loop grounding (`L_roll_rec_viz` / `L_roll_obs`).

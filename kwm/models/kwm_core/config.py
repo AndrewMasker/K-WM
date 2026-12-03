@@ -1,6 +1,6 @@
 """Shared K-WM filter configuration dataclasses (single source of truth for kwm_core).
 
-All runnable K-WM model variants (such as ``kwm_rec``) inherit their filter
+All runnable K-WM model variants (such as ``kwm_patch``) inherit their filter
 settings from ``KWMCoreConfig`` and their core training-loss settings from
 ``CoreLossConfig``, adding only their own visual grounding head and loss keys:
 

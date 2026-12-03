@@ -1,6 +1,6 @@
 # Knowledge-State (K) World Model — Stochastic Extension
 
-> **Status: future extension (no code yet).** The repository's main method and current development axis—shared predict-correct filter (`kwm_core`) comparing reconstruction grounding (`kwm_rec`) against JEPA grounding (`kwm_jepa`)—live in [method_overview.md](method_overview.md). This document preserves the full stochastic extension (sample slots **Q**, categorical samples **S**, fold model **F**, KL balancing, and multi-world planning) for when branching under uncertainty becomes the focus.
+> **Status: future extension (no code yet).** The repository's main method and current development axis—shared predict-correct filter (`kwm_core`) comparing frozen patch-token grounding (`kwm_patch`) against learned $L_p$ distribution-matched grounding (`kwm_lp`)—live in [method_overview.md](method_overview.md). This document preserves the full stochastic extension (sample slots **Q**, categorical samples **S**, fold model **F**, KL balancing, and multi-world planning) for when branching under uncertainty becomes the focus.
 
 The agent's whole belief lives in one set of continuous knowledge tokens **K**. A prediction model P moves it forward, a correction model C chooses what the observation changes, and a fold model F writes that change into **K** ("P predicts, C corrects").
 

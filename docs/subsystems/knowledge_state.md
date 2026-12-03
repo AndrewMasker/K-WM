@@ -27,7 +27,7 @@ Omitting learned affine parameters guarantees `norm(K + 0) = K` for zero-initial
 
 ## Invariants
 
-These hold in code and are asserted in [`tests/test_kwm_rec.py`](../../tests/test_kwm_rec.py):
+These hold in code and are asserted in [`tests/test_kwm_patch.py`](../../tests/test_kwm_patch.py):
 
 1. **No positional embeddings on token index.** **P** and **C** are permutation-equivariant over **K**, while `ProprioReadout` and visual grounding heads (**D**, planned **H**) are permutation-invariant over **K**.
 2. **Token identity is kept by in-place update.** Token *i* at *t* is token *i* at *t*+1 through both **P** and **C**; no re-sorting or matching is needed when computing paired distances `d(K̂, K)`.
@@ -39,7 +39,7 @@ In `KWMBase._init_K` / `init_belief` ([`kwm/models/kwm_core/base.py`](../../kwm/
 
 ## Reading values out
 
-Because **K** is an unordered set, any readout (`ProprioReadout` in `kwm_core/proprio.py`, **D** in `kwm_rec/decoder.py`, or planned **H** in `kwm_jepa`) finds its values via learned content queries that cross-attend over **K** (see [decoder.md](decoder.md)).
+Because **K** is an unordered set, any readout (`ProprioReadout` in `kwm_core/proprio.py`, **D** in `kwm_patch/decoder.py`, or planned **H** in `kwm_lp`) finds its values via learned content queries that cross-attend over **K** (see [decoder.md](decoder.md)).
 
 ## Interface
 

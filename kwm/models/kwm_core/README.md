@@ -2,7 +2,7 @@
 
 Shared filter library for Knowledge-State World Models (**K-WM**): continuous knowledge tokens **K**, prediction model **P**, residual correction model **C** (with perception readout **R**), standalone proprioception readout, and the shared closed-/open-loop filter pass. See [`docs/method_overview.md`](../../../docs/method_overview.md).
 
-This package is a library, not a runnable model — it deliberately does not export `build()`, so [`kwm/registry.py`](../../registry.py) rejects `model.name=kwm_core`. Runnable K-WM variants (such as [`kwm/models/kwm_rec/`](../kwm_rec/README.md)) inherit from `KWMBase` and `KWMCoreConfig` and add only their visual grounding head and loss.
+This package is a library, not a runnable model — it deliberately does not export `build()`, so [`kwm/registry.py`](../../registry.py) rejects `model.name=kwm_core`. Runnable K-WM variants (such as [`kwm/models/kwm_patch/`](../kwm_patch/README.md)) inherit from `KWMBase` and `KWMCoreConfig` and add only their visual grounding head and loss.
 
 ## Contents
 

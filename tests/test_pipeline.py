@@ -34,9 +34,9 @@ from .conftest import ROOT, FakeDino
 # and planning take seconds on CPU. visual_dim=8 matches FakeDino's tokens.
 TINY_MODEL = ["model.visual_dim=8", "model.depth=1", "model.heads=2", "model.dim_head=4", "model.mlp_dim=16",
               "model.dropout=0.0"]
-# The same for K-WM-Rec: 4 knowledge tokens of width 16, one-block transformers, and a
+# The same for K-WM-Patch: 4 knowledge tokens of width 16, one-block transformers, and a
 # 5-frame window (25 env steps, which fits the fake 40-step episodes) with 2-step rollouts.
-TINY_KWM_REC = ["model.visual_dim=8", "model.n_K=4", "model.d_K=16", "model.init_belief_steps=1",
+TINY_KWM_PATCH = ["model.visual_dim=8", "model.n_K=4", "model.d_K=16", "model.init_belief_steps=1",
                 "model.perception.d_obs=16", "model.perception.n_glob=2", "model.perception.n_heads=2",
                 "model.perception.d_pos=8", "model.perception.n_proprio=2",
                 "model.predictor.depth=1", "model.predictor.n_heads=2",
@@ -273,10 +273,10 @@ def test_train_from_cache(fake_pusht, tmp_path, monkeypatch):
     assert np.isfinite(train(cfg)["val_z_loss"])  # trains without ever building an encoder
 
 
-def test_kwm_rec_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht, fake_dino, tmp_path, monkeypatch):
-    """experiment=kwm_rec_pusht trains a tiny K-WM-Rec from cached tokens, and load_run rebuilds it with its weights.
+def test_kwm_patch_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """experiment=kwm_patch_pusht trains a tiny K-WM-Patch from cached tokens, and load_run rebuilds it with its weights.
 
-    The Hydra path for kwm_rec end to end: experiment preset -> model group and
+    The Hydra path for kwm_patch end to end: experiment preset -> model group and
     schema -> registry -> train_window -> loss -> configure_optimizers -> run
     folder -> load_run (both without and with ``model.load_encoder=true``).
     """
@@ -286,18 +286,18 @@ def test_kwm_rec_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht, f
     from kwm.runs import load_run
     from kwm.train import train
 
-    # Inherited RecLossConfig schema rejects unknown model.loss.* keys at Hydra compose time.
+    # Inherited PatchLossConfig schema rejects unknown model.loss.* keys at Hydra compose time.
     for bad in ("model.loss.taw=0.02", "model.loss.l_rec_proprio=1.0", "model.proprio_readout.dpeth=1"):
         with pytest.raises((HydraException, OmegaConfBaseException)):
-            compose_cfg("train", ["experiment=kwm_rec_pusht", bad])
+            compose_cfg("train", ["experiment=kwm_patch_pusht", bad])
 
-    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))  # tokens of width 8, like TINY_KWM_REC
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))  # tokens of width 8, like TINY_KWM_PATCH
     monkeypatch.chdir(tmp_path)                                    # the run folder is written into tmp_path
-    cfg = compose_cfg("train", ["experiment=kwm_rec_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
+    cfg = compose_cfg("train", ["experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
                                 f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.steps=2",
                                 "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
-                                "train.log_every=1", "train.device=cpu", *TINY_KWM_REC])
-    assert cfg.name == "kwm_rec_pusht" and cfg.model.name == "kwm_rec"  # the preset swapped the model group
+                                "train.log_every=1", "train.device=cpu", *TINY_KWM_PATCH])
+    assert cfg.name == "kwm_patch_pusht" and cfg.model.name == "kwm_patch"  # the preset swapped the model group
 
     out = train(cfg)                                               # 2 optimizer steps, then validation and a checkpoint
     terms = ["L_rec_viz", "L_prop", "L_dyn", "L_rep", "L_var", "L_roll_match", "L_roll_rec_viz", "L_roll_prop"]

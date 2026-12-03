@@ -7,4 +7,4 @@ Hydra `model` config group (selected with `model=<name>`). Each YAML binds to a 
 | File | Schema | What it configures |
 | --- | --- | --- |
 | [dino_wm.yaml](dino_wm.yaml) | `DinoWMConfig` ([`kwm/models/dino_wm/config.py`](../../kwm/models/dino_wm/config.py)) | DINO-WM baseline, linking `action_dim`, `frameskip`, `proprio_dim`, `n_patches`, and `visual_dim` to the active `data` group |
-| [kwm_rec.yaml](kwm_rec.yaml) | `KWMRecConfig` ([`kwm/models/kwm_rec/config.py`](../../kwm/models/kwm_rec/config.py)) | Reconstruction-grounded K-WM, with the same five `data` links; its sub-configs (`model.perception.*`, `model.predictor.*`, `model.corrector.*`, `model.proprio_readout.*`, `model.decoder.*`, `model.loss.*`) are set from the command line or an experiment preset |
+| [kwm_patch.yaml](kwm_patch.yaml) | `KWMPatchConfig` ([`kwm/models/kwm_patch/config.py`](../../kwm/models/kwm_patch/config.py)) | Patch-decoding K-WM, with the same five `data` links; its sub-configs (`model.perception.*`, `model.predictor.*`, `model.corrector.*`, `model.proprio_readout.*`, `model.decoder.*`, `model.loss.*`) are set from the command line or an experiment preset |

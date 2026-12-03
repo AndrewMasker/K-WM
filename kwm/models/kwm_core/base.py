@@ -16,7 +16,7 @@
   ``configure_perf``, ``trainable_state_dict``, ``train_window``,
   ``configure_optimizers``).
 
-Concrete runnable models (such as ``KWMRec`` in ``kwm/models/kwm_rec/``)
+Concrete runnable models (such as ``KWMPatch`` in ``kwm/models/kwm_patch/``)
 subclass ``KWMBase``, set ``CONFIG_CLS``, attach their visual grounding head,
 and implement ``loss`` (and planning/decoding helpers) on top of
 ``_run_filter_losses``.

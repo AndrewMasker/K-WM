@@ -1,4 +1,4 @@
-"""Reconstruction-grounded K-WM model package (``model=kwm_rec``)."""
+"""Patch-decoding K-WM model package (``model=kwm_patch``)."""
 
 from kwm.models.kwm_core import (
     CoreLossConfig,
@@ -19,9 +19,9 @@ from kwm.models.kwm_core import (
     make_K_norm,
 )
 
-from .config import DecoderConfig, KWMRecConfig, RecLossConfig
+from .config import DecoderConfig, KWMPatchConfig, PatchLossConfig
 from .decoder import Decoder
-from .model import KWMRec, build
+from .model import KWMPatch, build
 
 __all__ = [
     "CoreLossConfig",
@@ -34,15 +34,15 @@ __all__ = [
     "KWMBase",
     "KWMBelief",
     "KWMCoreConfig",
-    "KWMRec",
-    "KWMRecConfig",
+    "KWMPatch",
+    "KWMPatchConfig",
+    "PatchLossConfig",
     "PerceptionConfig",
     "PerceptionReadout",
     "Predictor",
     "PredictorConfig",
     "ProprioReadout",
     "ProprioReadoutConfig",
-    "RecLossConfig",
     "SphericalNorm",
     "build",
     "make_K_norm",

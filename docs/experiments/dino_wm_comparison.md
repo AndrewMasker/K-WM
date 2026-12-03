@@ -104,13 +104,13 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 196
 | --- | --- | --- |
 | DINO-WM, released Push-T checkpoint | Their model, their planner config, our capped protocol | Does our harness reproduce 0.86 open-loop and about 0.90 MPC? |
 | DINO-WM, retrained by us | Same data, 3 seeds | Spread of the baseline (the paper itself shows 0.90 and 0.92) |
-| **K-WM-Rec (`kwm_rec`)** | Shared `kwm_core` filter + vision-only decoder D, matched search and cost | Main reconstruction-grounded K-WM result |
-| **K-WM-JEPA (`kwm_jepa`)** | Exact same `kwm_core` filter, cached DINOv2 tokens, `ProprioReadout`, and optimizer + stateless RDMReg target encoder E and head H | How does reconstruction-free JEPA grounding compare like-for-like against reconstruction? |
-| `kwm_rec` vs. `kwm_jepa`, `l_prop = 0` | Turn off shared `ProprioReadout` in both models | Pure vision-only grounding comparison without proprioception |
-| `kwm_rec`, no open-loop rollout loss | `loss.rollout_steps = 0` | Is Stage 2 open-loop supervision needed for planning? |
-| `kwm_rec`, 64-patch image-only cost | Subset visual cost without proprio | How much does the cheaper planning cost lose? |
-| `kwm_rec` / `kwm_jepa`, `n_K = 16, 32, 64, 196` | State size; 196 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops? |
-| `kwm_jepa` follow-ups (separate experiments) | End-to-end pixel ViT, sparse K, or dense SIGReg (`p = 2`) vs. sparse RDMReg (`p = 1`) | What do JEPA-specific architecture/geometry choices add beyond the like-for-like comparison? |
+| **K-WM-Patch (`kwm_patch`)** | Shared `kwm_core` filter + vision-only decoder D, matched search and cost | Main patch-grounded K-WM result |
+| **K-WM-Lp (`kwm_lp`)** | Exact same `kwm_core` filter, cached DINOv2 tokens, `ProprioReadout`, and optimizer + stateless RDMReg target encoder E and head H | How does $L_p$ distribution-matched grounding compare like-for-like against frozen patch decoding? |
+| `kwm_patch` vs. `kwm_lp`, `l_prop = 0` | Turn off shared `ProprioReadout` in both models | Pure vision-only grounding comparison without proprioception |
+| `kwm_patch`, no open-loop rollout loss | `loss.rollout_steps = 0` | Is Stage 2 open-loop supervision needed for planning? |
+| `kwm_patch`, 64-patch image-only cost | Subset visual cost without proprio | How much does the cheaper planning cost lose? |
+| `kwm_patch` / `kwm_lp`, `n_K = 16, 32, 64, 196` | State size; 196 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops? |
+| `kwm_lp` follow-ups (separate experiments) | End-to-end pixel ViT, sparse K, or dense Gaussian (`p = 2`) vs. sparse Rectified Laplace (`p = 1`) | What do $L_p$-specific architecture/geometry choices add beyond the like-for-like comparison? |
 | Future stochastic extension ([../stochastic_extension.md](../stochastic_extension.md)) | Adds sample slots Q, categorical samples S, fold model F, and multi-world planning | What do samples and branching buy under occlusion or uncertain contacts? |
 
 The first row comes first. If our harness cannot reproduce DINO-WM's numbers with their checkpoint, nothing else is comparable.
@@ -120,15 +120,15 @@ The first row comes first. If our harness cannot reproduce DINO-WM's numbers wit
 Fully observed Push-T does not test object permanence or resistance to visual distractors.
 
 - **Occluded Push-T.** Same dataset and goals, with an occluder over part of the board for a stretch of each episode at evaluation, and optionally in training. DINO-WM's released checkpoint can be run on the same frames, so a first look needs no new baseline training.
-- **Distractor Push-T.** Add unpredictable background clutter/textures to test where reconstruction (`kwm_rec`) wastes capacity while JEPA (`kwm_jepa`) should pull ahead.
+- **Distractor Push-T.** Add unpredictable background clutter/textures to test where frozen patch decoding (`kwm_patch`) wastes capacity while learned $L_p$ targets (`kwm_lp`) should pull ahead.
 - **DINO-WM's other environments.** Paper Table 1 and Table 11 list PointMaze (2,000 trajectories, 0.98), Wall (1,920 trajectories, 0.96), Reacher (3,000 trajectories, 0.92), and Rope and Granular (1,000 trajectories each, scored by Chamfer distance). Wall is the most likely to need memory of something not currently in view. Which of these have released checkpoints is still to be checked in the repo README.
 
 ## Order of work
 
 1. Reproduce DINO-WM's Push-T numbers with their checkpoint, using our capped-MPC harness.
 2. Build the feature cache from `pusht_noise`.
-3. Wire belief-based CEM planning (`encode_goal` / `goal_cost`) and train `kwm_rec` (1 seed first) to establish the reconstruction baseline and diagnostics.
-4. Implement `kwm_jepa` on the same cached DINOv2 tokens and compare directly against `kwm_rec` at 30 and 4 CEM iterations, then fill in seeds and ablations.
+3. Wire belief-based CEM planning (`encode_goal` / `goal_cost`) and train `kwm_patch` (1 seed first) to establish the patch-decoding baseline and diagnostics.
+4. Implement `kwm_lp` on the same cached DINOv2 tokens and compare directly against `kwm_patch` at 30 and 4 CEM iterations, then fill in seeds and ablations.
 5. Occluded and distractor Push-T.
 
 ## Decided

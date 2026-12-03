@@ -23,12 +23,12 @@ $$
 
 Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance before the `tau` floor), and `delta_K_norm` (mean per-token size of **C**'s pre-norm correction).
 
-### Visual grounding terms (`kwm_rec` vs. planned `kwm_jepa`)
+### Visual grounding terms (`kwm_patch` vs. planned `kwm_lp`)
 
-- **Reconstruction (`kwm_rec`, implemented in `KWMRec.loss` / `RecLossConfig`):**
+- **Patch decoding (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig`):**
   - `L_rec_viz` (`loss.l_rec_viz`): MSE between vision-only **D**(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state.
   - `L_roll_rec_viz` (`loss.l_roll_rec_viz`): the same on `K_open` against `obs_open["visual"]` (0 when `rollout_steps == 0`).
-- **JEPA (`kwm_jepa`, planned next):**
+- **$L_p$ grounding (`kwm_lp`, planned next; see [lp_grounding.md](lp_grounding.md)):**
   - `L_obs`: prediction distance between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs["visual"][:, 1:]`).
   - `L_roll_obs`: prediction distance between **H**(`K_open`) and matching **e** at each open-loop step.
   - `L_rdmreg`: RDMReg (sliced 2-Wasserstein matching to Rectified Laplace) per timestep across the batch on stateless **e**.
@@ -42,7 +42,7 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 ## Running it
 
 ```bash
-uv run python -m kwm.train experiment=kwm_rec_pusht data.use_cache=true model.load_encoder=false
+uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false
 ```
 
 ## Data
