@@ -460,6 +460,7 @@ def test_chunked_and_batched_cem_gives_the_same_plan(batch_size, batch_goals):
     assert torch.allclose(mu, mu_b, atol=1e-6) and np.allclose(hist, hist_b, atol=1e-6)
 
 
+@pytest.mark.filterwarnings("ignore:flex_attention called without torch.compile")
 @pytest.mark.parametrize("backend", ["sdpa", "flex"])
 def test_attention_backends_match_explicit_and_load_the_same_weights(backend):
     """sdpa and flex give the same outputs from the same state dict across 1, 2 and 3 frames."""
