@@ -1,6 +1,6 @@
 """Deterministic K-WM model package."""
 
-from .config import CorrectorConfig, DecoderConfig, KWMDetConfig, PerceptionConfig, PredictorConfig
+from .config import CorrectorConfig, DecoderConfig, KWMDetConfig, LossConfig, PerceptionConfig, PredictorConfig
 from .corrector import Corrector
 from .decoder import Decoder
 from .model import KWMDet, KWMDetBelief, build
@@ -16,6 +16,7 @@ __all__ = [
     "KWMDet",
     "KWMDetBelief",
     "KWMDetConfig",
+    "LossConfig",
     "PerceptionConfig",
     "PerceptionReadout",
     "Predictor",

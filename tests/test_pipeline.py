@@ -272,12 +272,12 @@ def test_train_from_cache(fake_pusht, tmp_path, monkeypatch):
     assert np.isfinite(train(cfg)["val_z_loss"])  # trains without ever building an encoder
 
 
-def test_kwm_det_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht, tmp_path, monkeypatch):
+def test_kwm_det_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht, fake_dino, tmp_path, monkeypatch):
     """experiment=kwm_det_pusht trains a tiny K-WM-Det from cached tokens, and load_run rebuilds it with its weights.
 
     The Hydra path for kwm_det end to end: experiment preset -> model group and
     schema -> registry -> train_window -> loss -> configure_optimizers -> run
-    folder -> load_run.
+    folder -> load_run (both without and with ``model.load_encoder=true``).
     """
     from kwm.runs import load_run
     from kwm.train import train
@@ -296,11 +296,18 @@ def test_kwm_det_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht, t
         assert np.isfinite(out[k]) and np.isfinite(out[f"val_{k}"]), k
     assert out["delta_K_norm"] > 0                                 # C's zero-initialized head has moved after the first step
 
-    saved = torch.load(tmp_path / "checkpoints" / "last.pt")       # the run checkpoint: trainable weights only
+    saved = torch.load(tmp_path / "checkpoints" / "last.pt", weights_only=True)  # the run checkpoint: trainable weights only
     _, model = load_run(tmp_path)                                  # rebuilt from the saved config; a missing or extra key would raise
     assert model.cfg.loss.window_len == 5 and model.encoder is None  # the saved config carries model.loss and load_encoder
     for k , v in model.trainable_state_dict().items():
         assert torch.equal(v , saved["model"][k]) , k               # every weight came back from the checkpoint
+
+    # Simulator eval overrides model.load_encoder=true on top of a cache-trained run.
+    _, with_enc = load_run(tmp_path, overrides=["model.load_encoder=true"])
+    assert with_enc.encoder is not None
+    img_obs = {"visual": torch.rand(1, 1, 3, 224, 224) * 2 - 1, "proprio": torch.randn(1, 1, 4)}
+    belief = with_enc.init_belief(img_obs)
+    assert belief.K.shape == (1, with_enc.cfg.n_K, with_enc.cfg.d_K)
 
 
 def test_eval_from_released_style_config(fake_pusht, fake_dino, tmp_path):

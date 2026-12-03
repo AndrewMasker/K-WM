@@ -216,9 +216,9 @@ Implemented in `PerceptionReadout` ([`kwm/models/kwm_det/perception.py`](../kwm/
    - Concatenate both along the token axis into one shared key/value set `(B, n_patches + n_proprio, d_obs)`.
 3. **Form queries.** Concatenate K̂ₜ₊₁ (`n_K` tokens of width `d_K`) with `perception.n_glob` learned global queries `x_q_glob` (expanded over the batch) to form `(B, n_K + n_glob, d_K)`.
 4. **One cross-attention layer.** Run a single pre-norm `MultiHeadAttention` (`d_x_q = d_K`, `d_x_kv = d_obs`, inner width `d_K`, `perception.n_heads` heads; bias-free `to_q`/`to_kv`, biased `to_out`), using fused SDPA by default and an explicit softmax fallback when `return_attn=True` for entropy diagnostics. There is **no self-attention among queries** and **no residual added to K̂**, so each perception token depends only on its own query and the observation.
-5. **Split.** Return `z_obs` `(B, n_K, d_K)` paired one-to-one with K̂, `z_glob` `(B, n_glob, d_K)`, and `attn` (or `None`).
+5. **Split and normalize.** Split into `z_obs` `(B, n_K, d_K)` paired one-to-one with K̂ and `z_glob` `(B, n_glob, d_K)`, apply the same idempotent `K_norm` (`z_norm`) to both so perception tokens share K's scale, and return `(z_obs, z_glob, attn)`.
 
-Because the vision encoder is frozen, visual observation tokens can be precomputed and cached, so only P, C (including R's embeddings and cross-attention) and D are trained.
+Because the vision encoder is frozen, observation tokens can be precomputed and cached, so only P, C (including R's embeddings and cross-attention) and D are trained.
 
 **Variants / potential changes:**
 - **Visual-only input to R** (keeping proprioception strictly as a decoder target L_prop rather than feeding it into R).
@@ -248,11 +248,13 @@ $$
 
 Averaging over the d features too keeps its scale from growing with `d_K`: it is O(1) under `rmsnorm` and `layernorm`.
 
-It is computed once and used twice, with the stop-gradient on a different side each time, as with Dreamer's KL balancing:
+It is computed twice, with the stop-gradient on a different side each time, as with Dreamer's KL balancing:
 
 $$
-\mathcal{L}_{dyn} = \max\big(\tau,\; d(\hat{\mathbf{K}}_{t+1}, \mathrm{sg}(\mathbf{K}_{t+1}))\big), \qquad \mathcal{L}_{rep} = \max\big(\tau,\; d(\mathrm{sg}(\hat{\mathbf{K}}_{t+1}), \mathbf{K}_{t+1})\big)
+\mathcal{L}_{dyn} = \max\big(\tau,\; d(\hat{\mathbf{K}}_{t+1}, \mathrm{sg}(\mathbf{K}_{t+1}))\big), \qquad \mathcal{L}_{rep} = \max\big(\tau,\; d(\mathrm{sg}(\hat{\mathbf{K}}_{t+1}), \mathrm{norm}(\mathrm{sg}(\hat{\mathbf{K}}_{t+1}) + \boldsymbol{\Delta}_{t+1}))\big)
 $$
+
+In `L_rep`, detaching `K̂` inside C's residual skip (`norm(sg(K̂) + Δ)`) keeps the exact same value as `d(K̂, K)` while preventing the identity skip from sending a gradient back into P that opposes `L_dyn`. (`L_rec` still uses the un-detached `K = norm(K̂ + Δ)` so it trains both C and P.)
 
 **Free distance.** The floor τ (`loss.tau`) switches the gradient off once P and C roughly agree. It is applied per step before averaging, so quiet steps do not switch off the gradient of busy ones. It plays the role of free bits: without it, L_rep wins early in training, shrinks Δ to zero, and C stops using the observation. Unlike free bits, τ has no meaning in bits, so set it relative to the typical distance between consecutive real states, for example a tenth of it, and tune from there.
 
@@ -263,7 +265,7 @@ $$
 | Observation reconstruction, L_rec | D's visual output on the corrected state Kₜ₊₁, against stop-gradient visual observation tokens Oₜ₊₁ (normalized if target normalization is used) | Main collapse guard. Trains C directly and P through K̂ |
 | Open-loop rollout, L_roll | D applied to each state of an open-loop rollout of P from a real-loop state, against the real observations | Grounds multi-step prediction. Low weight; horizon grows during training |
 | Dynamics, L_dyn | Distance from P's prediction to C's corrected state (stop-gradient) | Trains P to anticipate C |
-| Representation, L_rep | The same distance with P's prediction under stop-gradient | Keeps C's corrections small, so it does not encode details P could never anticipate |
+| Representation, L_rep | The same distance with P's prediction under stop-gradient (including inside C's residual skip) | Keeps C's corrections small, so it does not encode details P could never anticipate |
 | Proprioception, L_prop | D's proprioception output (a learned content query sharing D's cross-attention trunk) against measured agent state (position and velocity in Push-T) | Grounds the agent-state content of K in real values |
 | Variance floor, L_var | Per-dimension standard deviation of Z (`z_obs` and `z_glob`) and of the knowledge tokens across the batch, for each token, against a threshold | Backstop against constant perception or knowledge tokens |
 
@@ -273,10 +275,10 @@ In `KWMDet.loss`, each term is logged under its own name and weighted by the `Lo
 | --- | --- | --- |
 | L_rec | `L_rec_viz` | On every corrected state of the window, K₀ included |
 | L_prop | `L_rec_proprio` | |
-| L_roll | `L_roll_rec_viz`, `L_roll_rec_proprio` | Fixed `loss.rollout_steps`; the growing horizon is not implemented |
+| L_roll | `L_roll_rec_viz`, `L_roll_rec_proprio` | Fixed `loss.rollout_steps` (`0` disables Stage 2); the growing horizon is not implemented |
 | Latent overshooting | `L_roll_match` | See [Training P's rollouts](#training-ps-rollouts) |
 | L_dyn, L_rep | `L_dyn`, `L_rep` | Also logged before the τ floor as `d_dyn` and `d_rep` (the same value: the stop-gradient changes only where the gradient goes) |
-| L_var | `L_var` | On the knowledge tokens and `z_obs`; `z_glob` is not floored |
+| L_var | `L_var` | On the knowledge tokens and `z_obs`; `z_glob` is not floored. Returns 0 when batch size < 2 |
 
 `delta_K_norm`, the mean size of C's pre-norm correction per token, is logged alongside them.
 
@@ -311,10 +313,10 @@ L_rec (with L_prop) is the grounding loss, so what it rewards is what K holds. C
 `KWMDet.loss(batch)` (`model.py`) trains on windows of `loss.window_len` frames (`train_window()`), backpropagating through the whole window. Every window starts from a fresh K₀; K is not carried from one window to the next. One window runs in two stages:
 
 1. **Closed loop.** From K₀, P predicts K̂ from K and the executed action chunk, and C corrects it with the next observation, returning `(K_next, delta_K, z)`. This runs for every step of the window. Then, once over all steps: D decodes `loss.n_rec_patches` random patches and the proprioception from every corrected state (L_rec, L_prop), the distance terms train P and price C's correction (L_dyn, L_rep), and L_var checks K and `z_obs`.
-2. **Open loop.** From detached closed-loop states every `loss.rollout_stride` frames, P rolls `loss.rollout_steps` steps with the executed actions and no corrections. Every chunk is independent, so all of them are folded into the batch and rolled together. The imagined states are compared with the detached closed-loop states at the same steps (latent overshooting) and, through D, with the real observations (L_roll). Both detaches keep these terms training P and D only.
+2. **Open loop.** From detached closed-loop states every `loss.rollout_stride` frames, P rolls `loss.rollout_steps` steps with the executed actions and no corrections (skipped when `loss.rollout_steps = 0`). Every chunk is independent, so all of them are folded into the batch and rolled together. The imagined states are compared with the detached closed-loop states at the same steps (latent overshooting) and, through D, with the real observations (L_roll). Both detaches keep these terms training P and D only.
 
 ```python
-K = C(...C(randn(B, n_K, d_K), O[0])...)              # init_belief_steps corrections on O[0] (_init_K)
+K = C(...C(norm(randn(B, n_K, d_K)), O[0])...)        # init_belief_steps corrections on O[0] (_init_K)
 for t in range(T - 1):                                # closed loop
     K_hat[t + 1] = P(K[t], a[t])                      # predict
     K[t + 1], delta_K, z = C(K_hat[t + 1], O[t + 1])  # correct: norm(K_hat + delta_K)
@@ -322,7 +324,7 @@ for t in range(T - 1):                                # closed loop
 L_rec  = mse(D(K[0:T], patch_idx)["visual"], visual_target(O[0:T]["visual"] at patch_idx))
 L_prop = mse(D(K[0:T])["proprio"], O[0:T]["proprio"])
 L_dyn  = mean(max(tau, d(K_hat, sg(K[1:]))))          # tau floor per step, then the mean
-L_rep  = mean(max(tau, d(sg(K_hat), K[1:])))
+L_rep  = mean(max(tau, d(sg(K_hat), norm(sg(K_hat) + delta_K))))
 L_var  = var_floor(K) + var_floor(z_obs)
 
 for s in range(0, T - h, stride):                     # open loop: in the code, all chunks at once
@@ -335,7 +337,7 @@ loss = sum(l_term * L_term)                           # LossConfig weights
 
 **Not implemented yet** (variants): noise on P's inputs, a rollout horizon that grows during training, change-weighted patch sampling, and carrying K (detached) from one window into the next window of the same episode.
 
-**Starting an episode.** In `KWMDet._init_K` (`model.py`, used by both `init_belief` and `loss`), K starts as unlearned standard-normal draws (`torch.randn`) and runs C iteratively `KWMDetConfig.init_belief_steps` times on the first frame O₀ so the random tokens specialize and bring in the scene over multiple rounds of cross-attention and mixing. Because the initial draw is random noise rather than a prediction, L_rep is skipped during initialization.
+**Starting an episode.** In `KWMDet._init_K` (`model.py`, used by both `init_belief` and `loss`), K starts as unlearned standard-normal draws (`torch.randn`) projected onto `K_norm`'s manifold and runs C iteratively `KWMDetConfig.init_belief_steps` times on the first frame O₀ so the random tokens specialize and bring in the scene over multiple rounds of cross-attention and mixing. Because the initial draw is random noise rather than a prediction, L_rep is skipped during initialization.
 
 **Variants / potential changes for initialization:**
 - **Learned Gaussian start** (trained by L_dyn on the first step toward what scenes usually hold).

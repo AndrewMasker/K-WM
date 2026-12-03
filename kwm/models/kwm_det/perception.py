@@ -24,7 +24,7 @@ What happens in ``PerceptionReadout.forward``::
                                             concatenated keys and values (B , n_viz + n_proprio , d_obs)
     K              (B , n_K , d_K)       + global queries       -> queries (B , n_K + n_glob , d_K)
     one cross-attention                                         -> (B , n_K + n_glob , d_K)
-    split                                                       -> z_obs (B , n_K , d_K) and z_glob (B , n_glob , d_K)
+    split + z_norm                                              -> z_obs (B , n_K , d_K) and z_glob (B , n_glob , d_K)
 
 There is no self-attention among the queries, so each perception token
 depends only on its own knowledge token and the observation, and stays tied
@@ -51,10 +51,11 @@ class PerceptionReadout(nn.Module):
     every step, and read what the observation holds that no single knowledge
     token asked for.
 
-    The attention output is returned as is, never added to K: R only reads
-    the observation, and C's head decides what to do with what it read.
+    The attention output is normalized with ``z_norm`` and returned as is,
+    never added to K: R only reads the observation, and C's head decides what
+    to do with what it read.
 
-    Args (keyword only, since they are nine plain ints that are easy to swap):
+    Args (keyword only, since several consecutive arguments are plain ints):
         d_obs: shared width every observation token is embedded to; the
             attention's key and value input width.
         n_glob: number of learned global queries.
@@ -66,6 +67,8 @@ class PerceptionReadout(nn.Module):
         d_viz: encoder feature width (``VisualEmbedding``).
         n_proprio: tokens the agent state is split into (``Vec2TokensEmbedding``).
         d_proprio: agent-state width (``Vec2TokensEmbedding``).
+        norm: idempotent per-token norm applied to ``z_obs`` and ``z_glob``
+            (``"layernorm" | "rmsnorm" | "sphericalnorm"``, see norms.py).
     """
 
     def __init__(self , * , d_obs: int , n_glob: int , d_K: int , n_heads: int ,

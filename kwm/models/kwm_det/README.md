@@ -20,6 +20,6 @@ Deterministic Knowledge-State World Model (**K-WM-Det**): continuous knowledge t
 
 ## Implementation status
 
-- **Implemented and unit-tested (`tests/test_kwm_det.py`):** `config.py`, `norms.py`, `blocks.py`, `embeddings.py`, `encoder.py`, `perception.py`, `predictor.py`, `corrector.py`, `decoder.py`, and `KWMDet` construction / `from_config`.
-- **Trained end to end (`tests/test_pipeline.py::test_kwm_det_trains_from_cache_and_reloads_from_its_run_folder`):** the training contract in `model.py` (`loss`, `configure_optimizers`, `train_window`, `trainable_state_dict`) through `experiment=kwm_det_pusht`, the Hydra schema (`kwm_det_schema` in `kwm/config/schema.py`, `configs/model/kwm_det.yaml`), and reloading from the run folder (`load_run`).
+- **Implemented and unit-tested (`tests/test_kwm_det.py`):** `config.py`, `norms.py`, `blocks.py`, `embeddings.py`, `encoder.py`, `perception.py`, `predictor.py`, `corrector.py`, `decoder.py`, and `KWMDet` construction, `from_config`, belief-planning adapter (`init_belief`/`predict`/`correct`/`decode`/`open_loop_rollout`), and training-loss invariants.
+- **Trained end to end (`tests/test_pipeline.py::test_kwm_det_trains_from_cache_and_reloads_from_its_run_folder`):** the training contract in `model.py` (`loss`, `configure_optimizers`, `train_window`, `trainable_state_dict`) through `experiment=kwm_det_pusht`, the Hydra schema (`kwm_det_schema` in `kwm/config/schema.py`, `configs/model/kwm_det.yaml`), and reloading from the run folder (`load_run`, including turning `load_encoder` back on for simulator evaluation).
 - **In progress:** planner integration, so `kwm.eval` can run K-WM-Det.
