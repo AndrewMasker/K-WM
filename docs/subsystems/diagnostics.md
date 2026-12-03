@@ -6,8 +6,8 @@ What to measure to know whether K-WM works, and what each failure looks like. Ev
 
 From the real-loop belief on held-out episodes, roll **P** open-loop for H steps with the real actions and measure prediction error as a function of horizon `1..H`:
 
-- **Visual error:** `D(K_hat)` vs. `visual_target(O)` for `kwm_rec`, or `H(K_hat)` vs. `E(O)` for planned `kwm_jepa`.
-- **Proprioception error:** `ProprioReadout(K_hat)` vs. real agent state (directly comparable across `kwm_rec` and `kwm_jepa`).
+- **Visual error:** `D(K_hat)` vs. `visual_target(O)` for `kwm_patch`, or `H(K_hat)` vs. `E(O)` for planned `kwm_lp`.
+- **Proprioception error:** `ProprioReadout(K_hat)` vs. real agent state (directly comparable across `kwm_patch` and `kwm_lp`).
 - **Baselines on the same plot:** predicting the mean observation target, and predicting "nothing changes" (the last real observation).
 
 ## Collapse signals
@@ -17,8 +17,8 @@ From the real-loop belief on held-out episodes, roll **P** open-loop for H steps
 | Readout attention entropy (`return_attn=True` on `Corrector` / `PerceptionReadout`) near `log(n_patches + n_proprio)` | **R**'s keys went uniform |
 | Per-dimension std of `z_obs`, `z_glob`, or **K** falling toward zero | Constant perception or knowledge tokens |
 | Effective rank of **K** (RankMe) shrinking | **K** collapsed to a few directions |
-| `L_rec_viz` stuck near the mean-patch baseline (`kwm_rec`) | **D** learned the background and nothing else |
-| Active-coordinate fraction (`l0`) of `e` collapsing to 0% or saturating at 100% (`kwm_jepa`) | `RepReLU` / RDMReg weight or target scale miscalibrated |
+| `L_rec_viz` stuck near the mean-patch baseline (`kwm_patch`) | **D** learned the background and nothing else |
+| Active-coordinate fraction (`l0`) of `e` collapsing to 0% or saturating at 100% (`kwm_lp`) | `RepReLU` / RDMReg weight or target scale miscalibrated |
 
 ## Correction health (`kwm_core`)
 
@@ -27,12 +27,12 @@ From the real-loop belief on held-out episodes, roll **P** open-loop for H steps
 | `delta_K_norm` large on frame 0, small in free motion, spikes at contacts | Healthy Kalman-like innovation | Keep going |
 | `d_dyn` stuck at or below `loss.tau` while visual loss stays high | **C** is copying **P** and ignoring observations | Lower `loss.l_rep` or raise `loss.tau` |
 | `d_dyn` high and open-loop rollouts poor | **C** is encoding detail **P** cannot anticipate | Raise `loss.l_rep` slightly, or test noisy correction (`σ > 0`) |
-| `delta_K_norm` stays high in static scenes | **C** is encoding observation noise | Lower visual grounding weight relative to `l_rep`, or ablate PCA (`kwm_rec`) |
+| `delta_K_norm` stays high in static scenes | **C** is encoding observation noise | Lower visual grounding weight relative to `l_rep`, or ablate PCA (`kwm_patch`) |
 
 ## What K spends capacity on
 
-- **Pose probes (directly comparable across `kwm_rec` and `kwm_jepa`).** Linear, stop-gradient readouts from **K** to T-block pose and pusher pose. Training loss falling while pose probes stagnate means **K** is spending capacity on irrelevant variation (or, in `kwm_jepa`, static background cues).
-- **Patch error map (`kwm_rec`).** `L_rec_viz` per patch averaged over a batch and drawn on the image: remaining error should sit on hard-to-predict, task-relevant regions (pusher and T block).
+- **Pose probes (directly comparable across `kwm_patch` and `kwm_lp`).** Linear, stop-gradient readouts from **K** to T-block pose and pusher pose. Training loss falling while pose probes stagnate means **K** is spending capacity on irrelevant variation (or, in `kwm_lp`, static background cues).
+- **Patch error map (`kwm_patch`).** `L_rec_viz` per patch averaged over a batch and drawn on the image: remaining error should sit on hard-to-predict, task-relevant regions (pusher and T block).
 
 ## Rollout stability
 

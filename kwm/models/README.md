@@ -10,4 +10,4 @@ Each model package defines its own `torch`-free config dataclass (registered in 
 | --- | --- |
 | [dino_wm/](dino_wm/README.md) | Port of the DINO-WM baseline (`gaoyuezhou/dino_wm@0a9492f`), including its config, encoder, embeddings, ViT predictor, released checkpoint loader, and CEM/MPC planner |
 | [kwm_core/](kwm_core/README.md) | Shared K-WM filter library (no `build()`): `KWMCoreConfig`, `CoreLossConfig`, idempotent K norms, shared transformer blocks, embeddings, frozen DINOv2 encoder, perception readout R, predictor P, corrector C, standalone `ProprioReadout`, and `KWMBase` / `KWMBelief` / `FilterRollout` |
-| [kwm_rec/](kwm_rec/README.md) | Reconstruction-grounded K-WM (`model=kwm_rec`): `KWMRecConfig`, `RecLossConfig`, vision-only `Decoder` D, and `KWMRec(KWMBase)` with visual reconstruction losses (planner wiring in progress) |
+| [kwm_patch/](kwm_patch/README.md) | Patch-decoding K-WM (`model=kwm_patch`): `KWMPatchConfig`, `PatchLossConfig`, vision-only `Decoder` D, and `KWMPatch(KWMBase)` with visual patch losses (planner wiring in progress) |

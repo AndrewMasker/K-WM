@@ -1,16 +1,16 @@
-"""Reconstruction-grounded K-WM model, K-WM-Rec (see docs/method_overview.md).
+"""Patch-decoding K-WM model, K-WM-Patch (see docs/method_overview.md).
 
-``KWMRec`` inherits the shared predict/correct filter and standalone proprio
+``KWMPatch`` inherits the shared predict/correct filter and standalone proprio
 readout from ``KWMBase`` (``kwm/models/kwm_core/base.py``) and adds the
-vision-only observation decoder D (``decoder.py``). Every size and loss weight
-lives in ``KWMRecConfig`` (``config.py``).
+vision-only patch decoder D (``decoder.py``). Every size and loss weight lives
+in ``KWMPatchConfig`` (``config.py``).
 
 The training loss
 -----------------
 ``loss(batch)`` delegates the two-stage filter pass to
 ``KWMBase._run_filter_losses`` (which computes ``L_prop``, ``L_dyn``, ``L_rep``,
 ``L_var``, ``L_roll_match``, and ``L_roll_prop``) and adds the two visual
-reconstruction terms on top of the returned ``FilterRollout``:
+patch-decoding terms on top of the returned ``FilterRollout``:
 
 1. ``L_rec_viz``: D decodes a random subset of visual patches from every
    closed-loop state ``K_closed`` (K_0 .. K_{T-1}) against the normalized
@@ -30,12 +30,12 @@ from torch import nn
 
 from kwm.models.kwm_core import KWMBase, KWMBelief
 
-from .config import KWMRecConfig
+from .config import KWMPatchConfig
 from .decoder import Decoder
 
 
-class KWMRec(KWMBase):
-    """K-WM-Rec: shared K-WM filter (``KWMBase``) + vision-only observation decoder D.
+class KWMPatch(KWMBase):
+    """K-WM-Patch: shared K-WM filter (``KWMBase``) + vision-only patch decoder D.
 
     Step-by-step interface (the method overview's predict/correct loop):
         init_belief(obs)          K_0 from the first frame: random draws refined by C (inherited)
@@ -44,13 +44,13 @@ class KWMRec(KWMBase):
         decode(belief)            D + proprio_readout: visual tokens and proprio from K
 
     Training contract (called by kwm/train.py and kwm/runs.py):
-        loss(batch)               core filter losses + visual reconstruction losses
+        loss(batch)               core filter losses + visual patch-decoding losses
         configure_optimizers()    one AdamW over every trainable parameter (inherited)
         train_window()            (window_len, frameskip) for the data windows (inherited)
         trainable_state_dict()    the state dict without the frozen encoder (inherited)
 
     Args:
-        cfg: architecture and loss settings; Push-T defaults in ``KWMRecConfig``
+        cfg: architecture and loss settings; Push-T defaults in ``KWMPatchConfig``
             if omitted.
         encoder: a ready-made frozen encoder (tests pass a tiny stand-in).
         load_encoder: if False and no encoder is given, build without one.
@@ -64,14 +64,14 @@ class KWMRec(KWMBase):
         decoder          vision-only D (decoder.py)
     """
 
-    CONFIG_CLS = KWMRecConfig
+    CONFIG_CLS = KWMPatchConfig
 
-    def __init__(self, cfg: KWMRecConfig | None = None, encoder: nn.Module | None = None,
+    def __init__(self, cfg: KWMPatchConfig | None = None, encoder: nn.Module | None = None,
                  load_encoder: bool | None = None):
         """Build the shared filter submodules and the vision-only decoder D from ``cfg``."""
         super().__init__(cfg=cfg, encoder=encoder, load_encoder=load_encoder)
-        cfg = self.cfg                                                        # resolved KWMRecConfig
-        # Decoder D: reconstructs visual patch tokens from K (proprio lives in shared proprio_readout).
+        cfg = self.cfg                                                        # resolved KWMPatchConfig
+        # Decoder D: predicts frozen visual patch tokens from K (proprio lives in shared proprio_readout).
         self.decoder = Decoder(
             d_dec        = cfg.decoder.d_dec ,
             depth        = cfg.decoder.depth ,
@@ -97,7 +97,7 @@ class KWMRec(KWMBase):
         With ``decoder.viz_target_layernorm``, each token is normalized over
         its own features (mean 0, variance 1, no learned scale or shift).
         Everything that compares D's visual output with real tokens (the
-        reconstruction losses, the planning cost) must pass the real tokens
+        visual patch losses, the planning cost) must pass the real tokens
         through here first.
         """
         if self.cfg.decoder.viz_target_layernorm:
@@ -155,7 +155,7 @@ class KWMRec(KWMBase):
 
     # ---------------------------------------------------------------- losses
     def loss(self , batch: Mapping[str, Any]) -> tuple[torch.Tensor , dict[str, torch.Tensor]]:
-        """The K-WM-Rec training loss on one batch of windows (see the module docstring).
+        """The K-WM-Patch training loss on one batch of windows (see the module docstring).
 
         batch: {"obs": {"visual": (B, T, ...), "proprio": (B, T, proprio_dim)},
                 "action": (B, T, model_action_dim)}
@@ -163,7 +163,7 @@ class KWMRec(KWMBase):
         action is never used: nothing after the last frame is predicted.
 
         Returns (total_loss, components). ``total_loss`` is the sum of the
-        core filter losses and the visual reconstruction losses, each times its
+        core filter losses and the visual patch-decoding losses, each times its
         ``loss.l_<term>`` weight. ``components`` holds every loss term plus
         ``d_dyn``, ``d_rep`` and ``delta_K_norm`` diagnostics.
         """
@@ -204,6 +204,6 @@ class KWMRec(KWMBase):
         return total_loss , components
 
 
-def build(cfg: dict) -> KWMRec:
-    """``model=kwm_rec`` -> KWMRec: what kwm/registry.py calls for this package (exported in ``__init__.py``)."""
-    return KWMRec.from_config(cfg)
+def build(cfg: dict) -> KWMPatch:
+    """``model=kwm_patch`` -> KWMPatch: what kwm/registry.py calls for this package (exported in ``__init__.py``)."""
+    return KWMPatch.from_config(cfg)

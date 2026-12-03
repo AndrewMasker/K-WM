@@ -1,4 +1,4 @@
-"""Tests for shared K-WM core (kwm/models/kwm_core) and reconstruction-grounded K-WM (kwm/models/kwm_rec).
+"""Tests for shared K-WM core (kwm/models/kwm_core) and patch-grounded K-WM (kwm/models/kwm_patch).
 
 Everything runs offline on CPU with tiny dimensions so no DINOv2 weights are
 downloaded.
@@ -27,12 +27,12 @@ from kwm.models.kwm_core import (
     Vec2TokensEmbedding,
     make_K_norm,
 )
-from kwm.models.kwm_rec import (
+from kwm.models.kwm_patch import (
     Decoder,
     DecoderConfig,
-    KWMRec,
-    KWMRecConfig,
-    RecLossConfig,
+    KWMPatch,
+    KWMPatchConfig,
+    PatchLossConfig,
 )
 
 from .conftest import FakeDino
@@ -147,16 +147,16 @@ def test_predictor_and_vec2tokens_reject_invalid_args_and_shapes():
         pred(K, a[:, None])                                        # accidental (B, 1, d_a) time slice
 
 
-def test_kwm_rec_builds_predictor_with_chunked_action_dim():
-    """KWMRec wires Predictor with model_action_dim (action_dim * frameskip = 10 on Push-T)."""
-    cfg = KWMRecConfig(
+def test_kwm_patch_builds_predictor_with_chunked_action_dim():
+    """KWMPatch wires Predictor with model_action_dim (action_dim * frameskip = 10 on Push-T)."""
+    cfg = KWMPatchConfig(
         load_encoder=False, n_K=8, d_K=32,
         perception=PerceptionConfig(d_obs=32, n_glob=2, n_heads=4, d_pos=8, n_proprio=2),
         predictor=PredictorConfig(n_A=2, depth=2, n_heads=4),
         corrector=CorrectorConfig(depth=2, n_heads=4),
         proprio_readout=ProprioReadoutConfig(d_prop=16, depth=1, n_heads=2),
     )
-    model = KWMRec(cfg)
+    model = KWMPatch(cfg)
     K = torch.randn(2, cfg.n_K, cfg.d_K)
     a = torch.randn(2, cfg.model_action_dim)                       # (2, 10): chunked Push-T action
     K_hat = model.predictor(K, a)
@@ -319,17 +319,17 @@ def test_corrector_and_perception_validate_args_shapes_and_allow_zero_glob():
         corr(K, {"visual": obs["visual"], "proprio": obs["proprio"][:, None]})   # accidental (B, 1, d_proprio) slice
 
 
-def test_kwm_rec_wires_corrector_from_config():
-    """KWMRec builds Corrector from KWMRecConfig and keeps corrector weights in trainable_state_dict."""
-    cfg = KWMRecConfig(
+def test_kwm_patch_wires_corrector_from_config():
+    """KWMPatch builds Corrector from KWMPatchConfig and keeps corrector weights in trainable_state_dict."""
+    cfg = KWMPatchConfig(
         load_encoder=False, n_K=8, d_K=32, n_patches=16, visual_dim=24, proprio_dim=4,
         perception=PerceptionConfig(d_obs=32, n_glob=2, n_heads=4, d_pos=8, n_proprio=2),
         predictor=PredictorConfig(n_A=2, depth=2, n_heads=4),
         corrector=CorrectorConfig(depth=2, n_heads=4),
         proprio_readout=ProprioReadoutConfig(d_prop=16, depth=1, n_heads=2),
-        loss=RecLossConfig(n_rec_patches=4),
+        loss=PatchLossConfig(n_rec_patches=4),
     )
-    model = KWMRec(cfg)
+    model = KWMPatch(cfg)
     K = torch.randn(2, cfg.n_K, cfg.d_K)
     obs = {
         "visual": torch.randn(2, cfg.n_patches, cfg.visual_dim),
@@ -472,18 +472,18 @@ def test_decoder_rejects_invalid_args_and_shapes():
         dec(K, patch_idx=torch.zeros(3, 4, dtype=torch.long))      # batch 3 != K's batch 2
 
 
-def test_kwm_rec_wires_decoder_and_proprio_readout_from_config():
-    """KWMRec builds vision-only Decoder and shared ProprioReadout and keeps both in trainable_state_dict."""
-    cfg = KWMRecConfig(
+def test_kwm_patch_wires_decoder_and_proprio_readout_from_config():
+    """KWMPatch builds vision-only Decoder and shared ProprioReadout and keeps both in trainable_state_dict."""
+    cfg = KWMPatchConfig(
         load_encoder=False, n_K=8, d_K=32, n_patches=16, visual_dim=24, proprio_dim=4,
         perception=PerceptionConfig(d_obs=32, n_glob=2, n_heads=4, d_pos=8, n_proprio=2),
         predictor=PredictorConfig(n_A=2, depth=2, n_heads=4),
         corrector=CorrectorConfig(depth=2, n_heads=4),
         proprio_readout=ProprioReadoutConfig(d_prop=16, depth=1, n_heads=2),
         decoder=DecoderConfig(d_dec=24, depth=2, n_heads=4, d_pos=8),
-        loss=RecLossConfig(n_rec_patches=4),
+        loss=PatchLossConfig(n_rec_patches=4),
     )
-    model = KWMRec(cfg)
+    model = KWMPatch(cfg)
     K = torch.randn(2, cfg.n_K, cfg.d_K)
     assert model.decoder(K).shape == (2, cfg.n_patches, cfg.visual_dim)
     assert model.proprio_readout(K).shape == (2, cfg.proprio_dim)
@@ -495,9 +495,9 @@ def test_kwm_rec_wires_decoder_and_proprio_readout_from_config():
 # ------------------------------------------------------------------- config
 
 
-def test_kwm_rec_from_config_merges_nested_subconfigs_and_validates():
+def test_kwm_patch_from_config_merges_nested_subconfigs_and_validates():
     """from_config reconstructs nested dataclasses from partial dicts and rejects unknown keys or bad types."""
-    model = KWMRec.from_config({
+    model = KWMPatch.from_config({
         "load_encoder": False,
         "n_K": 6,
         "d_K": 32,
@@ -513,7 +513,7 @@ def test_kwm_rec_from_config_merges_nested_subconfigs_and_validates():
     assert isinstance(model.cfg.corrector, CorrectorConfig)
     assert isinstance(model.cfg.proprio_readout, ProprioReadoutConfig)
     assert isinstance(model.cfg.decoder, DecoderConfig)
-    assert isinstance(model.cfg.loss, RecLossConfig)
+    assert isinstance(model.cfg.loss, PatchLossConfig)
     assert isinstance(model.cfg.loss, CoreLossConfig)
     # Overridden nested fields take effect while omitted ones keep their dataclass defaults.
     assert len(model.predictor.transformer.blocks) == 2
@@ -526,10 +526,10 @@ def test_kwm_rec_from_config_merges_nested_subconfigs_and_validates():
     assert model.cfg.proprio_readout.hidden_ratio == ProprioReadoutConfig().hidden_ratio
     assert model.cfg.decoder.hidden_ratio == DecoderConfig().hidden_ratio
     assert (model.cfg.loss.window_len, model.cfg.loss.rollout_steps, model.cfg.loss.n_rec_patches) == (7, 2, 8)
-    assert model.cfg.loss.tau == RecLossConfig().tau
+    assert model.cfg.loss.tau == PatchLossConfig().tau
 
     # Separate default configs must not share mutable sub-config instances.
-    cfg_a, cfg_b = KWMRecConfig(), KWMRecConfig()
+    cfg_a, cfg_b = KWMPatchConfig(), KWMPatchConfig()
     assert cfg_a.predictor is not cfg_b.predictor
     assert cfg_a.corrector is not cfg_b.corrector
     assert cfg_a.perception is not cfg_b.perception
@@ -539,27 +539,27 @@ def test_kwm_rec_from_config_merges_nested_subconfigs_and_validates():
 
     # Unknown nested keys (including inherited and subclass loss fields) and wrong types fail loudly.
     with pytest.raises(ConfigKeyError):
-        KWMRec.from_config({"load_encoder": False, "predictor": {"dpeth": 2}})
+        KWMPatch.from_config({"load_encoder": False, "predictor": {"dpeth": 2}})
     with pytest.raises(ConfigKeyError):
-        KWMRec.from_config({"load_encoder": False, "proprio_readout": {"dpeth": 2}})
+        KWMPatch.from_config({"load_encoder": False, "proprio_readout": {"dpeth": 2}})
     with pytest.raises(ConfigKeyError):
-        KWMRec.from_config({"load_encoder": False, "decoder": {"dpeth": 2}})
+        KWMPatch.from_config({"load_encoder": False, "decoder": {"dpeth": 2}})
     with pytest.raises(ConfigKeyError):
-        KWMRec.from_config({"load_encoder": False, "loss": {"taw": 0.01}})
+        KWMPatch.from_config({"load_encoder": False, "loss": {"taw": 0.01}})
     with pytest.raises(ConfigKeyError):
-        KWMRec.from_config({"load_encoder": False, "loss": {"l_rec_proprio": 1.0}})   # replaced by l_prop
+        KWMPatch.from_config({"load_encoder": False, "loss": {"l_rec_proprio": 1.0}})   # replaced by l_prop
     with pytest.raises(ConfigKeyError):
-        KWMRec.from_config({"load_encoder": False, "loss": {"l_rdmreg": 0.1}})        # non-rec loss key must fail
+        KWMPatch.from_config({"load_encoder": False, "loss": {"l_rdmreg": 0.1}})        # non-patch loss key must fail
     with pytest.raises(ConfigKeyError):
-        KWMRec.from_config({"load_encoder": False, "depth_predictor": 2})
+        KWMPatch.from_config({"load_encoder": False, "depth_predictor": 2})
     with pytest.raises(ValidationError):
-        KWMRec.from_config({"load_encoder": False, "corrector": {"depth": "lots"}})
+        KWMPatch.from_config({"load_encoder": False, "corrector": {"depth": "lots"}})
     with pytest.raises(ValidationError):
-        KWMRec.from_config({"load_encoder": False, "proprio_readout": {"depth": "lots"}})
+        KWMPatch.from_config({"load_encoder": False, "proprio_readout": {"depth": "lots"}})
     with pytest.raises(ValidationError):
-        KWMRec.from_config({"load_encoder": False, "decoder": {"depth": "lots"}})
+        KWMPatch.from_config({"load_encoder": False, "decoder": {"depth": "lots"}})
     with pytest.raises(ValidationError):
-        KWMRec.from_config({"load_encoder": False, "loss": {"window_len": "long"}})
+        KWMPatch.from_config({"load_encoder": False, "loss": {"window_len": "long"}})
 
 
 @pytest.mark.parametrize("bad_loss", [
@@ -572,31 +572,31 @@ def test_kwm_rec_from_config_merges_nested_subconfigs_and_validates():
     {"gamma_var": -0.1},
 ])
 def test_loss_config_rejects_invalid_settings(bad_loss):
-    """Invalid RecLossConfig counts and floors fail loudly at construction."""
+    """Invalid PatchLossConfig counts and floors fail loudly at construction."""
     with pytest.raises(ValueError):
-        RecLossConfig(**bad_loss)
+        PatchLossConfig(**bad_loss)
 
 
-def test_kwm_rec_config_rejects_invalid_counts_and_patch_mismatch():
-    """KWMRecConfig rejects n_K < 1, init_belief_steps < 1, and n_rec_patches > n_patches."""
+def test_kwm_patch_config_rejects_invalid_counts_and_patch_mismatch():
+    """KWMPatchConfig rejects n_K < 1, init_belief_steps < 1, and n_rec_patches > n_patches."""
     with pytest.raises(ValueError, match="n_K"):
-        KWMRecConfig(n_K=0)
+        KWMPatchConfig(n_K=0)
     with pytest.raises(ValueError, match="init_belief_steps"):
-        KWMRecConfig(init_belief_steps=0)
+        KWMPatchConfig(init_belief_steps=0)
     with pytest.raises(ValueError, match="n_rec_patches"):
-        KWMRecConfig(n_patches=9, loss=RecLossConfig(n_rec_patches=10))
+        KWMPatchConfig(n_patches=9, loss=PatchLossConfig(n_rec_patches=10))
 
 
 # ------------------------------------------------------------- model & loss
 
 
-def _tiny_kwm_rec(*, norm: str = "rmsnorm", n_patches: int = 9, visual_dim: int = 8,
-                  window_len: int = 5, rollout_steps: int = 2, n_rec_patches: int = 4,
-                  tau: float = 0.01, encoder: torch.nn.Module | None = None,
-                  active_heads: bool = True, **loss_overrides) -> KWMRec:
-    """Build a small CPU-friendly KWMRec; optionally initialize out_proj weights away from zero."""
+def _tiny_kwm_patch(*, norm: str = "rmsnorm", n_patches: int = 9, visual_dim: int = 8,
+                    window_len: int = 5, rollout_steps: int = 2, n_rec_patches: int = 4,
+                    tau: float = 0.01, encoder: torch.nn.Module | None = None,
+                    active_heads: bool = True, **loss_overrides) -> KWMPatch:
+    """Build a small CPU-friendly KWMPatch; optionally initialize out_proj weights away from zero."""
     torch.manual_seed(0)
-    cfg = KWMRecConfig(
+    cfg = KWMPatchConfig(
         load_encoder=False, n_K=4, d_K=16, K_norm=norm, init_belief_steps=2,
         n_patches=n_patches, visual_dim=visual_dim, proprio_dim=4,
         perception=PerceptionConfig(d_obs=16, n_glob=2, n_heads=2, d_pos=8, n_proprio=2),
@@ -604,17 +604,17 @@ def _tiny_kwm_rec(*, norm: str = "rmsnorm", n_patches: int = 9, visual_dim: int 
         corrector=CorrectorConfig(depth=1, n_heads=2),
         proprio_readout=ProprioReadoutConfig(d_prop=16, depth=1, n_heads=2),
         decoder=DecoderConfig(d_dec=16, depth=1, n_heads=2, d_pos=8),
-        loss=RecLossConfig(window_len=window_len, rollout_steps=rollout_steps,
-                           n_rec_patches=n_rec_patches, tau=tau, **loss_overrides),
+        loss=PatchLossConfig(window_len=window_len, rollout_steps=rollout_steps,
+                             n_rec_patches=n_rec_patches, tau=tau, **loss_overrides),
     )
-    model = KWMRec(cfg, encoder=encoder)
+    model = KWMPatch(cfg, encoder=encoder)
     if active_heads:                                               # simulate a trained model so P and C move K
         torch.nn.init.normal_(model.predictor.out_proj.weight, std=0.1)
         torch.nn.init.normal_(model.corrector.out_proj.weight, std=0.1)
     return model
 
 
-def _random_batch(model: KWMRec, batch: int = 2, frames: int = 5) -> dict:
+def _random_batch(model: KWMPatch, batch: int = 2, frames: int = 5) -> dict:
     """Random cached-token training window matching ``model``'s sizes."""
     return {
         "obs": {
@@ -625,9 +625,9 @@ def _random_batch(model: KWMRec, batch: int = 2, frames: int = 5) -> dict:
     }
 
 
-def test_kwm_rec_belief_adapter_open_loop_and_diagnostics():
+def test_kwm_patch_belief_adapter_open_loop_and_diagnostics():
     """Belief adapter supports generator reproducibility, batch helpers, patch_idx decode, diagnostics and matches open_loop_rollout."""
-    model = _tiny_kwm_rec(norm="sphericalnorm").eval()
+    model = _tiny_kwm_patch(norm="sphericalnorm").eval()
     obs_0 = {"visual": torch.randn(3, 1, 9, 8), "proprio": torch.randn(3, 1, 4)}
     obs_1 = {"visual": torch.randn(3, 1, 9, 8), "proprio": torch.randn(3, 1, 4)}
 
@@ -683,13 +683,13 @@ def test_kwm_rec_belief_adapter_open_loop_and_diagnostics():
     with pytest.raises(ValueError, match="expected 9 patches"):
         model.encode_obs({"visual": torch.randn(2, 1, 16, 8), "proprio": torch.randn(2, 1, 4)})
 
-    img_model = _tiny_kwm_rec(n_patches=196, encoder=DinoV2Encoder(backbone=FakeDino())).eval()
+    img_model = _tiny_kwm_patch(n_patches=196, encoder=DinoV2Encoder(backbone=FakeDino())).eval()
     assert img_model.init_belief(img_obs).K.shape == (2, 4, 16)
 
 
-def test_kwm_rec_loss_does_not_depend_on_last_action():
+def test_kwm_patch_loss_does_not_depend_on_last_action():
     """The window's final action leads past the window and must not affect total_loss or any component."""
-    model = _tiny_kwm_rec().eval()
+    model = _tiny_kwm_patch().eval()
     batch1 = _random_batch(model, batch=2, frames=5)
     batch2 = {
         "obs": batch1["obs"],
@@ -706,9 +706,9 @@ def test_kwm_rec_loss_does_not_depend_on_last_action():
         assert torch.equal(parts1[k], parts2[k]), k
 
 
-def test_kwm_rec_loss_stop_grad_and_tau_floor():
+def test_kwm_patch_loss_stop_grad_and_tau_floor():
     """L_rep does not push P backward through C's skip, Stage 2 leaves C untouched, and tau floors grads to zero."""
-    model = _tiny_kwm_rec(tau=0.0).eval()
+    model = _tiny_kwm_patch(tau=0.0).eval()
     batch = _random_batch(model, batch=2, frames=5)
     torch.manual_seed(0)
     _, parts = model.loss(batch)
@@ -731,7 +731,7 @@ def test_kwm_rec_loss_stop_grad_and_tau_floor():
     assert g_stage2_p.norm() > 0
 
     # When every step distance is below tau, both L_dyn and L_rep clamp to tau with zero gradient.
-    high_tau = _tiny_kwm_rec(tau=10.0).eval()
+    high_tau = _tiny_kwm_patch(tau=10.0).eval()
     _, hi_parts = high_tau.loss(batch)
     assert hi_parts["d_dyn"] < 10.0
     assert torch.allclose(hi_parts["L_dyn"], torch.tensor(10.0))
@@ -743,8 +743,8 @@ def test_kwm_rec_loss_stop_grad_and_tau_floor():
 
 def test_filter_rollout_preserves_gradients_for_grounding_losses():
     """FilterRollout keeps live graphs on K_closed, K_hat_closed and K_open so grounding losses train P and C."""
-    model = _tiny_kwm_rec(l_prop=0.0, l_dyn=0.0, l_rep=0.0, l_var=0.0,
-                          l_roll_match=0.0, l_roll_prop=0.0).eval()
+    model = _tiny_kwm_patch(l_prop=0.0, l_dyn=0.0, l_rep=0.0, l_var=0.0,
+                            l_roll_match=0.0, l_roll_prop=0.0).eval()
     batch = _random_batch(model, batch=2, frames=5)
 
     # Visual grounding losses alone (all core weights zero) must still send non-zero gradients into both P and C.
@@ -752,7 +752,7 @@ def test_filter_rollout_preserves_gradients_for_grounding_losses():
     g_p, g_c = torch.autograd.grad(total, [model.predictor.out_proj.weight, model.corrector.out_proj.weight])
     assert g_p.norm() > 0 and g_c.norm() > 0
 
-    # Directly verify FilterRollout graphs that JEPA-style subclasses will consume:
+    # Directly verify FilterRollout graphs that Lp-grounded subclasses (kwm_lp) will consume:
     # - K_hat_closed trains both P (directly) and C (via BPTT from K_0 .. K_{T-2}).
     # - K_open trains P while keeping C detached at the rollout start states.
     _, _, rollout = model._run_filter_losses(batch)
@@ -775,16 +775,16 @@ def test_filter_rollout_preserves_gradients_for_grounding_losses():
     assert g_open_c is None
 
 
-def test_kwm_rec_loss_handles_batch_size_one_and_rollout_steps_zero():
+def test_kwm_patch_loss_handles_batch_size_one_and_rollout_steps_zero():
     """B == 1 gives finite L_var == 0 (no NaN on size-1 val batches), rollout_steps == 0 skips Stage 2, short T raises."""
-    model = _tiny_kwm_rec(window_len=5, rollout_steps=2).eval()
+    model = _tiny_kwm_patch(window_len=5, rollout_steps=2).eval()
     loss_b1, parts_b1 = model.loss(_random_batch(model, batch=1, frames=5))
     assert torch.isfinite(loss_b1)
     assert parts_b1["L_var"].item() == 0.0                         # B < 2 returns 0 instead of NaN
     assert all(torch.isfinite(v) for v in parts_b1.values())
 
     # rollout_steps == 0 disables Stage 2 cleanly.
-    no_roll = _tiny_kwm_rec(window_len=4, rollout_steps=0).eval()
+    no_roll = _tiny_kwm_patch(window_len=4, rollout_steps=0).eval()
     loss_nr, parts_nr = no_roll.loss(_random_batch(no_roll, batch=2, frames=4))
     assert torch.isfinite(loss_nr)
     assert parts_nr["L_roll_match"].item() == 0.0

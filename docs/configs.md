@@ -7,7 +7,7 @@ The central rule is **single source of truth**: every setting, its type, and its
 - Top-level, data, env, and suite dataclasses: [`kwm/config/schema.py`](../kwm/config/schema.py)
 - DINO-WM model and CEM planner dataclasses: [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py)
 - Shared K-WM filter dataclasses (`KWMCoreConfig`, `CoreLossConfig`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, `ProprioReadoutConfig`): [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py)
-- Reconstruction-grounded K-WM dataclasses (`KWMRecConfig`, `DecoderConfig`, `RecLossConfig`; registered as `kwm_rec_schema`): [`kwm/models/kwm_rec/config.py`](../kwm/models/kwm_rec/config.py)
+- Patch-grounded K-WM dataclasses (`KWMPatchConfig`, `DecoderConfig`, `PatchLossConfig`; registered as `kwm_patch_schema`): [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py)
 - YAML entry points and config groups: [`configs/`](../configs/README.md)
 
 ---
@@ -110,16 +110,16 @@ Two things often surprise newcomers here:
 1. **`name: dino_wm_pusht` does not select the model or dataset.** It is just a label string used to name the output folder (`runs/dino_wm_pusht/<timestamp>/`) and eval results (`results/dino_wm_pusht_plan_<timestamp>.json`). The file is tiny because `train.yaml` and `eval.yaml` already pick `data: pusht_dinowm` and `model: dino_wm`, and every dataclass default already matches DINO-WM's Push-T settings.
 2. **`# @package _global_` targets the root of `cfg`.** Normally, a file inside `configs/experiment/` would be nested under `cfg.experiment`. The `# @package _global_` header tells Hydra to merge its keys into the **top level** of `cfg` instead—so `name: dino_wm_pusht` overwrites `cfg.name`.
 
-An experiment file is a **reusable preset**: a named set of overrides you can select with one flag (`experiment=...`) instead of typing them on every command line. It can swap whole groups, set any key in the composed config, and name the run. `dino_wm_pusht` needs none of that because DINO-WM is already the default everywhere, so it only sets the name. [`configs/experiment/kwm_rec_pusht.yaml`](../configs/experiment/kwm_rec_pusht.yaml) does the most important one, swapping the model group:
+An experiment file is a **reusable preset**: a named set of overrides you can select with one flag (`experiment=...`) instead of typing them on every command line. It can swap whole groups, set any key in the composed config, and name the run. `dino_wm_pusht` needs none of that because DINO-WM is already the default everywhere, so it only sets the name. [`configs/experiment/kwm_patch_pusht.yaml`](../configs/experiment/kwm_patch_pusht.yaml) does the most important one, swapping the model group:
 
 ```yaml
 # @package _global_
 defaults:
-  - override /model: kwm_rec
-name: kwm_rec_pusht
+  - override /model: kwm_patch
+name: kwm_patch_pusht
 ```
 
-Running `uv run python -m kwm.train experiment=kwm_rec_pusht` swaps the model group to `kwm_rec` and names the run folder `runs/kwm_rec_pusht/<timestamp>/`, without editing `configs/train.yaml`. `override /model` is needed because `train.yaml` already picks `model: dino_wm`; without the `defaults:` entry the preset would only rename a DINO-WM run.
+Running `uv run python -m kwm.train experiment=kwm_patch_pusht` swaps the model group to `kwm_patch` and names the run folder `runs/kwm_patch_pusht/<timestamp>/`, without editing `configs/train.yaml`. `override /model` is needed because `train.yaml` already picks `model: dino_wm`; without the `defaults:` entry the preset would only rename a DINO-WM run.
 
 What a preset is for, beyond the model swap:
 - **Reproducible comparisons.** A run's whole configuration is one name, saved with the run (`config.yaml`), instead of a long command line that has to be retyped exactly.

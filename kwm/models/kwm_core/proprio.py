@@ -5,9 +5,9 @@ of the unordered set of knowledge tokens K using a single learned content query
 and a cross-attention transformer stack.
 
 Keeping this head inside ``kwm_core`` rather than inside a specific visual
-grounding head ensures that reconstruction-grounded models (``kwm_rec``) and
-JEPA-grounded models ground proprioception through the exact same architecture
-and loss path, so comparisons isolate visual grounding cleanly.
+grounding head ensures that patch-decoding models (``kwm_patch``) and
+Lp-regularized models (``kwm_lp``) ground proprioception through the exact same
+architecture and loss path, so comparisons isolate visual grounding cleanly.
 
 What happens in ``ProprioReadout.forward``::
 

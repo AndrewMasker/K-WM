@@ -14,8 +14,8 @@ The planner searches over candidate action sequences by rolling **P** forward fr
 
 Having the planner call `encode_goal(obs)` and `goal_cost(belief, goal)` lets one shared belief-based CEM planner evaluate every K-WM variant without branching on `model.name`:
 
-- **`kwm_rec`:** `encode_goal` encodes the goal frame with `DinoV2Encoder` + `visual_target` (plus normalized goal proprio when matching DINO-WM's α = 1 cost). `goal_cost` decodes the terminal belief with `D(K_final, patch_idx)` (all 196 patches for DINO-WM parity, or a fixed 1D `patch_idx` subset per planning step) + `ProprioReadout(K_final)` and computes MSE.
-- **`kwm_jepa` (planned):** `encode_goal` runs the stateless target encoder **E** once to produce `e_g = E(O_g)` (plus optional goal proprio). `goal_cost` scores `||H(K_final) - e_g||_2` (plus optional `ProprioReadout` MSE), with no patch decoder call inside CEM.
+- **`kwm_patch`:** `encode_goal` encodes the goal frame with `DinoV2Encoder` + `visual_target` (plus normalized goal proprio when matching DINO-WM's α = 1 cost). `goal_cost` decodes the terminal belief with `D(K_final, patch_idx)` (all 196 patches for DINO-WM parity, or a fixed 1D `patch_idx` subset per planning step) + `ProprioReadout(K_final)` and computes MSE.
+- **`kwm_lp` (planned):** `encode_goal` runs the stateless target encoder **E** once to produce `e_g = E(O_g)` (plus optional goal proprio). `goal_cost` scores `||H(K_final) - e_g||_2` (plus optional `ProprioReadout` MSE), with no patch decoder call inside CEM.
 
 Known limits: a goal image also fixes the pusher's final position, and a terminal-only cost is myopic when Push-T requires going around the T first. Short horizons with replanning cover much of the second; a learned distance-to-goal head is the real fix.
 

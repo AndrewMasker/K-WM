@@ -2,7 +2,7 @@
 
 Hydra configuration entry points and config groups for training (`python -m kwm.train`) and evaluation (`python -m kwm.eval`).
 
-Every setting, type, and default lives once in a Python dataclass ([`kwm/config/schema.py`](../kwm/config/schema.py), [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py), [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py) or [`kwm/models/kwm_rec/config.py`](../kwm/models/kwm_rec/config.py)). Each YAML file here lists its registered schema first in `defaults:` and only selects groups, links cross-group values via `${...}`, or sets experiment-specific overrides. Unknown keys and wrong types fail at startup. See [`docs/configs.md`](../docs/configs.md) for a step-by-step walkthrough.
+Every setting, type, and default lives once in a Python dataclass ([`kwm/config/schema.py`](../kwm/config/schema.py), [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py), [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py) or [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py)). Each YAML file here lists its registered schema first in `defaults:` and only selects groups, links cross-group values via `${...}`, or sets experiment-specific overrides. Unknown keys and wrong types fail at startup. See [`docs/configs.md`](../docs/configs.md) for a step-by-step walkthrough.
 
 ## Contents
 

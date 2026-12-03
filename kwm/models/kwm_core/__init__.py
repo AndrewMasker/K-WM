@@ -1,6 +1,6 @@
 """Shared K-WM filter building blocks (library package — intentionally has no ``build()``).
 
-Runnable K-WM variants (such as ``kwm.models.kwm_rec``) import the shared
+Runnable K-WM variants (such as ``kwm.models.kwm_patch``) import the shared
 filter, config bases, embeddings, encoder, norms, and proprioception readout
 from here. Because this package does not export ``build``, ``kwm/registry.py``
 rejects ``model.name=kwm_core``.

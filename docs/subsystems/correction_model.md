@@ -30,7 +30,7 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **C** begins as th
 
 ## Training signals
 
-- **Visual grounding:** `L_rec_viz` directly on `K_closed` in `kwm_rec`; `L_obs` on `K_hat_closed` via BPTT from earlier closed-loop steps in planned `kwm_jepa`.
+- **Visual grounding:** `L_rec_viz` directly on `K_closed` in `kwm_patch`; `L_obs` on `K_hat_closed` via BPTT from earlier closed-loop steps in planned `kwm_lp`.
 - **Shared proprioception:** `L_prop` directly on `K_closed`.
 - **L_rep:** `max(tau, d(sg(K̂), norm(sg(K̂) + delta_K)))` — prices **C**'s correction so it does not encode unpredictable detail, while detaching **K̂** inside the residual skip so `L_rep` never sends an opposing gradient into **P**.
 - **L_dyn** and Stage 2 open-loop rollout losses do not backpropagate into **C** (`K_closed` is detached on those paths).
