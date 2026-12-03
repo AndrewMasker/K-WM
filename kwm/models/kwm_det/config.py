@@ -122,8 +122,7 @@ class KWMDetConfig:
     loss: LossConfig = field(default_factory=LossConfig)
 
     # Optimizers (read by configure_optimizers)
-    predictor_lr: float = 5e-4
-    action_encoder_lr: float = 5e-4
+    lr: float = 5e-4
 
     @property
     def model_action_dim(self) -> int:

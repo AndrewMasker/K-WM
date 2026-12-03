@@ -242,7 +242,7 @@ class KWMDet(nn.Module):
         z_obs = torch.stack(z_obs , dim=1) # (B , T - 1 , n_K , d_K)
 
         """L_rec_viz and L_rec_proprio"""
-        pred = visual_obs_rec = self.get_pred_and_visual_obs_rec(Ks=Ks, obs=obs)
+        pred , visual_obs_rec = self.get_pred_and_visual_obs_rec(Ks=Ks, obs=obs)
 
         # Calculate loss
         L_rec_viz = F.mse_loss(pred["visual"] , visual_obs_rec)
@@ -258,16 +258,15 @@ class KWMDet(nn.Module):
         L_var = self.var_floor(Ks) + self.var_floor(z_obs)
 
         # Stage 2: Open-loop 
-        W = self.cfg.loss.window_len
-        rollout_steps = self.config.loss.rollout_steps
+        rollout_steps = self.cfg.loss.rollout_steps
         s = self.cfg.loss.rollout_stride
-        starting_index = torch.arange(start=0 , end=W-rollout_steps , step=s) # (ceil(W-rollout_steps/s),) or (n_chunks,)
+        starting_index = torch.arange(start=0 , end=T-rollout_steps , step=s) # (ceil(T-rollout_steps/s),) or (n_chunks,)
         n_chunks = starting_index.shape[0]
         steps = torch.arange(start=1 , end=rollout_steps+1) # (h,)
         target_indices = starting_index[: , None] + steps[None , :] # (n_chunks , rollout_steps)
 
-        K_start = Ks[: , starting_index].detatch() # (B , n_chunks , n_K , d_K)
-        K_real = Ks[: , target_indices] # (B , n_chunks , rollout_steps , n_K , d_K)
+        K_start = Ks[: , starting_index].detach() # (B , n_chunks , n_K , d_K)
+        K_real = Ks[: , target_indices].detach() # (B , n_chunks , rollout_steps , n_K , d_K)
         a_roll = action[: , target_indices - 1] # (B , n_chunks , rollout_steps , model_action_dim)
 
         K_roll = self.open_loop_rollout(K=K_start.reshape(B*n_chunks , self.cfg.n_K , -1) , # (B*n_chunks , n_K , d_K)
@@ -285,14 +284,15 @@ class KWMDet(nn.Module):
 
         viz_real = viz_real.reshape(B*n_chunks , rollout_steps , self.cfg.n_patches , self.cfg.visual_dim) # (B*n_chunks , rollout_steps , n_patches , visual_dim)
         proprio_real = proprio_real.reshape(B*n_chunks , rollout_steps , self.cfg.proprio_dim) # (B*n_chunks , rollout_steps , proprio_dim)
-        K_roll = K_roll.reshape(B*n_chunks , rollout_steps , self.cfg.n_K , self.cfg.d_K) # (B*n_chunks , rollout_steps , proprio_dim)
+        K_roll = K_roll.reshape(B*n_chunks , rollout_steps , self.cfg.n_K , self.cfg.d_K) # (B*n_chunks , rollout_steps , n_K , d_K)
         obs_real = {"visual": viz_real , "proprio": proprio_real}
         pred , visual_obs_rec = self.get_pred_and_visual_obs_rec(K_roll , obs_real)
         pred = {
             "visual": pred["visual"].reshape(B , n_chunks , rollout_steps , self.cfg.loss.n_rec_patches , self.cfg.visual_dim) , # (B , n_chunks , rollout_steps , n_rec_patches , visual_dim)
             "proprio": pred["proprio"].reshape(B , n_chunks , rollout_steps , self.cfg.proprio_dim) # (B , n_chunks , rollout_steps , proprio_dim)
         }
-        visual_obs_rec = visual_obs_rec.reshape(B , n_chunks , rollout_steps , self.cfg.n_rec_patches , self.cfg.visual_dim) # (B , n_chunks , rollout_steps , n_rec_patches , visual_dim)
+        visual_obs_rec = visual_obs_rec.reshape(B , n_chunks , rollout_steps , self.cfg.loss.n_rec_patches , self.cfg.visual_dim) # (B , n_chunks , rollout_steps , n_rec_patches , visual_dim)
+        proprio_real = proprio_real.reshape(B , n_chunks , rollout_steps , self.cfg.proprio_dim)
 
         L_roll_rec_viz = F.mse_loss(pred["visual"] , visual_obs_rec)
         L_roll_rec_proprio = F.mse_loss(pred["proprio"] , proprio_real)
@@ -318,13 +318,12 @@ class KWMDet(nn.Module):
             "L_roll_match"       : L_roll_match ,      
             "L_roll_rec_viz"     : L_roll_rec_viz ,    
             "L_roll_rec_proprio" : L_roll_rec_proprio ,
-            "d_dyn"              : d_dyn ,
-            "d_rep"              : d_rep
+            "d_dyn"              : d_dyn.mean() ,
+            "d_rep"              : d_rep.mean() , 
+            "delta_K_norm"       : torch.stack(delta_Ks , dim=1).norm(dim=-1).mean()
         }
 
         return L , components
-
-
 
     def extract_obs(self , obs: Mapping[str, torch.Tensor] , at: int | slice) -> Mapping[str, torch.Tensor]:
         return {k: v[: , at] for k, v in obs.items()}
@@ -384,7 +383,15 @@ class KWMDet(nn.Module):
         # everything under "encoder." is DINOv2.
         return {k: v for k, v in self.state_dict().items() if not k.startswith("encoder.")}
 
+    def train_window(self):
+        return self.cfg.loss.window_len , self.cfg.frameskip
 
+    def configure_optimizers(self) -> list[torch.optim.Optimizer]:
+        """KWMDet's optimizer.
+        """
+        return [
+            torch.optim.AdamW(self.trainable_state_dict(), lr=self.cfg.lr, fused=self._fused_optimizer),
+        ]
 
 def build(cfg: dict) -> "KWMDet":
     """``model=kwm_det`` -> KWMDet: what kwm/registry.py calls for this package (exported in ``__init__.py``)."""
