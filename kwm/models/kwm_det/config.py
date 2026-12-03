@@ -68,27 +68,30 @@ class DecoderConfig:
 
 @dataclass
 class LossConfig:
-    """Training-loss settings for KWMDet"""
+    """Training-loss settings for ``KWMDet.loss`` and ``KWMDet.train_window`` (see docs/det_method_overview.md)."""
 
-    window_len: int = 21                # frames per training window: n * rollout_steps + 1
-    n_rec_patches: int = 64             # number of visual patches decoded for L_viz/L_roll
+    # Windows and patch subsampling
+    window_len: int = 21                # frames per training window: n * rollout_steps + 1, so the rollout chunks tile it
+    n_rec_patches: int = 64             # visual patches decoded per state for L_rec_viz and L_roll_rec_viz (of n_patches)
 
-    rollout_steps: int = 4
-    rollout_stride: int = 1
+    # Open-loop rollouts
+    rollout_steps: int = 4              # P steps per open-loop chunk
+    rollout_stride: int = 1             # frames between chunk starts: 1 starts a chunk at every frame, rollout_steps tiles them
 
-    l_rec_viz: float = 1.0              # lambda on the visual reconstruction loss
-    l_rec_proprio: float = 1.0          # lambda on the proprio reconstrucion loss
-    l_dyn: float = .5                   # lambda on K_hat matching next K loss
-    l_rep: float = .1                   # lambda on corrected K matching K_hat loss
-    l_var: float = 1.0                  # lambda on variance of K and z being big
-    l_roll_match: float = .1            # lambda on K_hats from open rollout matching Ks from closed loop
-    l_roll_rec_viz: float = .1          # lambda on the visual reconstructions actually matching the observation during open loop rollout
-    l_roll_rec_proprio: float = .1      # lambda on the proprio reconstructions actually matching the observation during open loop rollout
-    
+    # Loss weights (each term is multiplied by its l_<term>)
+    l_rec_viz: float = 1.0              # L_rec_viz: decoded visual tokens of the corrected states vs. the real frames
+    l_rec_proprio: float = 1.0          # L_rec_proprio: decoded proprio of the corrected states vs. the measured proprio
+    l_dyn: float = .5                   # L_dyn: P's prediction K_hat vs. C's corrected K (trains P)
+    l_rep: float = .1                   # L_rep: C's corrected K vs. P's prediction K_hat (keeps C's corrections small)
+    l_var: float = 1.0                  # L_var: floor on the across-batch std of K and z_obs
+    l_roll_match: float = .1            # L_roll_match: open-loop K_hats vs. the closed-loop Ks at the same steps
+    l_roll_rec_viz: float = .1          # L_roll_rec_viz: decoded visual tokens of the open-loop states vs. the real frames
+    l_roll_rec_proprio: float = .1      # L_roll_rec_proprio: decoded proprio of the open-loop states vs. the measured proprio
 
-    tau: float = .01                    # delta for L_dyn/L_rep underwhich we don't penalize (so they can still be different) 
-    gamma_var: float = 1.0              # variance term for L_var
-    
+    # Floors
+    tau: float = .01                    # free distance: L_dyn, L_rep and L_roll_match do not penalize distances below this
+    gamma_var: float = 1.0              # std that L_var asks of every position of K and z_obs, across the batch
+
 
 @dataclass
 class KWMDetConfig:
