@@ -125,7 +125,15 @@ class BeliefPlanningEnv(Protocol):
 
 
 def _rollout_belief(model: BeliefModel, belief: Belief, actions: torch.Tensor) -> Belief:
-    """Roll ``belief`` open-loop through ``model.predict`` along ``actions`` (N, horizon, A) -> terminal belief."""
+    """Roll ``belief`` open-loop along ``actions`` (N, horizon, A) -> terminal belief.
+
+    Uses the model's optional ``rollout_belief(belief, actions)`` fast path when
+    present (e.g. ``DinoWM``'s prefix KV cache and last-layer query trim), and
+    otherwise steps ``model.predict`` one chunk at a time.
+    """
+    rollout_fn = getattr(model, "rollout_belief", None)
+    if rollout_fn is not None:                               # optional fast path (same math as looping predict)
+        return rollout_fn(belief, actions)
     for j in range(actions.shape[1]):                        # step P once per horizon chunk; keep only the latest belief
         belief = model.predict(belief, actions[:, j])
     return belief
