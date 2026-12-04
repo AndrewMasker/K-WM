@@ -189,12 +189,14 @@ class KWMPatch(KWMBase):
         loss_proprio = ((pred_proprio.float() - goal.proprio.float()) ** 2).mean(dim=1)  # (b,)
         return loss_visual + alpha * loss_proprio
 
-    def decode_random_patches(self , K: torch.Tensor , visual: torch.Tensor) -> tuple[torch.Tensor , torch.Tensor]:
+    def decode_random_patches(self , K: torch.Tensor , visual: torch.Tensor ,
+                              generator: torch.Generator | None = None) -> tuple[torch.Tensor , torch.Tensor]:
         """Decode a random subset of visual patches from every state, and gather the matching real tokens.
 
         K: (..., n_K, d_K), any leading axes, e.g. (B, T) or (B, n_chunks, rollout_steps).
         visual: matching frozen visual patch tokens (..., n_patches, visual_dim)
             with the same leading axes as K.
+        generator: optional ``torch.Generator`` for repeatable patch sampling.
 
         Each state gets its own ``loss.n_rec_patches`` (M) distinct random
         patches. D decodes only those, and its output row m is patch
@@ -213,7 +215,8 @@ class KWMPatch(KWMBase):
 
         # M distinct random patches per state: sorting random keys gives a random
         # permutation of 0 .. n_patches - 1 per row, and the first M are kept.
-        patch_idx = torch.rand(n_states , self.cfg.n_patches , device=K.device).argsort(dim=1)[: , :self.cfg.loss.n_rec_patches]  # (N, M)
+        patch_idx = torch.rand(n_states , self.cfg.n_patches , device=K.device ,
+                               generator=generator).argsort(dim=1)[: , :self.cfg.loss.n_rec_patches]  # (N, M)
 
         pred_visual = self.decoder(K=K_flat , patch_idx=patch_idx).unflatten(0 , lead)  # (..., M, visual_dim)
 

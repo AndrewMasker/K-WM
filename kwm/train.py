@@ -25,6 +25,7 @@ What happens when you run it::
 
 from __future__ import annotations
 
+import hashlib
 import math
 import random
 from typing import Any
@@ -44,11 +45,33 @@ from kwm.runs import load_checkpoint, log_metrics, output_dir, save_checkpoint, 
 register_schemas()          # must happen before @hydra.main composes the config
 
 
+def derive_seed(base_seed: int, *parts: object) -> int:
+    """Derive a deterministic 63-bit seed from ``base_seed`` and domain/index ``parts`` via BLAKE2b.
+
+    Unlike Python's ``hash()`` (salted per process), this returns the exact
+    same non-negative 63-bit integer across processes and machines, fitting
+    cleanly in ``torch.Generator.manual_seed``.
+    """
+    payload = "|".join([str(base_seed), *(str(p) for p in parts)]).encode()
+    digest = hashlib.blake2b(payload, digest_size=8).digest()
+    return int.from_bytes(digest, "little") & ((1 << 63) - 1)
+
+
 def seed_everything(seed: int) -> None:
     """Seed Python's, NumPy's and torch's global random number generators."""
     random.seed(seed)        # Python's random (used by the plan suite's goal sampling)
     np.random.seed(seed)     # NumPy's global RNG
     torch.manual_seed(seed)  # torch, on CPU and every GPU: weight init, dropout, shuffling
+
+
+def _make_worker_init_fn(base_seed: int):
+    """Deterministic worker seeder for multi-process DataLoaders."""
+    def _init(worker_id: int) -> None:
+        wseed = derive_seed(base_seed, "dataloader_worker", worker_id)
+        random.seed(wseed)
+        np.random.seed(wseed % (2**32))                     # NumPy legacy RNG takes a 32-bit unsigned seed
+        torch.manual_seed(wseed)
+    return _init
 
 
 def pick_device(name: str) -> torch.device:
@@ -69,19 +92,29 @@ def to_device(x: Any, device: torch.device) -> Any:
 
 
 @torch.inference_mode()
-def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batches: int | None) -> dict[str, float]:
-    """Average each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix."""
+def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batches: int | None,
+             seed: int | None = None) -> dict[str, float]:
+    """Average each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix.
+
+    When ``seed`` is given, runs inside ``torch.random.fork_rng`` seeded with
+    ``seed`` so stochastic loss steps (K_0 initialization, random patch
+    subsampling) are identical across epochs and never mutate the training RNG.
+    """
     model.eval()                                            # dropout off
     totals: dict[str, float] = {}                           # running sum of each loss part
     n = 0                                                   # batches seen
-    for i, batch in enumerate(loader):                      # i counts batches from 0
-        if max_batches is not None and i >= max_batches:    # train.val_batches caps validation time
-            break                                           # enough batches
-        with torch.autocast(**amp):                         # bf16 on CUDA when enabled, no-op otherwise
-            _, parts = model.loss(to_device(batch, device)) # the same loss as training, without backward
-        for k, v in parts.items():                          # e.g. z_loss, z_visual_loss, z_proprio_loss
-            totals[k] = totals.get(k, 0.0) + v.item()       # .item(): 0-dim tensor -> Python float
-        n += 1                                              # one more batch
+    fork_devices = [device.index or 0] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devices, enabled=seed is not None):
+        if seed is not None:
+            torch.manual_seed(seed)                         # repeatable K_0 and patch subsets every epoch
+        for i, batch in enumerate(loader):                  # i counts batches from 0
+            if max_batches is not None and i >= max_batches:  # train.val_batches caps validation time
+                break                                       # enough batches
+            with torch.autocast(**amp):                     # bf16 on CUDA when enabled, no-op otherwise
+                _, parts = model.loss(to_device(batch, device))  # the same loss as training, without backward
+            for k, v in parts.items():                      # e.g. z_loss, z_visual_loss, z_proprio_loss
+                totals[k] = totals.get(k, 0.0) + v.item()   # .item(): 0-dim tensor -> Python float
+            n += 1                                          # one more batch
     return {f"val_{k}": v / max(n, 1) for k, v in totals.items()}
 
 
@@ -111,11 +144,15 @@ def train(cfg: DictConfig) -> dict[str, float]:
     # {"train": ..., "val": ...}
     data = build_datasets(OmegaConf.to_container(cfg.data, resolve=True), frames, frameskip)
     # Shuffle and drop the last incomplete batch only for training;
-    # pin_memory speeds up host -> GPU copies and persistent_workers avoids respawning workers every epoch.
+    # a dedicated generator and worker_init_fn keep batch order repeatable and decoupled from model RNG.
+    train_gen = torch.Generator().manual_seed(derive_seed(cfg.seed, "train_loader"))
+    worker_init = _make_worker_init_fn(cfg.seed) if t.num_workers > 0 else None
     loaders = {
         split: DataLoader(ds, batch_size=t.batch_size, shuffle=(split == "train"), num_workers=t.num_workers,
                           drop_last=(split == "train"), pin_memory=device.type == "cuda",
-                          persistent_workers=(t.num_workers > 0))
+                          persistent_workers=(t.num_workers > 0),
+                          generator=(train_gen if split == "train" else None),
+                          worker_init_fn=worker_init)
         for split, ds in data.items()                           # one loader per split
     }
     if len(loaders["train"]) == 0:                              # drop_last=True yields nothing -> would loop forever with train.steps
@@ -124,6 +161,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
           f"device {device}; perf: {format_perf(perf, include_train=True)}")
 
     last: dict[str, float] = {}                                 # latest logged metrics
+    val_seed = derive_seed(cfg.seed, "val")                     # fixed across epochs so val curves have no RNG jitter
     # train.steps (smoke tests) overrides the epoch count: run until that many steps.
     epochs = t.epochs if t.steps is None else math.inf
     # One pass over the training windows per iteration
@@ -147,7 +185,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
                 print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in last.items()))
             if t.steps is not None and step >= t.steps:         # step budget reached mid-epoch
                 break                                           # leave the epoch early; validation and checkpoint still run below
-        val = evaluate(model, loaders["val"], device, amp, t.val_batches)  # average validation loss parts
+        val = evaluate(model, loaders["val"], device, amp, t.val_batches, seed=val_seed)  # average validation loss parts
         log_metrics(run_dir, {"epoch": epoch, "step": step, **val})  # one line per epoch
         print(f"epoch {epoch} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
         keep = t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)

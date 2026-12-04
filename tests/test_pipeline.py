@@ -701,3 +701,87 @@ def test_dino_wm_and_errors_with_belief_cem(fake_pusht, fake_dino, tmp_path):
                                     f"results_dir={tmp_path / 'mismatch'}", "device=cpu", *TINY_KWM_PATCH, *TINY_CEM])
     with pytest.raises(ValueError, match="pass planner=belief_cem"):
         evaluate(mismatch)
+
+
+def test_belief_eval_is_reproducible_across_viz_plan_and_mode_subsets(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """Goal i in suite=viz matches goal i in suite=plan identically, and modes=[mpc] matches modes=[open_loop,mpc]."""
+    from kwm.eval import evaluate
+    from kwm.suites.episodes import load_episode
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    run_dir = tmp_path / "kwm_run"
+    run_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    tcfg = compose_cfg("train", ["experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
+                                 f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.steps=2",
+                                 "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+                                 "train.device=cpu", *TINY_KWM_PATCH])
+    train(tcfg)
+
+    shared = [f"run={run_dir}", "planner=belief_cem", "suite.seed=17", "suite.max_replans=2", "device=cpu", *TINY_CEM]
+    ovr = ["model.load_encoder=true", "model.decoder.n_plan_patches=16"]
+
+    # 1. Plan suite with 3 goals (0, 1, 2) in both modes.
+    plan_res = evaluate(compose_cfg("eval", [*shared, "suite=plan", "suite.n_goals=3", "suite.visualize=false",
+                                             f"results_dir={tmp_path / 'plan'}"]), overrides=ovr)
+    # 2. Viz suite on goal 2 in both modes.
+    viz_both = evaluate(compose_cfg("eval", [*shared, "suite=viz", "suite.goal_index=2", "suite.modes=[open_loop,mpc]",
+                                             f"results_dir={tmp_path / 'viz_both'}"]), overrides=ovr)
+    # 3. Viz suite on goal 2 in mpc-only mode (no open_loop run before it).
+    viz_mpc = evaluate(compose_cfg("eval", [*shared, "suite=viz", "suite.goal_index=2", "suite.modes=[mpc]",
+                                            f"results_dir={tmp_path / 'viz_mpc'}"]), overrides=ovr)
+
+    for mode in ("open_loop", "mpc"):
+        ep_plan = load_episode(Path(plan_res["episodes_dir"]) / f"goal02_{mode}.npz")
+        ep_viz = load_episode(viz_both[mode]["episode"])
+        assert np.allclose(ep_plan["plans"], ep_viz["plans"], atol=1e-5)
+        assert np.allclose(ep_plan["actions"], ep_viz["actions"], atol=1e-5)
+        assert np.allclose(ep_plan["states"], ep_viz["states"], atol=1e-5)
+        assert np.isclose(ep_plan["state_dist"], ep_viz["state_dist"], atol=1e-5)
+
+    # mpc alone produces identical plans and states to mpc run after open_loop.
+    ep_mpc_only = load_episode(viz_mpc["mpc"]["episode"])
+    ep_mpc_after = load_episode(viz_both["mpc"]["episode"])
+    assert np.allclose(ep_mpc_only["plans"], ep_mpc_after["plans"], atol=1e-5)
+    assert np.array_equal(ep_mpc_only["states"], ep_mpc_after["states"])
+
+
+def test_training_is_reproducible_and_validation_is_rng_isolated(fake_pusht, tmp_path, monkeypatch):
+    """Same seed yields identical KWMPatch weights and val metrics, and changing val_batches does not alter training."""
+    from kwm.train import derive_seed, evaluate as val_evaluate, train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    common = ["experiment=kwm_patch_pusht", "seed=42", f"data.root={fake_pusht}", "data.use_cache=true",
+              f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.epochs=2",
+              "train.batch_size=4", "train.num_workers=0", "train.save_every=0", "train.device=cpu", *TINY_KWM_PATCH]
+
+    run1 = tmp_path / "run1"
+    run1.mkdir()
+    monkeypatch.chdir(run1)
+    out1 = train(compose_cfg("train", [*common, "train.val_batches=1"]))
+
+    run2 = tmp_path / "run2"
+    run2.mkdir()
+    monkeypatch.chdir(run2)
+    out2 = train(compose_cfg("train", [*common, "train.val_batches=2"]))
+
+    # Validation fork_rng keeps epoch 2 training identical even though run1 and run2 ran different val_batches.
+    w1 = torch.load(run1 / "checkpoints" / "last.pt", weights_only=True)["model"]
+    w2 = torch.load(run2 / "checkpoints" / "last.pt", weights_only=True)["model"]
+    for k in w1:
+        assert torch.equal(w1[k], w2[k]), f"weight diverged on {k}"
+
+    # Repeated validation with the same seed on the exact same model is bit-for-bit identical.
+    from kwm.data.datasets import build_datasets
+    from kwm.runs import load_run
+    from torch.utils.data import DataLoader
+
+    cfg1, model = load_run(run1)
+    ds = build_datasets(OmegaConf.to_container(cfg1.data, resolve=True), *model.train_window())["val"]
+    loader = DataLoader(ds, batch_size=4, shuffle=False)
+    v_seed = derive_seed(42, "val")
+    v1 = val_evaluate(model, loader, torch.device("cpu"), {"device_type": "cpu", "enabled": False}, 1, seed=v_seed)
+    v2 = val_evaluate(model, loader, torch.device("cpu"), {"device_type": "cpu", "enabled": False}, 1, seed=v_seed)
+    assert v1 == v2 and out1["val_L_rec_viz"] == pytest.approx(v1["val_L_rec_viz"], abs=1e-6)
+    assert np.isfinite(out2["val_L_rec_viz"])

@@ -141,11 +141,12 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth su
 
 ---
 
-## 6. Changing seeds
+## 6. Changing seeds and reproducibility
 
-- **`suite.seed`** controls goal sampling, per-episode simulator seeds, `K_0` initialization, and CEM candidate sampling in both `suite=plan` and `suite=viz` (it re-seeds Python, NumPy, and PyTorch inside [`setup_goals`](../kwm/suites/common.py), overriding the top-level `seed`).
+- **`suite.seed`** controls goal sampling, per-episode simulator seeds, `K_0` initialization (`init_belief`), `n_plan_patches` subsampling (`encode_goal`), and CEM candidate sampling in both `suite=plan` and `suite=viz`.
+  - Under `planner=belief_cem`, each goal index `i` gets its own BLAKE2b-derived generator streams (`init_belief`, `encode_goal`, `cem`) and each mode (`open_loop`, `mpc`) starts from fresh generators, so `suite=viz suite.goal_index=i` matches goal `i` inside `suite=plan` and `suite.modes='[mpc]'` matches the `mpc` half of `suite.modes='[open_loop,mpc]'`.
 - **`suite.goal_index`** (`suite=viz` only) picks which goal (`0`, `1`, `2`, ...) from that `suite.seed`'s sampled list to run.
-- **`seed`** (top-level) seeds training (`kwm.train`).
+- **`seed`** (top-level) seeds training (`kwm.train`): weight initialization, a dedicated training `DataLoader` shuffle generator + worker seeds, and a `fork_rng`-isolated validation seed (so validation is repeatable across epochs and never alters the training RNG stream).
 
 ```bash
 # Same goal set (default seed), pick a different goal in viz:
