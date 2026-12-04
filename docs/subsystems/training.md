@@ -15,10 +15,10 @@ $$
 | Logged term | Weight key | Computed as | Trains |
 | --- | --- | --- | --- |
 | `L_prop` | `loss.l_prop` | MSE(`ProprioReadout(K_closed)`, `obs["proprio"]`) over K₀ .. K_{T-1} | `ProprioReadout`, **C**, **P** |
-| `L_dyn` | `loss.l_dyn` | `mean(max(tau, d(K_hat_closed, sg(K_closed[1:]))))` | **P** |
+| `L_dyn` | `loss.l_dyn` | `mean(max(tau, d(K_hat_closed, sg(K_rep))))` | **P** (against **C**'s noiseless corrected mean) |
 | `L_rep` | `loss.l_rep` | `mean(max(tau, d(sg(K_hat_closed), norm(sg(K_hat_closed) + delta_K))))` | **C** (skip detached from **P**) |
 | `L_var` | `loss.l_var` | `var_floor(K_closed) + var_floor(z_obs)` against `gamma_var` (0 if B < 2) | **P**, **C**, **R** |
-| `L_roll_match` | `loss.l_roll_match` | `mean(max(tau, d(K_open, sg(K_closed[target_index]))))` | **P** only (starts detached) |
+| `L_roll_match` | `loss.l_roll_match` | `mean(max(tau, d(K_open, sg(K_rep[target_index - 1]))))` | **P** only (starts detached) |
 | `L_roll_prop` | `loss.l_roll_prop` | MSE(`ProprioReadout(K_open)`, `obs_open["proprio"]`) | `ProprioReadout`, **P** |
 
 Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance before the `tau` floor), and `delta_K_norm` (mean per-token size of **C**'s pre-norm correction).
@@ -55,5 +55,5 @@ uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.
 
 - Carrying detached **K** across consecutive windows of the same episode vs. fresh `_init_K` per window.
 - Growing `rollout_steps` during training vs. fixed `rollout_steps`.
-- Adding input noise to **K** before **P** during training.
+- Tuning `predictor.noise_scale` and `corrector.noise_scale` (including `0.0` ablations).
 - Scaling `tau`, `l_dyn`, and `l_rep` across different `K_norm` geometries (`rmsnorm`/`layernorm` vs. `sphericalnorm`).

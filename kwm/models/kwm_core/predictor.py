@@ -34,11 +34,11 @@ from torch import nn
 
 from .blocks import Transformer
 from .embeddings import Vec2TokensEmbedding
-from .norms import make_K_norm
+from .norms import K_noise_sigma , make_K_norm
 
 
 class Predictor(nn.Module):
-    """Deterministic K-WM dynamics model P: (K_t , a_t) -> K̂_{t+1}.
+    """K-WM dynamics model P: (K_t , a_t) -> K̂_{t+1}.
 
     Args (keyword only, since several consecutive arguments are plain ints):
         d_K: knowledge token width; also the transformer and action-token width.
@@ -51,6 +51,9 @@ class Predictor(nn.Module):
             (``"layernorm" | "rmsnorm" | "sphericalnorm"``, see norms.py).
         hidden_ratio: MLP expansion factor inside ``Transformer`` (default 4.0).
         dropout: MLP dropout rate inside ``Transformer`` (default 0.0).
+        noise_scale: dimensionless train-time Gaussian noise scale added before
+            ``K_norm`` (converted to per-coordinate std via ``sigma``; 0 disables,
+            and eval mode is always deterministic).
 
     Shapes:
         K:     (B , n_K , d_K)
@@ -59,9 +62,14 @@ class Predictor(nn.Module):
     """
 
     def __init__(self , * , d_K: int , n_A: int , d_a: int , depth: int , n_heads: int ,
-                 norm: str , hidden_ratio: float = 4.0 , dropout: float = 0.0):
+                 norm: str , hidden_ratio: float = 4.0 , dropout: float = 0.0 ,
+                 noise_scale: float = 0.0):
         """Build the action embedding, transformer, zero-init projection and K norm (see the class docstring)."""
         super().__init__()
+        self.d_K = d_K                                                                 # kept for deriving noise sigma from noise_scale and norm
+        self.norm_name = norm                                                          # kept for deriving noise sigma from noise_scale and norm
+        self.noise_scale = noise_scale                                                 # train-time noise-to-signal ratio before K_norm (0 disables)
+        K_noise_sigma(noise_scale , norm , d_K)                                        # validate noise_scale, norm and d_K eagerly at construction
         self.n_A = n_A                                                                 # kept for splitting K back off after the transformer
 
         self.action_emb = Vec2TokensEmbedding(d_token=d_K , n_tokens=n_A , d_vec=d_a)  # (B , d_a) -> (B , n_A , d_K)
@@ -75,6 +83,11 @@ class Predictor(nn.Module):
 
         self.norm = make_K_norm(name=norm , d_K=d_K)                                   # idempotent per-token norm on K + delta_K
 
+    @property
+    def sigma(self) -> float:
+        """Per-coordinate Gaussian noise std derived from ``noise_scale``, ``norm_name`` and ``d_K``."""
+        return K_noise_sigma(self.noise_scale , self.norm_name , self.d_K)
+
     def forward(self , K: torch.Tensor , a: torch.Tensor) -> torch.Tensor:
         """Roll knowledge tokens ``K`` forward one step under action ``a``: (B , n_K , d_K) , (B , d_a) -> (B , n_K , d_K)."""
         if K.ndim != 3:                                              # fail loudly on missing batch or token axis
@@ -84,4 +97,7 @@ class Predictor(nn.Module):
         x = self.transformer(x)                                      # (B , n_K + n_A , d_K): every token attends to every other
         delta_K , _ = x.split([K.shape[1] , self.n_A] , dim=1)       # keep the n_K knowledge rows, discard the n_A action rows
         delta_K = self.out_proj(delta_K)                             # (B , n_K , d_K): starts at 0 before training
-        return self.norm(K + delta_K)                                # residual update in place, then project back onto K's manifold
+        out = K + delta_K                                            # pre-norm residual update in place
+        if self.training and self.sigma > 0:                         # train-time noisy channel before projecting onto K's manifold
+            out = out + self.sigma * torch.randn_like(out)
+        return self.norm(out)                                        # project back onto K's normalized manifold

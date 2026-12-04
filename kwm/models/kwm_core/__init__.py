@@ -19,7 +19,7 @@ from .config import (
 from .corrector import Corrector
 from .embeddings import PatchPositionEmbedding, Vec2TokensEmbedding, VisualEmbedding
 from .encoder import DinoV2Encoder
-from .norms import K_NORMS, SphericalNorm, make_K_norm
+from .norms import K_NORMS, K_noise_sigma, SphericalNorm, make_K_norm
 from .perception import PerceptionReadout
 from .predictor import Predictor
 from .proprio import ProprioReadout
@@ -31,6 +31,7 @@ __all__ = [
     "DinoV2Encoder",
     "FilterRollout",
     "K_NORMS",
+    "K_noise_sigma",
     "KWMBase",
     "KWMBelief",
     "KWMCoreConfig",

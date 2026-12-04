@@ -24,6 +24,8 @@ Scale note across the three options:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -69,5 +71,38 @@ def make_K_norm(name: str , d_K: int) -> nn.Module:
             return nn.RMSNorm(d_K , eps=1e-6 , elementwise_affine=False)  # radius sqrt(d_K) sphere, O(1) per dim
         case "sphericalnorm":
             return SphericalNorm()                                        # unit sphere (radius 1); see module docstring on scale
+        case _:                                                           # fail loudly on unknown norm names
+            raise ValueError(f"norm must be one of {K_NORMS}; got {name!r}")
+
+
+def K_noise_sigma(noise_scale: float , name: str , d_K: int) -> float:
+    """Convert a norm-invariant ``noise_scale`` into per-coordinate Gaussian std ``sigma``.
+
+    ``noise_scale`` is the noise-to-signal ratio ``||sigma * eps||_2 / ||k||_2``
+    before projecting back onto ``K_norm``'s manifold, so one setting produces
+    the same angular perturbation regardless of which norm or width is chosen:
+
+    - ``"layernorm"`` / ``"rmsnorm"``: tokens have per-coordinate RMS 1 (radius
+      ``sqrt(d_K)``), so ``sigma = noise_scale``.
+    - ``"sphericalnorm"``: tokens have L2 radius 1 (per-coordinate RMS
+      ``1 / sqrt(d_K)``), so ``sigma = noise_scale / sqrt(d_K)``.
+
+    Args:
+        noise_scale: dimensionless noise-to-signal ratio (>= 0; 0 disables noise).
+        name: one of ``K_NORMS`` (``"layernorm" | "rmsnorm" | "sphericalnorm"``).
+        d_K: knowledge token width (>= 1).
+
+    Returns:
+        Per-coordinate Gaussian standard deviation ``sigma``.
+    """
+    if noise_scale < 0:                                                   # standard deviation is non-negative
+        raise ValueError(f"noise_scale must be >= 0; got {noise_scale}")
+    if d_K < 1:                                                           # width must be positive before taking sqrt
+        raise ValueError(f"d_K must be >= 1; got {d_K}")
+    match name:
+        case "layernorm" | "rmsnorm":
+            return float(noise_scale)                                     # per-coordinate RMS is 1
+        case "sphericalnorm":
+            return float(noise_scale) / math.sqrt(d_K)                    # per-coordinate RMS is 1 / sqrt(d_K)
         case _:                                                           # fail loudly on unknown norm names
             raise ValueError(f"norm must be one of {K_NORMS}; got {name!r}")

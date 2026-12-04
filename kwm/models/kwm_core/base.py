@@ -139,6 +139,7 @@ class KWMBase(nn.Module):
             norm         = cfg.K_norm ,
             hidden_ratio = cfg.predictor.hidden_ratio ,
             dropout      = cfg.predictor.dropout ,
+            noise_scale  = cfg.predictor.noise_scale ,
         )
         # Corrector C: reads the observation and adds a residual correction to P's prediction K_hat.
         self.corrector = Corrector(
@@ -156,6 +157,7 @@ class KWMBase(nn.Module):
             norm               = cfg.K_norm ,
             hidden_ratio       = cfg.corrector.hidden_ratio ,
             dropout            = cfg.corrector.dropout ,
+            noise_scale        = cfg.corrector.noise_scale ,
         )
         # Standalone proprioception readout: shared across grounding variants so proprio is never a confound.
         self.proprio_readout = ProprioReadout(
@@ -364,12 +366,15 @@ class KWMBase(nn.Module):
         # L_prop: standalone proprioception readout on every corrected state, K_0 included.
         L_prop = F.mse_loss(self.read_proprio(Ks) , obs["proprio"])
 
-        # L_dyn and L_rep: one distance, with the stop-gradient on opposite sides.
-        # For d_rep, detach K_hats inside the residual skip norm(K_hat + delta_K) too:
-        # otherwise the identity skip sends a gradient into P opposing L_dyn.
-        d_dyn = self.token_dist(K_hats , Ks[: , 1:].detach())        # (B, T - 1): trains P toward C's state
-        K_rep = self.corrector.norm(K_hats.detach() + delta_Ks)      # same value as Ks[: , 1:], skip detached from P
-        d_rep = self.token_dist(K_hats.detach() , K_rep)             # (B, T - 1): prices C's correction
+        # L_dyn and L_rep: one distance between P's prediction and C's noiseless
+        # corrected mean norm(K_hat + delta_K), with the stop-gradient on opposite
+        # sides (matching the analytic Gaussian KL: the KL compares means while the
+        # noisy samples Ks flow forward through P, ProprioReadout, and visual heads).
+        # Detach K_hats inside C's residual skip so L_rep never sends an opposing
+        # skip-connection gradient back into P.
+        K_rep = self.corrector.norm(K_hats.detach() + delta_Ks)      # (B, T - 1, n_K, d_K): C's noiseless mean, skip detached from P
+        d_dyn = self.token_dist(K_hats , K_rep.detach())             # (B, T - 1): trains P toward C's noiseless corrected mean
+        d_rep = self.token_dist(K_hats.detach() , K_rep)             # (B, T - 1): prices C's correction (equal in value to d_dyn)
         L_dyn = d_dyn.clamp(min=w.tau).mean()                        # floor per step, then average, so quiet steps
         L_rep = d_rep.clamp(min=w.tau).mean()                        # do not switch off the gradient of busy ones
 
@@ -393,8 +398,8 @@ class KWMBase(nn.Module):
                                             action=action_roll.flatten(0 , 1))              # (B * n_chunks, rollout_steps, model_action_dim)
             K_roll = K_roll.unflatten(0 , (B , n_chunks))                                   # (B, n_chunks, rollout_steps, n_K, d_K)
 
-            # L_roll_match: imagined states against the closed-loop states at the same steps.
-            K_roll_target = Ks[: , target_index].detach()                                   # (B, n_chunks, rollout_steps, n_K, d_K): detached, so C is not pulled toward P
+            # L_roll_match: imagined states against C's noiseless corrected means at the same steps (frames 1..T-1).
+            K_roll_target = K_rep[: , target_index - 1].detach()                            # (B, n_chunks, rollout_steps, n_K, d_K): detached, so C is not pulled toward P
             d_roll = self.token_dist(K_roll , K_roll_target)                                # (B, n_chunks, rollout_steps)
             L_roll_match = d_roll.clamp(min=w.tau).mean()
 

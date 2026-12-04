@@ -33,12 +33,12 @@ import torch
 from torch import nn
 
 from .blocks import Transformer
-from .norms import make_K_norm
+from .norms import K_noise_sigma , make_K_norm
 from .perception import PerceptionReadout
 
 
 class Corrector(nn.Module):
-    """Deterministic K-WM correction model C: (K̂_{t+1} , O_{t+1}) -> (K_{t+1} , delta_K , z).
+    """K-WM correction model C: (K̂_{t+1} , O_{t+1}) -> (K_{t+1} , delta_K , z).
 
     Args (keyword only, since several consecutive arguments are plain ints):
         d_obs: shared observation token width inside ``PerceptionReadout``.
@@ -56,6 +56,10 @@ class Corrector(nn.Module):
             (``"layernorm" | "rmsnorm" | "sphericalnorm"``, see norms.py).
         hidden_ratio: MLP expansion factor inside ``Transformer`` (default 4.0).
         dropout: MLP dropout rate inside ``Transformer`` (default 0.0).
+        noise_scale: dimensionless train-time Gaussian noise scale added before
+            ``K_norm`` (converted to per-coordinate std via ``sigma``; turns
+            ``L_rep`` into an information price during training, 0 disables,
+            and eval mode is always deterministic).
 
     Shapes:
         K:       (B , n_K , d_K)
@@ -66,9 +70,13 @@ class Corrector(nn.Module):
     def __init__(self , * , d_obs: int , n_glob: int , d_K: int , n_heads_perception: int ,
                  n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int ,
                  depth: int , n_heads_corrector: int , norm: str ,
-                 hidden_ratio: float = 4.0 , dropout: float = 0.0):
+                 hidden_ratio: float = 4.0 , dropout: float = 0.0 , noise_scale: float = 0.0):
         """Build the perception readout, pair/global projections, transformer, zero-init head and K norm."""
         super().__init__()
+        self.d_K = d_K                                                        # kept for deriving noise sigma from noise_scale and norm
+        self.norm_name = norm                                                 # kept for deriving noise sigma from noise_scale and norm
+        self.noise_scale = noise_scale                                        # train-time noise-to-signal ratio before K_norm (0 disables)
+        K_noise_sigma(noise_scale , norm , d_K)                               # validate noise_scale, norm and d_K eagerly at construction
         self.n_glob = n_glob                                                  # kept for splitting K back off after the transformer
 
         # Stage 1 (Look): K̂ queries the observation tokens -> z_obs paired with K̂, plus z_glob.
@@ -96,8 +104,13 @@ class Corrector(nn.Module):
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-        # Stage 3 (Normalize): project K̂ + delta_K back onto K's normalized manifold.
+        # Stage 3 (Normalize): project K̂ + delta_K (+ optional train noise) back onto K's normalized manifold.
         self.norm = make_K_norm(name=norm , d_K=d_K)                          # idempotent per-token norm on K̂ + delta_K
+
+    @property
+    def sigma(self) -> float:
+        """Per-coordinate Gaussian noise std derived from ``noise_scale``, ``norm_name`` and ``d_K``."""
+        return K_noise_sigma(self.noise_scale , self.norm_name , self.d_K)
 
     def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False) -> tuple[torch.Tensor , torch.Tensor , dict[str , torch.Tensor | None]]:
         """Correct predicted knowledge tokens ``K`` using one frame's observation ``obs``.
@@ -109,8 +122,8 @@ class Corrector(nn.Module):
                 attention-entropy diagnostics (slower than fused SDPA).
 
         Returns:
-            K_next: (B , n_K , d_K), normalized corrected knowledge tokens.
-            delta_K: (B , n_K , d_K), pre-norm residual correction (for logging ``||Δ||``).
+            K_next: (B , n_K , d_K), normalized corrected knowledge tokens (noisy in train mode when ``sigma > 0``).
+            delta_K: (B , n_K , d_K), pre-norm residual correction (for noiseless mean losses and logging ``||Δ||``).
             z: ``{"z_obs": (B , n_K , d_K) , "z_glob": (B , n_glob , d_K) , "attn": ...}``
                 for ``L_var`` on perception tokens and attention-entropy diagnostics.
         """
@@ -127,7 +140,10 @@ class Corrector(nn.Module):
         delta_K , _ = x.split([K.shape[1] , self.n_glob] , dim=1)               # keep the n_K knowledge rows, discard the n_glob global rows
         delta_K = self.out_proj(delta_K)                                        # (B , n_K , d_K): starts at 0 before training
 
-        K = self.norm(K + delta_K)                                              # residual update in place, then project back onto K's manifold
+        out = K + delta_K                                                       # pre-norm corrected mean
+        if self.training and self.sigma > 0:                                    # train-time noisy channel: turns L_rep into an information price
+            out = out + self.sigma * torch.randn_like(out)
+        K = self.norm(out)                                                      # project back onto K's normalized manifold
 
         z = {"z_obs": z_obs , "z_glob": z_glob , "attn": attn}                  # exposed for L_var(Z) and readout entropy diagnostics
 

@@ -18,6 +18,7 @@ from kwm.models.kwm_core import (
     CorrectorConfig,
     DinoV2Encoder,
     K_NORMS,
+    K_noise_sigma,
     PerceptionConfig,
     PerceptionReadout,
     Predictor,
@@ -67,6 +68,33 @@ def test_make_k_norm_rejects_unknown_name():
     """Unknown norm names fail loudly with ValueError."""
     with pytest.raises(ValueError, match="norm must be one of"):
         make_K_norm(name="batchnorm", d_K=16)
+
+
+def test_k_noise_sigma_scales_with_norm_and_validates():
+    """K_noise_sigma scales by 1/sqrt(d_K) for sphericalnorm so angular perturbation matches rmsnorm."""
+    d_K = 16
+    assert K_noise_sigma(0.1, "rmsnorm", d_K) == pytest.approx(0.1)
+    assert K_noise_sigma(0.1, "layernorm", d_K) == pytest.approx(0.1)
+    assert K_noise_sigma(0.1, "sphericalnorm", d_K) == pytest.approx(0.1 / math.sqrt(d_K))
+    for name in K_NORMS:
+        assert K_noise_sigma(0.0, name, d_K) == 0.0
+
+    # Same noise_scale + same eps gives the exact same angular perturbation on rmsnorm and sphericalnorm.
+    torch.manual_seed(0)
+    raw = torch.randn(2, 5, d_K)
+    eps = torch.randn_like(raw)
+    k_rms = make_K_norm("rmsnorm", d_K)(raw)
+    k_sph = make_K_norm("sphericalnorm", d_K)(raw)
+    out_rms = make_K_norm("rmsnorm", d_K)(k_rms + K_noise_sigma(0.1, "rmsnorm", d_K) * eps)
+    out_sph = make_K_norm("sphericalnorm", d_K)(k_sph + K_noise_sigma(0.1, "sphericalnorm", d_K) * eps)
+    assert torch.allclose(out_sph, out_rms / math.sqrt(d_K), atol=1e-5)
+
+    with pytest.raises(ValueError, match="noise_scale"):
+        K_noise_sigma(-0.01, "rmsnorm", d_K)
+    with pytest.raises(ValueError, match="d_K"):
+        K_noise_sigma(0.05, "rmsnorm", 0)
+    with pytest.raises(ValueError, match="norm must be one of"):
+        K_noise_sigma(0.05, "batchnorm", d_K)
 
 
 # ---------------------------------------------------------------- predictor
@@ -796,3 +824,92 @@ def test_kwm_patch_loss_handles_batch_size_one_and_rollout_steps_zero():
         model.loss(_random_batch(model, batch=2, frames=1))
     with pytest.raises(ValueError, match="must be > loss.rollout_steps"):
         model.loss(_random_batch(model, batch=2, frames=2))
+
+
+def test_predictor_and_corrector_train_noise_and_eval_determinism():
+    """Predictor and Corrector derive sigma from norms.K_noise_sigma, inject noise only in train() mode, and reject negative noise_scale."""
+    torch.manual_seed(0)
+    d_K = 16
+    pred = Predictor(d_K=d_K, n_A=2, d_a=10, depth=1, n_heads=4, norm="sphericalnorm", noise_scale=0.1)
+    corr = Corrector(
+        d_obs=16, n_glob=2, d_K=d_K, n_heads_perception=4,
+        n_patches=9, d_pos=8, d_viz=12, n_proprio=2, d_proprio=4,
+        depth=1, n_heads_corrector=4, norm="sphericalnorm", noise_scale=0.2,
+    )
+    assert pred.sigma == pytest.approx(0.1 / math.sqrt(d_K))       # scales by 1/sqrt(d_K) under sphericalnorm
+    assert corr.sigma == pytest.approx(0.2 / math.sqrt(d_K))
+
+    # Changing noise_scale dynamically updates the sigma property.
+    pred.noise_scale = 0.0
+    assert pred.sigma == 0.0
+    pred.noise_scale = 0.1
+
+    K = make_K_norm("sphericalnorm", d_K)(torch.randn(2, 6, d_K))
+    a = torch.randn(2, 10)
+    obs = _random_obs()
+
+    # In train() mode with noise_scale > 0, outputs vary across draws while staying on the unit sphere.
+    pred.train()
+    corr.train()
+    p1, p2 = pred(K, a), pred(K, a)
+    c1, d1, _ = corr(K, obs)
+    c2, d2, _ = corr(K, obs)
+    assert not torch.allclose(p1, p2)
+    assert not torch.allclose(c1, c2)
+    assert torch.equal(d1, torch.zeros_like(K)) and torch.equal(d2, torch.zeros_like(K))  # delta_K stays noiseless
+    assert torch.allclose(p1.norm(dim=-1), torch.ones(2, 6), atol=1e-5)                   # stays on K's manifold
+    assert torch.allclose(c1.norm(dim=-1), torch.ones(2, 6), atol=1e-5)
+
+    # In eval() mode, noise is disabled and both modules return exact identity on zero-init out_proj.
+    pred.eval()
+    corr.eval()
+    assert torch.allclose(pred(K, a), K, atol=1e-5)
+    assert torch.allclose(corr(K, obs)[0], K, atol=1e-5)
+
+    # Negative noise_scale fails loudly in both configs and modules.
+    with pytest.raises(ValueError, match="noise_scale"):
+        PredictorConfig(noise_scale=-0.05)
+    with pytest.raises(ValueError, match="noise_scale"):
+        CorrectorConfig(noise_scale=-0.05)
+    with pytest.raises(ValueError, match="noise_scale"):
+        Predictor(d_K=d_K, n_A=2, d_a=10, depth=1, n_heads=4, norm="rmsnorm", noise_scale=-0.1)
+
+
+def test_kwm_patch_train_mode_noise_preserves_mean_distance_and_eval_determinism():
+    """KWMPatch wires separate predictor/corrector noise_scales, keeps d_dyn == d_rep under train noise, and stays deterministic in eval."""
+    model = KWMPatch.from_config({
+        "load_encoder": False, "n_K": 4, "d_K": 16, "K_norm": "sphericalnorm",
+        "init_belief_steps": 2, "n_patches": 9, "visual_dim": 8, "proprio_dim": 4,
+        "perception": {"d_obs": 16, "n_glob": 2, "n_heads": 2, "d_pos": 8, "n_proprio": 2},
+        "predictor": {"n_A": 2, "depth": 1, "n_heads": 2, "noise_scale": 0.1},
+        "corrector": {"depth": 1, "n_heads": 2, "noise_scale": 0.2},
+        "proprio_readout": {"d_prop": 16, "depth": 1, "n_heads": 2},
+        "decoder": {"d_dec": 16, "depth": 1, "n_heads": 2, "d_pos": 8},
+        "loss": {"window_len": 5, "rollout_steps": 2, "n_rec_patches": 4, "tau": 0.0},
+    })
+    assert model.predictor.sigma == pytest.approx(0.1 / math.sqrt(16))
+    assert model.corrector.sigma == pytest.approx(0.2 / math.sqrt(16))
+    torch.nn.init.normal_(model.predictor.out_proj.weight, std=0.1)
+    torch.nn.init.normal_(model.corrector.out_proj.weight, std=0.1)
+
+    batch = _random_batch(model, batch=2, frames=5)
+
+    # In train() mode: d_dyn and d_rep still match exactly (both compare against C's noiseless mean K_rep),
+    # Stage 2 still leaves C untouched, and noisy forward states differ from clean eval forward states.
+    model.train()
+    torch.manual_seed(0)
+    loss_train_1, parts_train = model.loss(batch)
+    assert torch.allclose(parts_train["d_dyn"], parts_train["d_rep"], atol=1e-6)
+    stage2 = parts_train["L_roll_match"] + parts_train["L_roll_rec_viz"] + parts_train["L_roll_prop"]
+    g_stage2_c = torch.autograd.grad(stage2, model.corrector.out_proj.weight, allow_unused=True)[0]
+    assert g_stage2_c is None
+
+    # Noise active in train() mode changes the loss relative to noiseless eval() mode (same patch & K_0 seed).
+    model.eval()
+    torch.manual_seed(0)
+    loss_eval_1, _ = model.loss(batch)
+    torch.manual_seed(0)
+    loss_eval_2, _ = model.loss(batch)
+    assert torch.equal(loss_eval_1, loss_eval_2)                   # eval() is strictly deterministic
+    assert not torch.allclose(loss_train_1, loss_eval_1)           # train() noise actually perturbed the pass
+

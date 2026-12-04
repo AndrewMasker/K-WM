@@ -22,18 +22,18 @@ Implemented in `Corrector` ([`kwm/models/kwm_core/corrector.py`](../../kwm/model
 
 1. **Look:** `PerceptionReadout` (`kwm_core/perception.py`; see [perception.md](perception.md)) returns `z_obs` (one per knowledge token), `z_glob` (`perception.n_glob` global perception tokens), and optional `attn` weights.
 2. **Correct:** Concatenate each `(k̂ⁱ, z_obsⁱ)` pair (`2 * d_K`) and project back to `d_K` via one shared `pair_proj` (preserving permutation equivariance over **K**). Add per-slot learned `glob_emb` to `z_glob`, concatenate `[K_tokens, glob_tokens]`, and run a pre-norm self-attention `Transformer` (`corrector.depth` blocks + final LayerNorm). Split off the `n_K` knowledge rows and project through a zero-initialized `out_proj` (weights and bias 0) to get `delta_K`.
-3. **Normalize:** Return `(norm(K̂ + delta_K), delta_K, {"z_obs", "z_glob", "attn"})` using the idempotent `K_norm` (`kwm_core/norms.py`).
+3. **Noise and normalize:** In `train()` mode when `corrector.noise_scale > 0`, add `sigma * eps` before normalizing (`sigma` is a `@property` computed via `K_noise_sigma` in `kwm_core/norms.py` so the angular noise level matches across `rmsnorm`, `layernorm`, and `sphericalnorm`; `eval()` mode is deterministic). Then apply the idempotent `K_norm` and return `(K_next, delta_K, {"z_obs", "z_glob", "attn"})`.
 
-Because `out_proj` starts at zero and `K_norm` is idempotent, **C** begins as the exact identity on normalized **K̂**. When **P**'s prediction is right, `delta_K` is zero; its size measures the innovation brought in by the observation.
+Because `out_proj` starts at zero and `K_norm` is idempotent, **C** begins as the exact identity on normalized **K̂** in `eval()` mode (or when `noise_scale = 0`). When **P**'s prediction is right, `delta_K` is zero; its size measures the innovation brought in by the observation, and the train-time noise turns `L_rep` into an information price.
 
-`Corrector` currently takes `(K̂, obs)` only (no action input) and applies no noise before normalizing (`σ = 0`). Setting `perception.n_glob = 0` is supported; passing `aₜ` or adding Gaussian noise `σ ε` before `norm` remain variants.
+`Corrector` takes `(K̂, obs)` only (no action input); setting `perception.n_glob = 0` is supported, and passing `aₜ` remains a variant.
 
 ## Training signals
 
 - **Visual grounding:** `L_rec_viz` directly on `K_closed` in `kwm_patch`; `L_obs` on `K_hat_closed` via BPTT from earlier closed-loop steps in planned `kwm_lp`.
 - **Shared proprioception:** `L_prop` directly on `K_closed`.
-- **L_rep:** `max(tau, d(sg(K̂), norm(sg(K̂) + delta_K)))` — prices **C**'s correction so it does not encode unpredictable detail, while detaching **K̂** inside the residual skip so `L_rep` never sends an opposing gradient into **P**.
-- **L_dyn** and Stage 2 open-loop rollout losses do not backpropagate into **C** (`K_closed` is detached on those paths).
+- **L_rep:** `max(tau, d(sg(K̂), norm(sg(K̂) + delta_K)))` — prices **C**'s noiseless mean correction while detaching **K̂** inside the residual skip so `L_rep` never sends an opposing gradient into **P**; the noisy sample `K_next` flows forward into subsequent steps and readouts.
+- **L_dyn** and Stage 2 open-loop rollout losses do not backpropagate into **C** (`K_rep` is detached on those paths).
 - **L_var:** across-batch standard deviation floor on `K_closed` and `z_obs`.
 
 ## Missing observations
@@ -44,6 +44,8 @@ With no observation at a step, **C** is skipped and **P**'s prediction stands: *
 
 ```python
 class Corrector(nn.Module):               # kwm/models/kwm_core/corrector.py
+    @property
+    def sigma(self) -> float: ...         # norm-adjusted Gaussian noise std (K_noise_sigma)
     def forward(self, K: Tensor, obs: dict, return_attn: bool = False) -> tuple[Tensor, Tensor, dict[str, Tensor | None]]:
         """Returns (K_next, delta_K, {"z_obs", "z_glob", "attn"})."""
 ```
@@ -51,4 +53,4 @@ class Corrector(nn.Module):               # kwm/models/kwm_core/corrector.py
 ## Open questions
 
 - **Should C get the action?** It is the only place episode-level properties like friction can be inferred.
-- **Noisy correction (`σ > 0`)?** Adding fixed Gaussian noise before `norm` turns the squared token distance into a scaled KL information price if **C** encodes unpredictable detail in tiny displacements.
+- **Tuning `corrector.noise_scale`:** sweeping `noise_scale` (including `0.0` vs. larger values) to balance information-bottleneck strength against long-term memory retention.
