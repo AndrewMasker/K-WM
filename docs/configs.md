@@ -5,7 +5,8 @@ This guide explains how Hydra, OmegaConf, and Python dataclasses work together i
 The central rule is **single source of truth**: every setting, its type, and its default value are defined once in a Python dataclass—never duplicated in YAML files.
 
 - Top-level, data, env, and suite dataclasses: [`kwm/config/schema.py`](../kwm/config/schema.py)
-- DINO-WM model and CEM planner dataclasses: [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py)
+- DINO-WM model and parity CEM planner dataclasses: [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py)
+- Shared belief CEM planner dataclass (`BeliefCEMConfig`, registered as `planner/belief_cem_schema`): [`kwm/planning/config.py`](../kwm/planning/config.py)
 - Shared K-WM filter dataclasses (`KWMCoreConfig`, `CoreLossConfig`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, `ProprioReadoutConfig`): [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py)
 - Patch-grounded K-WM dataclasses (`KWMPatchConfig`, `DecoderConfig`, `PatchLossConfig`; registered as `kwm_patch_schema`): [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py)
 - YAML entry points and config groups: [`configs/`](../configs/README.md)
@@ -140,7 +141,7 @@ Once Hydra hands `cfg` to `train(cfg)` or `evaluate(cfg)`, the code dispatches o
 | `cfg.model.name` | `build_model()` ([`kwm/registry.py`](../kwm/registry.py)) imports `kwm/models/<name>/` and passes the resolved `cfg.model` dict to its `build(cfg)`, which calls `Model.from_config(...)` |
 | `cfg.data.name` | `build_datasets()` ([`kwm/data/datasets.py`](../kwm/data/datasets.py)) validates `cfg.data` against `PushTDataConfig` and builds `train`/`val` datasets |
 | `cfg.suite.name` | `get_suite()` ([`kwm/registry.py`](../kwm/registry.py)) imports `kwm/suites/<name>.py` (`plan` or `viz`) and returns its `run` |
-| `cfg.planner.name` | Checked by `cem_config()` ([`kwm/suites/common.py`](../kwm/suites/common.py)) before constructing `CEMConfig` |
+| `cfg.planner.name` | Checked by `cem_config()` ([`kwm/suites/common.py`](../kwm/suites/common.py)) to build `CEMConfig` (`dino_wm_cem`) or `BeliefCEMConfig` (`belief_cem`) and validate model compatibility |
 
 When evaluating a previously trained run (`python -m kwm.eval run=runs/...`), [`kwm/eval.py`](../kwm/eval.py) loads `cfg.model` and `cfg.data` from that run's saved `<run>/config.yaml` via `load_run()`. Any `model.*` or `data.*` overrides passed on the command line are intercepted by `run_overrides()` and merged on top of the run's saved config; swapping a whole group (`model=...` or `data=...`) alongside `run=` raises an error.
 

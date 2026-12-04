@@ -19,6 +19,7 @@ Kept free of torch so Hydra schemas load without importing PyTorch or model code
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 from kwm.models.kwm_core.config import CoreLossConfig, KWMCoreConfig
 
@@ -34,6 +35,12 @@ class DecoderConfig:
     hidden_ratio: float = 4.0           # MLP expansion factor inside the decoder's transformer
     dropout: float = 0.0                # dropout for the decoder during training
     viz_target_layernorm: bool = True   # whether to use parameter-free layernorm on the visual targets
+    n_plan_patches: Optional[int] = None  # visual patches scored in goal_cost (None = all n_patches, e.g. 64 for subset ablation)
+
+    def __post_init__(self) -> None:
+        """Reject non-positive planning patch counts at startup."""
+        if self.n_plan_patches is not None and self.n_plan_patches < 1:  # planning must score at least one patch
+            raise ValueError(f"decoder.n_plan_patches must be >= 1 or None; got {self.n_plan_patches}")
 
 
 @dataclass
@@ -66,7 +73,11 @@ class KWMPatchConfig(KWMCoreConfig):
     loss: PatchLossConfig = field(default_factory=PatchLossConfig)
 
     def __post_init__(self) -> None:
-        """Validate inherited core counts plus the visual patch subsampling bound."""
+        """Validate inherited core counts plus the visual patch subsampling bounds."""
         super().__post_init__()
         if self.loss.n_rec_patches > self.n_patches:                   # cannot sample more distinct patches than exist
             raise ValueError(f"loss.n_rec_patches ({self.loss.n_rec_patches}) must be <= n_patches ({self.n_patches})")
+        if self.decoder.n_plan_patches is not None and self.decoder.n_plan_patches > self.n_patches:
+            raise ValueError(
+                f"decoder.n_plan_patches ({self.decoder.n_plan_patches}) must be <= n_patches ({self.n_patches})"
+            )

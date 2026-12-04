@@ -8,8 +8,8 @@ This guide explains how the repository is organized and how its pieces connect e
 
 Right now, the repository has three parts:
 
-- **Working pipeline and DINO-WM baseline (`kwm/`, `kwm/models/dino_wm/`):** A model-agnostic training, evaluation, data, and simulator pipeline, plus a faithful port of the **DINO-WM** baseline on **Push-T** (ported from `gaoyuezhou/dino_wm@0a9492f` so its released checkpoint loads with `strict=True` and reproduces paper numbers).
-- **Shared K-WM core and patch-grounded K-WM (`kwm/models/kwm_core/`, `kwm/models/kwm_patch/`, planner in progress):** The shared predict-correct filter library (`KWMCoreConfig`, `CoreLossConfig`, idempotent K norms, transformer blocks, embeddings, frozen DINOv2 encoder, perception readout **R**, predictor **P**, corrector **C**, standalone `ProprioReadout`, and `KWMBase`) plus the patch-grounded runnable model `KWMPatch` (vision-only decoder **D** and visual patch-decoding losses). It trains through the shared pipeline with `experiment=kwm_patch_pusht`; planner integration (and so `kwm.eval`) is still being wired up.
+- **Working pipeline, shared belief planner, and DINO-WM baseline (`kwm/`, `kwm/planning/`, `kwm/models/dino_wm/`):** A model-agnostic training, evaluation, data, and simulator pipeline, a shared belief-based CEM/MPC planner (`planner=belief_cem`), plus a faithful port of the **DINO-WM** baseline on **Push-T** (ported from `gaoyuezhou/dino_wm@0a9492f` so its released checkpoint loads with `strict=True` and reproduces paper numbers).
+- **Shared K-WM core and patch-grounded K-WM (`kwm/models/kwm_core/`, `kwm/models/kwm_patch/`):** The shared predict-correct filter library (`KWMCoreConfig`, `CoreLossConfig`, idempotent K norms, transformer blocks, embeddings, frozen DINOv2 encoder, perception readout **R**, predictor **P**, corrector **C**, standalone `ProprioReadout`, and `KWMBase`) plus the patch-grounded runnable model `KWMPatch` (vision-only decoder **D**, visual patch-decoding losses, and `PatchGoal`/`encode_goal`/`goal_cost`). It trains through the shared pipeline with `experiment=kwm_patch_pusht` and evaluates through `suite=plan` and `suite=viz` with `planner=belief_cem`.
 - **$L_p$-grounded K-WM (`kwm_lp`) and future stochastic extension (no code yet):** The $L_p$ distribution-matched grounding design (`E`, `H`, RDMReg) lives in [method_overview.md](method_overview.md) and [subsystems/lp_grounding.md](subsystems/lp_grounding.md), and the future stochastic extension (**Q**, **S**, **F**, KL balancing) lives in [stochastic_extension.md](stochastic_extension.md), alongside [subsystems/](subsystems/README.md) and [experiments/](experiments/README.md).
 
 K-WM models are built to plug into this same pipeline without changing the training or evaluation runners.
@@ -50,6 +50,7 @@ configs/eval.yaml + dataclass schemas + CLI overrides    (Hydra composes cfg)
           a. Sample validation start states and action segments (same RNG order as DINO-WM)
           b. Replay those segments in PushTEnv to get start frames and goal frames
           c. Plan action sequences with CEM (open_loop) and/or receding-horizon MPC (mpc)
+             using planner=dino_wm_cem or planner=belief_cem
           d. Execute plans in PushTEnv and score success and state distance
           e. Save .npz episodes (plus .mp4 video and .png summary for viz) to results/<stem>/
      4. Write summary JSON to results/<stem>.json
@@ -63,7 +64,8 @@ The configuration system enforces one rule: **every setting, its type, and its d
 
 1. **Dataclasses are the single source of truth** (kept `torch`-free so Hydra schemas load without importing PyTorch or model code):
    - Top-level train/eval, perf, data, env, and suite schemas live in [`kwm/config/schema.py`](../kwm/config/schema.py): `TrainSchema`, `TrainSettings`, `EvalSchema`, `PerfSettings`, `TrainPerfSettings`, `EvalPerfSettings`, `PushTDataConfig`, `PushTEnvConfig`, `PlanSuiteConfig`, and `VizSuiteConfig`. See [performance.md](performance.md) for all `perf.*` runtime speedups (`kwm/perf.py`).
-   - DINO-WM and its CEM planner schemas live in [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py): `DinoWMConfig` and `CEMConfig`.
+   - DINO-WM and its parity CEM planner schemas live in [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py): `DinoWMConfig` and `CEMConfig`.
+   - Shared belief CEM planner schema lives in [`kwm/planning/config.py`](../kwm/planning/config.py): `BeliefCEMConfig`, registered as `planner/belief_cem_schema` for [`configs/planner/belief_cem.yaml`](../configs/planner/belief_cem.yaml).
    - Shared K-WM filter schemas live in [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py): `KWMCoreConfig`, `CoreLossConfig`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, and `ProprioReadoutConfig`.
    - Patch-grounded K-WM schemas live in [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py): `KWMPatchConfig`, `DecoderConfig`, and `PatchLossConfig`, registered as `kwm_patch_schema` for [`configs/model/kwm_patch.yaml`](../configs/model/kwm_patch.yaml).
 2. **Schema registration:** `register_schemas()` in [`kwm/config/schema.py`](../kwm/config/schema.py) registers every dataclass into Hydra's `ConfigStore`. Both [`kwm/train.py`](../kwm/train.py) and [`kwm/eval.py`](../kwm/eval.py) call it at import time before `@hydra.main` composes the config.
@@ -88,7 +90,7 @@ The configuration system enforces one rule: **every setting, its type, and its d
   - `train_window() -> (frames, frameskip)` — tells the dataset how to cut trajectory windows.
   - `trainable_state_dict()` *(optional)* — excludes frozen pretrained weights (such as DINOv2) from saved checkpoints; `load_model_state()` allows missing keys on load only if they belong to that excluded set.
   - `configure_perf(perf)` *(optional)* — receives `ResolvedPerf` from [`kwm/perf.py`](../kwm/perf.py) to switch attention kernels, toggle fused optimizers, and compile hot dynamics submodules in-place.
-- **Step-by-step world-model interface:** `init_belief`, `predict`, `correct`, and `decode` implement the predict/correct belief loop described in [method_overview.md](method_overview.md).
+- **Step-by-step world-model and belief-planning interface:** `init_belief`, `predict`, `correct`, `decode`, `encode_goal`, and `goal_cost` implement the predict/correct belief loop and shared belief CEM planning described in [method_overview.md](method_overview.md) and [subsystems/planning.md](subsystems/planning.md).
 
 ---
 
@@ -100,15 +102,19 @@ The configuration system enforces one rule: **every setting, its type, and its d
 - [`kwm/data/cache.py`](../kwm/data/cache.py) precomputes frozen DINOv2 patch tokens into per-episode float16 `.npy` files so training can skip running the vision encoder (`data.use_cache=true model.load_encoder=false`).
 - [`kwm/download.py`](../kwm/download.py) uses only the Python standard library to query OSF's JSON API and download/extract DINO-WM's Push-T dataset and released checkpoint.
 
+### Shared belief planner (`kwm/planning/`)
+- [`config.py`](../kwm/planning/config.py) (`BeliefCEMConfig`): `torch`-free planner settings (`planner=belief_cem`), defaulting to DINO-WM's Push-T search budget.
+- [`belief_cem.py`](../kwm/planning/belief_cem.py): `Belief`, `Goal`, `BeliefModel`, and `BeliefPlanningEnv` protocols, `plan_belief_cem` (batched CEM over `model.predict` and `model.goal_cost`), and `plan_belief_mpc` (receding-horizon MPC updating the belief through `predict` + `correct` at every executed chunk).
+
 ### DINO-WM baseline (`kwm/models/dino_wm/`)
 Detailed equations and design comparison live in [subsystems/dino_wm_baseline.md](subsystems/dino_wm_baseline.md); settings and defaults live in [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py).
 - [`encoder.py`](../kwm/models/dino_wm/encoder.py) (`DinoV2Encoder`): frozen DINOv2 ViT-S/14 via `torch.hub`. Resizes incoming frames from `img_size` down to `(img_size // 16) * 14` before DINOv2 to match DINO-WM's patch grid, and overrides `.train()` so it always stays in eval mode.
 - [`embeddings.py`](../kwm/models/dino_wm/embeddings.py) (`ProprioceptiveEmbedding`): `Conv1d` with `kernel_size=1` (a per-step linear layer whose `patch_embed` weight shape matches the released checkpoint) for action chunks and proprioception.
 - [`predictor.py`](../kwm/models/dino_wm/predictor.py) (`ViTPredictor`): frame-causal Transformer over flattened `(frames * n_patches)` tokens (`[visual | proprio_emb | action_emb]`), with bidirectional attention within each frame, causal attention across frames, and optional `F.scaled_dot_product_attention`.
-- [`model.py`](../kwm/models/dino_wm/model.py) (`DinoWM`): wraps encoder, embeddings, and predictor; implements teacher-forced MSE `loss`, autoregressive `rollout`, the `init_belief`/`predict`/`correct`/`decode` interface, and `load_released_checkpoint` (which uses a custom unpickler with `_StandIn` shells to extract state dicts from DINO-WM's pickled modules without requiring the original repository on `sys.path`).
-- [`planning.py`](../kwm/models/dino_wm/planning.py): DINO-WM's `plan_cem` (Cross-Entropy Method in normalized action space minimizing final-frame feature MSE) and `plan_mpc` (receding-horizon MPC restarting from the latest single observation, with sticky success).
+- [`model.py`](../kwm/models/dino_wm/model.py) (`DinoWM`): wraps encoder, embeddings, and predictor; implements teacher-forced MSE `loss`, autoregressive `rollout`, the `init_belief`/`predict`/`correct`/`decode`/`encode_goal`/`goal_cost` belief adapter, and `load_released_checkpoint` (which uses a custom unpickler with `_StandIn` shells to extract state dicts from DINO-WM's pickled modules without requiring the original repository on `sys.path`).
+- [`planning.py`](../kwm/models/dino_wm/planning.py): DINO-WM's paper-parity `plan_cem` (Cross-Entropy Method in normalized action space minimizing final-frame feature MSE) and `plan_mpc` (receding-horizon MPC restarting from the latest single observation, with sticky success).
 
-### Shared K-WM core and K-WM-Patch (`kwm/models/kwm_core/`, `kwm/models/kwm_patch/`, planner in progress)
+### Shared K-WM core and K-WM-Patch (`kwm/models/kwm_core/`, `kwm/models/kwm_patch/`)
 Method details live in [method_overview.md](method_overview.md); settings and defaults live in [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py) and [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py).
 - **Shared library (`kwm/models/kwm_core/`, no `build()`):**
   - [`norms.py`](../kwm/models/kwm_core/norms.py) (`make_K_norm`, `SphericalNorm`): idempotent, parameter-free per-token normalizations (`rmsnorm`, `layernorm`, `sphericalnorm`) applied after P and C.
@@ -121,15 +127,15 @@ Method details live in [method_overview.md](method_overview.md); settings and de
   - [`base.py`](../kwm/models/kwm_core/base.py) (`KWMBase`, `KWMBelief`, `FilterRollout`): wires the shared filter submodules, `from_config`, `configure_perf`, the `init_belief`/`predict`/`correct`/`open_loop_rollout` interface, `_run_filter_losses`, and the training hooks (`configure_optimizers`, `train_window`, `trainable_state_dict`).
 - **Patch-grounded model (`kwm/models/kwm_patch/`):**
   - [`decoder.py`](../kwm/models/kwm_patch/decoder.py) (`Decoder`): vision-only cross-attention trunk (no self-attention among queries) decoding visual patches (with optional 1D/2D `patch_idx` subsampling) into `visual_dim`.
-  - [`model.py`](../kwm/models/kwm_patch/model.py) (`KWMPatch`): subclasses `KWMBase`, attaches `Decoder`, combines `Decoder` and `ProprioReadout` in `decode`, and adds `L_rec_viz` and `L_roll_rec_viz` on top of `_run_filter_losses`. Planner hooks are still in progress.
+  - [`model.py`](../kwm/models/kwm_patch/model.py) (`KWMPatch`, `PatchGoal`): subclasses `KWMBase`, attaches `Decoder`, combines `Decoder` and `ProprioReadout` in `decode`, implements `encode_goal`/`goal_cost` (with optional `decoder.n_plan_patches` subsampling), and adds `L_rec_viz` and `L_roll_rec_viz` on top of `_run_filter_losses`.
 
 ### Push-T simulator (`kwm/envs/`)
 - [`kwm/envs/pusht.py`](../kwm/envs/pusht.py) (`PushTEnv`): exact PyMunk + Pygame port of DINO-WM's Push-T world (512 × 512 board, 7-D state `[agent x, agent y, T x, T y, T angle, agent vx, agent vy]`, relative PD controller, rendered RGB frames, and DINO-WM's `eval_state` success test).
 - [`kwm/envs/base.py`](../kwm/envs/base.py): `BatchEnv` protocol, `SerialBatchEnv` (steps a batch of independent boards in-process and stacks results along axis 0), and `make_env()`.
 
 ### Evaluation suites, saved episodes, runs, and progress (`kwm/suites/`, `kwm/runs.py`, `kwm/progress.py`)
-- [`kwm/suites/plan.py`](../kwm/suites/plan.py): `suite=plan`, reproducing DINO-WM's Push-T planning protocol (`open_loop` and `mpc`).
-- [`kwm/suites/common.py`](../kwm/suites/common.py): the helpers both suites share, including `ReplayFromStart` (replays all executed actions from `init_states` on every step, matching DINO-WM's evaluator) and the boundary unit helpers `model_obs` and `denormalize_actions`.
+- [`kwm/suites/plan.py`](../kwm/suites/plan.py): `suite=plan`, running Push-T planning (`open_loop` and `mpc`) with either `planner=dino_wm_cem` or `planner=belief_cem`.
+- [`kwm/suites/common.py`](../kwm/suites/common.py): the helpers both suites share, including `ReplayFromStart` (`execute` for DINO-WM's stateless MPC and `execute_steps` for belief MPC), planner dispatch (`cem_config` / `run_mode`), and the boundary unit helpers `model_obs`, `model_obs_seq`, and `denormalize_actions`.
 - [`kwm/suites/viz.py`](../kwm/suites/viz.py): `suite=viz`, reusing the plan suite's goal sampling and execution for a single `goal_index` and writing side-by-side `.mp4` videos and `.png` summaries.
 - [`kwm/suites/episodes.py`](../kwm/suites/episodes.py): writes and loads compact `.npz` episode files (states, actions, CEM plans, env settings) and deterministically replays them in `PushTEnv`.
 - [`kwm/runs.py`](../kwm/runs.py): manages `runs/<name>/<timestamp>/` (`config.yaml`, `metrics.jsonl`, atomic `checkpoints/last.pt` and `epoch_N.pt`) and `load_run()`.

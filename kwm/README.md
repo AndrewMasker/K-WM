@@ -21,5 +21,6 @@ Main Python package holding the model-agnostic training and evaluation pipeline,
 | [config/](config/README.md) | `torch`-free Hydra config schemas and `register_schemas()` |
 | [data/](data/README.md) | Push-T normalization stats, pure-PyTorch image preprocessing, trajectory/window datasets, and offline token caching |
 | [envs/](envs/README.md) | `BatchEnv` interface, `SerialBatchEnv`, and the Push-T simulator |
-| [models/](models/README.md) | World model implementations (currently the DINO-WM baseline) |
+| [models/](models/README.md) | World model implementations (`dino_wm`, `kwm_core`, `kwm_patch`) |
+| [planning/](planning/README.md) | Model-agnostic belief CEM planner and predict/correct MPC (`planner=belief_cem`) |
 | [suites/](suites/README.md) | Evaluation suites (`plan`, `viz`) and saved-episode serialization/replay |

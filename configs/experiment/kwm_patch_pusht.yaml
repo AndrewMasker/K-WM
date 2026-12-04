@@ -2,7 +2,8 @@
 # Patch-decoding K-WM on Push-T: swaps the model group to kwm_patch and names the run.
 #   python -m kwm.train experiment=kwm_patch_pusht                                 # train from videos (runs DINOv2)
 #   python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false   # from cached tokens
-# Training only for now: kwm.eval has no planner for kwm_patch yet.
+#   python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem model.load_encoder=true # plan suite
+#   python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem model.load_encoder=true
 defaults:
   - override /model: kwm_patch
 name: kwm_patch_pusht

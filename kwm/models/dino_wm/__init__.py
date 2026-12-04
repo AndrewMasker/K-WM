@@ -18,13 +18,14 @@ a state, the framework contract, and the belief-planning adapter), then
 planning.py (how DINO-WM itself plans).
 """
 
-from .model import DinoWM, DinoWMBelief, DinoWMConfig, build, load_released_checkpoint
+from .model import DinoWM, DinoWMBelief, DinoWMConfig, DinoWMGoal, build, load_released_checkpoint
 from .planning import CEMConfig, objective_last, plan_cem, plan_mpc
 
 __all__ = [
     "DinoWM",
     "DinoWMBelief",
     "DinoWMConfig",
+    "DinoWMGoal",
     "load_released_checkpoint",
     "CEMConfig",
     "objective_last",

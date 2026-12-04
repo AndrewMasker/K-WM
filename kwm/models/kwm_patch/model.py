@@ -22,6 +22,7 @@ patch-decoding terms on top of the returned ``FilterRollout``:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 import torch
@@ -34,14 +35,48 @@ from .config import KWMPatchConfig
 from .decoder import Decoder
 
 
+@dataclass
+class PatchGoal:
+    """Encoded planning goal for K-WM-Patch: target visual patches and normalized proprio.
+
+    visual: (b, n_vis, visual_dim) in ``visual_target`` space.
+    proprio: (b, proprio_dim) in z-scored model units.
+    patch_idx: optional 1D ``(n_vis,)`` shared patch indices when
+        ``decoder.n_plan_patches`` subsamples the grid, else ``None`` (all
+        ``n_patches``).
+    """
+
+    visual: torch.Tensor
+    proprio: torch.Tensor
+    patch_idx: torch.Tensor | None = None
+
+    def expand_one(self , index: int , n: int) -> "PatchGoal":
+        """Take goal ``index`` and repeat it ``n`` times as a zero-copy view (for CEM candidates)."""
+        return PatchGoal(
+            visual=self.visual[index : index + 1].expand(n , -1 , -1) ,
+            proprio=self.proprio[index : index + 1].expand(n , -1) ,
+            patch_idx=self.patch_idx ,
+        )
+
+    def select(self , indices: torch.Tensor) -> "PatchGoal":
+        """Gather goals by 1D integer tensor ``indices`` (for multi-goal CEM batching)."""
+        return PatchGoal(
+            visual=self.visual[indices] ,
+            proprio=self.proprio[indices] ,
+            patch_idx=self.patch_idx ,
+        )
+
+
 class KWMPatch(KWMBase):
     """K-WM-Patch: shared K-WM filter (``KWMBase``) + vision-only patch decoder D.
 
     Step-by-step interface (the method overview's predict/correct loop):
-        init_belief(obs)          K_0 from the first frame: random draws refined by C (inherited)
-        predict(belief, action)   P: imagine one model step (frameskip env steps) (inherited)
-        correct(belief, obs)      C: correct the prediction with the observation that followed (inherited)
-        decode(belief)            D + proprio_readout: visual tokens and proprio from K
+        init_belief(obs)              K_0 from the first frame: random draws refined by C (inherited)
+        predict(belief, action)       P: imagine one model step (frameskip env steps) (inherited)
+        correct(belief, obs)          C: correct the prediction with the observation that followed (inherited)
+        decode(belief)                D + proprio_readout: visual tokens and proprio from K
+        encode_goal(obs)              map a goal frame into PatchGoal (visual_target + proprio)
+        goal_cost(belief, goal, ...)  terminal MSE on D(K) + alpha * ProprioReadout(K)
 
     Training contract (called by kwm/train.py and kwm/runs.py):
         loss(batch)               core filter losses + visual patch-decoding losses
@@ -116,6 +151,43 @@ class KWMPatch(KWMBase):
             "visual"  : self.decoder(K=belief.K , patch_idx=patch_idx) ,
             "proprio" : self.proprio_readout(K=belief.K) ,
         }
+
+    # ------------------------------------------------------------- planning
+    def encode_goal(self , obs: Mapping[str, torch.Tensor] ,
+                    generator: torch.Generator | None = None) -> PatchGoal:
+        """Goal frame (b, 1, ...) -> ``PatchGoal`` in ``visual_target`` and normalized proprio space.
+
+        When ``decoder.n_plan_patches`` is set, samples one shared 1D subset of
+        distinct patches so ``goal_cost`` decodes only those patches across all
+        candidates and replans. Otherwise keeps all ``n_patches`` (DINO-WM parity).
+        """
+        obs_t = self._encode_single_obs(obs)                                          # visual (b, P, D_v), proprio (b, D_p)
+        n_plan = self.cfg.decoder.n_plan_patches
+        if n_plan is None:                                                            # full grid: DINO-WM parity
+            patch_idx = None
+            visual = self.visual_target(obs_t["visual"])                              # (b, n_patches, visual_dim)
+        else:                                                                         # shared 1D subset of patches
+            gen_dev = generator.device if generator is not None else obs_t["visual"].device
+            patch_idx = torch.randperm(self.cfg.n_patches , generator=generator , device=gen_dev)[:n_plan]
+            patch_idx = patch_idx.to(obs_t["visual"].device)                          # (n_plan,)
+            visual = self.visual_target(obs_t["visual"][: , patch_idx])               # (b, n_plan, visual_dim)
+        return PatchGoal(visual=visual , proprio=obs_t["proprio"] , patch_idx=patch_idx)
+
+    def goal_cost(self , belief: KWMBelief , goal: PatchGoal , alpha: float = 1.0) -> torch.Tensor:
+        """Terminal planning cost per candidate, shape (b,): visual patch MSE + ``alpha`` * proprio MSE.
+
+        Visual predictions come from ``D(K, goal.patch_idx)`` in ``visual_target``
+        space; proprio predictions come from ``proprio_readout(K)`` (skipped when
+        ``alpha == 0`` for vision-only planning). Computed in float32 so bf16
+        autocast never rounds away close elite differences.
+        """
+        pred_visual = self.decoder(K=belief.K , patch_idx=goal.patch_idx)             # (b, n_vis, visual_dim)
+        loss_visual = ((pred_visual.float() - goal.visual.float()) ** 2).mean(dim=(1 , 2))  # (b,)
+        if alpha == 0.0:                                                              # vision-only ablation: skip ProprioReadout
+            return loss_visual
+        pred_proprio = self.proprio_readout(K=belief.K)                               # (b, proprio_dim)
+        loss_proprio = ((pred_proprio.float() - goal.proprio.float()) ** 2).mean(dim=1)  # (b,)
+        return loss_visual + alpha * loss_proprio
 
     def decode_random_patches(self , K: torch.Tensor , visual: torch.Tensor) -> tuple[torch.Tensor , torch.Tensor]:
         """Decode a random subset of visual patches from every state, and gather the matching real tokens.
