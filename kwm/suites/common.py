@@ -178,6 +178,7 @@ class GoalSet:
 
     env: BatchEnv            # one board per goal
     seeds: list[int]         # per-episode env seeds, (B,)
+    goal_indices: list[int]  # canonical plan-suite indices kept, (B,) (for per-goal RNG seeding)
     init_states: np.ndarray  # (B, 7) start states, board units
     goal_states: np.ndarray  # (B, 7) what the success test compares against
     goal_actions: np.ndarray # (B, 25, 2) env units: the dataset actions from start to goal
@@ -222,7 +223,7 @@ def setup_goals(cfg, model, device: torch.device, n: int, keep: Sequence[int] | 
     goal_actions = denormalize_actions(data_actions.reshape(b, goal_h, -1), frameskip)
     with stage(f"{tag} replaying {b} goal segment(s) of {goal_actions.shape[1]} env steps in the simulator"):
         obs, states = env.rollout(seeds, init_states, goal_actions)
-    return GoalSet(env=env, seeds=seeds, init_states=init_states, goal_states=states[:, -1],
+    return GoalSet(env=env, seeds=seeds, goal_indices=keep, init_states=init_states, goal_states=states[:, -1],
                    goal_actions=goal_actions, obs=obs,
                    obs_0=model_obs({k: v[:, 0] for k, v in obs.items()}, device),    # first frame: where planning starts
                    obs_g=model_obs({k: v[:, -1] for k, v in obs.items()}, device))   # last frame: the goal image
@@ -250,16 +251,39 @@ def cem_config(p, model=None) -> CEMConfig | BeliefCEMConfig:
     raise ValueError(f"unknown planner {p.name!r}; expected 'dino_wm_cem' or 'belief_cem'")
 
 
+def _belief_generators(seed: int, goal_indices: Sequence[int],
+                       device: torch.device) -> tuple[list[torch.Generator], torch.Generator, list[torch.Generator]]:
+    """Build deterministic, domain-separated generators for ``init_belief``, ``encode_goal``, and per-goal CEM.
+
+    Keying on ``(suite.seed, goal_index)`` guarantees that goal ``i`` gets the
+    exact same ``K_0``, ``patch_idx`` (if subsampled), and CEM noise draws
+    whether run alone in ``suite=viz`` or inside a 50-goal ``suite=plan``, and
+    whether ``open_loop`` and ``mpc`` are run together or separately. Goal 0's
+    CEM seed equals ``seed`` directly so ``belief_cem`` and ``dino_wm_cem``
+    match on single-goal ``viz`` runs with default ``goal_index=0``.
+    """
+    from kwm.train import derive_seed                       # local import avoids a module-level cycle with train.py
+
+    init_gens = [torch.Generator(device=device).manual_seed(derive_seed(seed, "init_belief", gi)) for gi in goal_indices]
+    goal_gen = torch.Generator(device=device).manual_seed(derive_seed(seed, "encode_goal"))
+    cem_gens = [
+        torch.Generator(device=device).manual_seed(seed if gi == 0 else derive_seed(seed, "cem", gi))
+        for gi in goal_indices
+    ]
+    return init_gens, goal_gen, cem_gens
+
+
 def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig,
              device: torch.device) -> tuple[ReplayFromStart, dict[str, Any]]:
     """Step 3 for one mode ("open_loop" or "mpc"): plan, execute, score.
 
     Dispatches to ``kwm.planning.belief_cem`` for ``planner=belief_cem`` or
     ``kwm.models.dino_wm.planning`` for ``planner=dino_wm_cem``. Each call gets
-    a fresh ReplayFromStart, so every mode starts from the same states. Returns
-    the runner (its ``last_obs`` holds every frame executed) and the per-goal
-    metrics {"success", "state_dist"}, plus "replans" and "replans_to_success"
-    for MPC.
+    a fresh ReplayFromStart and fresh seeded RNG generators, so every mode
+    starts from identical states and reproducible noise regardless of whether
+    another mode ran before it. Returns the runner (its ``last_obs`` holds every
+    frame executed) and the per-goal metrics {"success", "state_dist"}, plus
+    "replans" and "replans_to_success" for MPC.
     """
     s = cfg.suite
     if mode not in ("open_loop", "mpc"):
@@ -275,14 +299,18 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig
         + (f", up to {s.max_replans} replans" if mode == "mpc" and s.max_replans else "")
         + (", stopping early when the simulator says all goals are solved" if early else ""))
     use_belief = isinstance(cem, BeliefCEMConfig)
+    # Match the model's device so torch.Generator lives on the same device as torch.randn(..., device=device).
+    model_device = next(model.parameters()).device
     if mode == "open_loop":
         if use_belief:
-            belief_0 = model.init_belief(g.obs_0)
-            goal = model.encode_goal(g.obs_g)
-            mu, _ = plan_belief_cem(model, belief_0, goal, cem, early_stop=early, progress=report,
+            init_gens, goal_gen, cem_gens = _belief_generators(s.seed, g.goal_indices, model_device)
+            belief_0 = model.init_belief(g.obs_0, generator=init_gens)
+            goal = model.encode_goal(g.obs_g, generator=goal_gen)
+            mu, _ = plan_belief_cem(model, belief_0, goal, cem, generator=cem_gens, early_stop=early, progress=report,
                                     rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
         else:
-            mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early, progress=report,
+            dino_gen = torch.Generator(device=model_device).manual_seed(s.seed)
+            mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, generator=dino_gen, early_stop=early, progress=report,
                              rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
         report.close()
         runner.execute(mu)                                  # run all 25 env steps of it
@@ -290,10 +318,17 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig
         m = g.env.eval_state(g.goal_states, runner.cur_states)
         m["plans"] = mu.detach().float().cpu().numpy()[None]  # (1, B, 5, 10): the one plan, for the saved episodes
     else:                                                   # mpc: replan after executing chunks_per_replan chunks
-        mpc_fn = plan_belief_mpc if use_belief else plan_mpc
-        out = mpc_fn(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
-                     max_replans=s.max_replans, early_stop=early, progress=report,
-                     rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
+        if use_belief:
+            init_gens, goal_gen, cem_gens = _belief_generators(s.seed, g.goal_indices, model_device)
+            out = plan_belief_mpc(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
+                                  max_replans=s.max_replans, generator=cem_gens, init_generator=init_gens,
+                                  goal_generator=goal_gen, early_stop=early, progress=report,
+                                  rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
+        else:
+            dino_gen = torch.Generator(device=model_device).manual_seed(s.seed)
+            out = plan_mpc(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
+                           max_replans=s.max_replans, generator=dino_gen, early_stop=early, progress=report,
+                           rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
         report.close()
         m = g.env.eval_state(g.goal_states, runner.cur_states)  # distances at the final state
         m["success"] = out["success"]                       # sticky: success at any replan counts

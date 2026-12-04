@@ -29,7 +29,7 @@ DINO-WM and K-WM evaluations share the exact same suites and protocols.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 import torch
@@ -80,7 +80,8 @@ class BeliefModel(Protocol):
         """Model parameters (used to locate the device)."""
         ...
 
-    def init_belief(self, obs: Mapping[str, torch.Tensor], generator: torch.Generator | None = None) -> Belief:
+    def init_belief(self, obs: Mapping[str, torch.Tensor],
+                    generator: torch.Generator | Sequence[torch.Generator] | None = None) -> Belief:
         """First frame (B, 1, ...) -> initial belief for B episodes."""
         ...
 
@@ -137,6 +138,19 @@ def _rollout_belief(model: BeliefModel, belief: Belief, actions: torch.Tensor) -
     for j in range(actions.shape[1]):                        # step P once per horizon chunk; keep only the latest belief
         belief = model.predict(belief, actions[:, j])
     return belief
+
+
+def _resolve_generators(
+    generator: torch.Generator | Sequence[torch.Generator] | None,
+    n_evals: int,
+) -> list[torch.Generator | None]:
+    """Turn a single generator, a per-goal sequence, or None into a length-``n_evals`` list."""
+    if generator is None or isinstance(generator, torch.Generator):
+        return [generator] * n_evals                         # shared RNG stream across goals in order 0..B-1
+    gens = list(generator)
+    if len(gens) != n_evals:                                 # fail loudly on mismatched per-goal count
+        raise ValueError(f"expected {n_evals} generators for {n_evals} goals, got {len(gens)}")
+    return gens
 
 
 def _score(
@@ -219,7 +233,7 @@ def plan_belief_cem(
     goal: Goal,
     cfg: BeliefCEMConfig | None = None,
     init_actions: torch.Tensor | None = None,
-    generator: torch.Generator | None = None,
+    generator: torch.Generator | Sequence[torch.Generator] | None = None,
     early_stop: Callable[[torch.Tensor], bool] | None = None,
     progress: Callable[[dict], None] | None = None,
     rollout_batch_size: int | None = None,
@@ -235,8 +249,8 @@ def plan_belief_cem(
         cfg: CEM hyperparameters; defaults to ``BeliefCEMConfig()``.
         init_actions: optional (B, t, A) with t <= horizon to warm-start the mean
             (MPC passes the unexecuted remainder of the previous plan).
-        generator: optional ``torch.Generator`` on the model's device for repeatable
-            action samples.
+        generator: optional ``torch.Generator`` or per-goal sequence of B
+            generators on the model's device for repeatable action samples.
         early_stop: optional callback called with the current means (B, horizon, A)
             after each iteration; returning True stops CEM early.
         progress: optional callback matching ``PlanReporter`` (kwm/suites/common.py).
@@ -255,6 +269,7 @@ def plan_belief_cem(
     n_evals = len(belief)                                    # B, number of belief/goal pairs
     if n_evals < 1:
         raise ValueError(f"belief batch size must be >= 1, got {n_evals}")
+    gens = _resolve_generators(generator, n_evals)           # per-goal RNG streams (or one shared stream)
     with torch.inference_mode():                             # skips autograd and version/view tracking during search
         model.eval()                                         # deterministic dynamics and readouts (no dropout or train noise)
         device = next(model.parameters()).device             # run search wherever the model lives
@@ -281,8 +296,8 @@ def plan_belief_cem(
                 # Draw per-goal noise in the exact same order as the sequential loop so
                 # batch_goals=True and batch_goals=False evaluate identical candidates.
                 noise = torch.stack([
-                    torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
-                    for _ in range(n_evals)
+                    torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=gens[i])
+                    for i in range(n_evals)
                 ])                                           # (B, N, horizon, A)
                 actions = noise * sigma[:, None] + mu[:, None]  # (B, N, horizon, A)
                 actions[:, 0] = mu                           # candidate 0 of every goal is its current mean
@@ -304,7 +319,7 @@ def plan_belief_cem(
             else:
                 best = []                                    # best cost of each goal this iteration
                 for i in range(n_evals):
-                    noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=generator)
+                    noise = torch.randn(cfg.num_samples, cfg.horizon, a_dim, device=device, generator=gens[i])
                     action = noise * sigma[i] + mu[i]        # (N, horizon, A)
                     action[0] = mu[i]                        # keep current mean among candidates
                     cost = _score(model, belief, goal, i, action, cfg.alpha, rollout_batch_size)
@@ -336,7 +351,9 @@ def plan_belief_mpc(
     cfg: BeliefCEMConfig | None = None,
     n_taken_actions: int = 5,
     max_replans: int | None = None,
-    generator: torch.Generator | None = None,
+    generator: torch.Generator | Sequence[torch.Generator] | None = None,
+    init_generator: torch.Generator | Sequence[torch.Generator] | None = None,
+    goal_generator: torch.Generator | None = None,
     early_stop: Callable[[torch.Tensor], bool] | None = None,
     progress: Callable[[dict], None] | None = None,
     rollout_batch_size: int | None = None,
@@ -350,6 +367,10 @@ def plan_belief_mpc(
     ``predict`` + ``correct`` for every executed chunk and its resulting
     observation, and warm-starts the next replan from the unexecuted tail.
 
+    Pass separate ``init_generator`` / ``goal_generator`` / ``generator``
+    (or per-goal sequences) so ``init_belief``, ``encode_goal``, and CEM action
+    sampling each have independent, batch-size-invariant RNG streams.
+
     Success is sticky: an episode counts as solved if it met the test after any
     replan, and receives normalized zero env actions on subsequent replans.
 
@@ -361,8 +382,10 @@ def plan_belief_mpc(
     if n_taken_actions < 1 or n_taken_actions > cfg.horizon:
         raise ValueError(f"n_taken_actions must be in [1, horizon={cfg.horizon}], got {n_taken_actions}")
     model.eval()                                             # deterministic init_belief, predict, and correct
-    belief = model.init_belief(obs_0, generator=generator)   # K_0 (or frame 0 for DinoWM)
-    goal = model.encode_goal(obs_goal, generator=generator)  # encoded once for all replans
+    init_gen = generator if init_generator is None else init_generator
+    goal_gen = (generator if isinstance(generator, torch.Generator) else None) if goal_generator is None else goal_generator
+    belief = model.init_belief(obs_0, generator=init_gen)    # K_0 (or frame 0 for DinoWM)
+    goal = model.encode_goal(obs_goal, generator=goal_gen)   # encoded once for all replans
     n_evals = len(belief)                                    # B, number of episodes
     is_success = np.zeros(n_evals, dtype=bool)
     replans_to_success = np.full(n_evals, np.inf)            # inf = not solved yet

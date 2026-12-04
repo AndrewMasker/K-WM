@@ -88,7 +88,8 @@ class Predictor(nn.Module):
         """Per-coordinate Gaussian noise std derived from ``noise_scale``, ``norm_name`` and ``d_K``."""
         return K_noise_sigma(self.noise_scale , self.norm_name , self.d_K)
 
-    def forward(self , K: torch.Tensor , a: torch.Tensor) -> torch.Tensor:
+    def forward(self , K: torch.Tensor , a: torch.Tensor ,
+                generator: torch.Generator | None = None) -> torch.Tensor:
         """Roll knowledge tokens ``K`` forward one step under action ``a``: (B , n_K , d_K) , (B , d_a) -> (B , n_K , d_K)."""
         if K.ndim != 3:                                              # fail loudly on missing batch or token axis
             raise ValueError(f"expected 3D K (B, n_K, d_K), got shape {tuple(K.shape)}")
@@ -99,5 +100,6 @@ class Predictor(nn.Module):
         delta_K = self.out_proj(delta_K)                             # (B , n_K , d_K): starts at 0 before training
         out = K + delta_K                                            # pre-norm residual update in place
         if self.training and self.sigma > 0:                         # train-time noisy channel before projecting onto K's manifold
-            out = out + self.sigma * torch.randn_like(out)
+            noise = torch.randn(out.shape , device=out.device , dtype=out.dtype , generator=generator)
+            out = out + self.sigma * noise
         return self.norm(out)                                        # project back onto K's normalized manifold

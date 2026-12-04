@@ -412,3 +412,65 @@ def test_belief_mpc_rejects_bad_n_taken_and_wrong_env_frames():
 
     with pytest.raises(ValueError, match="execute_steps returned 1 frames for 2"):
         plan_belief_mpc(model, _BadEnv(), obs, obs, cfg, n_taken_actions=2, max_replans=1)
+
+
+# ----------------------------------------------------------- reproducibility
+
+
+def test_per_goal_generators_make_init_belief_and_cem_batch_size_invariant():
+    """Per-goal generator lists give identical K_0 and CEM plans whether run as B=3 or B=1."""
+    model = _tiny_kwm_patch(seed=12, n_plan_patches=5)
+    obs_0 = _random_obs(model, b=3, t=1, seed=41)
+    obs_g = _random_obs(model, b=3, t=1, seed=42)
+    cfg = BeliefCEMConfig(horizon=3, num_samples=10, topk=3, opt_steps=3)
+
+    init_gens = [torch.Generator().manual_seed(100 + i) for i in range(3)]
+    cem_gens = [torch.Generator().manual_seed(200 + i) for i in range(3)]
+    belief_all = model.init_belief(obs_0, generator=init_gens)
+    goal_all = model.encode_goal(obs_g, generator=torch.Generator().manual_seed(300))
+    mu_all, _ = plan_belief_cem(model, belief_all, goal_all, cfg, generator=cem_gens, batch_goals=True)
+
+    # Running goal 2 alone (B=1) with goal 2's generators matches index 2 of the batched run.
+    obs_0_2 = {k: v[2:3] for k, v in obs_0.items()}
+    obs_g_2 = {k: v[2:3] for k, v in obs_g.items()}
+    belief_2 = model.init_belief(obs_0_2, generator=[torch.Generator().manual_seed(102)])
+    goal_2 = model.encode_goal(obs_g_2, generator=torch.Generator().manual_seed(300))
+    mu_2, _ = plan_belief_cem(model, belief_2, goal_2, cfg,
+                              generator=[torch.Generator().manual_seed(202)], batch_goals=False)
+
+    assert torch.allclose(belief_2.K[0], belief_all.K[2], atol=1e-5)
+    assert torch.allclose(mu_2[0], mu_all[2], atol=1e-5)
+
+    # Mismatched generator sequence length fails loudly.
+    with pytest.raises(ValueError, match="expected 3 generators"):
+        model.init_belief(obs_0, generator=[torch.Generator().manual_seed(1)])
+    with pytest.raises(ValueError, match="expected 3 generators"):
+        plan_belief_cem(model, belief_all, goal_all, cfg, generator=[torch.Generator().manual_seed(1)])
+
+
+def test_predictor_corrector_and_decode_random_patches_generators_are_reproducible():
+    """Explicit generators make train-time P/C noise and random patch subsampling repeatable."""
+    model = _tiny_kwm_patch(seed=13)
+    model.predictor.noise_scale = 0.1
+    model.corrector.noise_scale = 0.1
+    model.train()
+
+    obs = _random_obs(model, b=2, t=1, seed=43)
+    obs_t = {k: v[:, 0] for k, v in obs.items()}
+    K = model.init_belief(obs, generator=torch.Generator().manual_seed(5)).K
+    a = torch.randn(2, model.cfg.model_action_dim)
+
+    p1 = model.predictor(K, a, generator=torch.Generator().manual_seed(10))
+    p2 = model.predictor(K, a, generator=torch.Generator().manual_seed(10))
+    p3 = model.predictor(K, a, generator=torch.Generator().manual_seed(11))
+    assert torch.equal(p1, p2) and not torch.equal(p1, p3)
+
+    c1, _, _ = model.corrector(K, obs_t, generator=torch.Generator().manual_seed(20))
+    c2, _, _ = model.corrector(K, obs_t, generator=torch.Generator().manual_seed(20))
+    c3, _, _ = model.corrector(K, obs_t, generator=torch.Generator().manual_seed(21))
+    assert torch.equal(c1, c2) and not torch.equal(c1, c3)
+
+    v1, t1 = model.decode_random_patches(K[:, None], obs["visual"], generator=torch.Generator().manual_seed(30))
+    v2, t2 = model.decode_random_patches(K[:, None], obs["visual"], generator=torch.Generator().manual_seed(30))
+    v3, _ = model.decode_random_patches(K[:, None], obs["visual"], generator=torch.Generator().manual_seed(31))
+    assert torch.equal(v1, v2) and torch.equal(t1, t2) and not torch.equal(v1, v3)

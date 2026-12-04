@@ -112,7 +112,8 @@ class Corrector(nn.Module):
         """Per-coordinate Gaussian noise std derived from ``noise_scale``, ``norm_name`` and ``d_K``."""
         return K_noise_sigma(self.noise_scale , self.norm_name , self.d_K)
 
-    def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False) -> tuple[torch.Tensor , torch.Tensor , dict[str , torch.Tensor | None]]:
+    def forward(self , K: torch.Tensor , obs: dict , return_attn: bool = False ,
+                generator: torch.Generator | None = None) -> tuple[torch.Tensor , torch.Tensor , dict[str , torch.Tensor | None]]:
         """Correct predicted knowledge tokens ``K`` using one frame's observation ``obs``.
 
         Args:
@@ -120,6 +121,8 @@ class Corrector(nn.Module):
             obs: single-frame observation dict ``{"visual": (B , n_patches , d_viz) , "proprio": (B , d_proprio)}``.
             return_attn: also return the perception readout's softmax weights for
                 attention-entropy diagnostics (slower than fused SDPA).
+            generator: optional ``torch.Generator`` for repeatable train-time
+                Gaussian noise when ``sigma > 0``.
 
         Returns:
             K_next: (B , n_K , d_K), normalized corrected knowledge tokens (noisy in train mode when ``sigma > 0``).
@@ -142,7 +145,8 @@ class Corrector(nn.Module):
 
         out = K + delta_K                                                       # pre-norm corrected mean
         if self.training and self.sigma > 0:                                    # train-time noisy channel: turns L_rep into an information price
-            out = out + self.sigma * torch.randn_like(out)
+            noise = torch.randn(out.shape , device=out.device , dtype=out.dtype , generator=generator)
+            out = out + self.sigma * noise
         K = self.norm(out)                                                      # project back onto K's normalized manifold
 
         z = {"z_obs": z_obs , "z_glob": z_glob , "attn": attn}                  # exposed for L_var(Z) and readout entropy diagnostics

@@ -442,7 +442,7 @@ class DinoWM(nn.Module):
     # predict/correct filter so DINO-WM can run inside K-WM's belief planner and
     # rollout diagnostics.
     def init_belief(self, obs: Mapping[str, torch.Tensor],
-                    generator: torch.Generator | None = None) -> DinoWMBelief:
+                    generator: torch.Generator | Any | None = None) -> DinoWMBelief:
         """Belief-planning adapter: encode 1..history observed frames; action slots start at zero.
 
         obs: {"visual": (b, t, ...), "proprio": (b, t, 4)}; frames beyond the

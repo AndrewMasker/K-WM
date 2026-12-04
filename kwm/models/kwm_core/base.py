@@ -25,7 +25,7 @@ and implement ``loss`` (and planning/decoding helpers) on top of
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -256,28 +256,43 @@ class KWMBase(nn.Module):
     # rollout diagnostics. Each method returns a new belief and leaves the
     # caller's belief untouched.
     def _init_K(self , obs_t: Mapping[str, torch.Tensor] ,
-                generator: torch.Generator | None = None) -> torch.Tensor:
+                generator: torch.Generator | Sequence[torch.Generator] | None = None) -> torch.Tensor:
         """One encoded frame {"visual": (b, n_patches, visual_dim), "proprio": (b, proprio_dim)} -> K_0 (b, n_K, d_K).
 
         K starts as unlearned standard-normal draws projected onto ``K_norm``'s
         manifold so the tokens start distinct and on-scale (including under
         ``sphericalnorm``), and C corrects it ``init_belief_steps`` times on the
         same frame. There is no P step: nothing leads into the first frame.
+
+        ``generator`` may be a single ``torch.Generator``, a sequence of ``b``
+        per-example generators (giving identical K_0 per goal regardless of
+        batch size, e.g. matching 1-goal ``viz`` against 50-goal ``plan``), or
+        ``None`` to draw from the global RNG.
         """
         b = obs_t["visual"].shape[0]                                                    # batch size
-        K = torch.randn(b , self.cfg.n_K , self.cfg.d_K , device=obs_t["visual"].device ,
-                        dtype=obs_t["visual"].dtype , generator=generator)              # random start, one draw per token
+        device , dtype = obs_t["visual"].device , obs_t["visual"].dtype
+        if generator is None or isinstance(generator , torch.Generator):
+            K = torch.randn(b , self.cfg.n_K , self.cfg.d_K , device=device ,
+                            dtype=dtype , generator=generator)                          # random start, one draw per token
+        else:                                                                           # one generator per batch element
+            if len(generator) != b:
+                raise ValueError(f"expected {b} generators for batch size {b}, got {len(generator)}")
+            K = torch.cat([
+                torch.randn(1 , self.cfg.n_K , self.cfg.d_K , device=device , dtype=dtype , generator=g)
+                for g in generator
+            ] , dim=0)
         K = self.corrector.norm(K)                                                      # start on K's manifold before pass 0
         for _ in range(self.cfg.init_belief_steps):                                     # each pass brings in more of the scene
             K , _ , _ = self.corrector(K=K , obs=obs_t)
         return K
 
     def init_belief(self , obs: Mapping[str, torch.Tensor] ,
-                    generator: torch.Generator | None = None) -> KWMBelief:
+                    generator: torch.Generator | Sequence[torch.Generator] | None = None) -> KWMBelief:
         """First frame (b, 1, ...) -> the belief K_0 (see ``_init_K``).
 
-        Pass a ``generator`` to make K_0 reproducible per goal regardless of
-        batch size (e.g. matching a 1-goal viz run against a 50-goal plan run).
+        Pass a single ``generator`` or a per-goal sequence of ``b`` generators
+        to make K_0 reproducible per goal regardless of batch size (e.g.
+        matching a 1-goal viz run against a 50-goal plan run).
         """
         return KWMBelief(K=self._init_K(self._encode_single_obs(obs) , generator=generator))
 
