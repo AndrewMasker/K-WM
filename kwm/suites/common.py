@@ -30,6 +30,7 @@ from kwm.data.datasets import PushTTrajectories
 from kwm.envs.base import BatchEnv, make_env
 from kwm.data.pusht import PUSHT_STATS, preprocess_frames
 from kwm.models.dino_wm.planning import CEMConfig, plan_cem, plan_mpc
+from kwm.planning import BeliefCEMConfig, plan_belief_cem, plan_belief_mpc
 from kwm.progress import Progress, log, stage
 from kwm.suites.episodes import env_settings, save_episode
 
@@ -82,11 +83,21 @@ def model_obs(env_obs: dict[str, np.ndarray], device: torch.device) -> dict[str,
     return {"visual": visual[:, None].to(device), "proprio": proprio[:, None].to(device)}
 
 
+def model_obs_seq(env_obs: dict[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
+    """Env obs sequence {"visual": (B, T, H, W, 3) uint8, "proprio": (B, T, D)} -> T-frame model obs."""
+    proprio = torch.as_tensor(env_obs["proprio"], dtype=torch.float32)              # (B, T, 4) or (B, T, 2) raw board units
+    d = proprio.shape[-1]                                                           # 4 with velocity, 2 without
+    proprio = (proprio - PUSHT_STATS["proprio_mean"][:d]) / PUSHT_STATS["proprio_std"][:d]  # same z-score as the dataset
+    visual = preprocess_frames(torch.as_tensor(env_obs["visual"]))                  # (B, T, 3, 224, 224) in [-1, 1]
+    return {"visual": visual.to(device), "proprio": proprio.to(device)}
+
+
 class ReplayFromStart:
     """The MPC loop's view of the env: execute appends actions and replays all of them from the start.
 
-    Implements ``PlanningEnv`` (kwm/models/dino_wm/planning.py) on top of a
-    ``BatchEnv``. ``actions`` holds every env action executed so far,
+    Implements both DINO-WM's ``PlanningEnv`` (kwm/models/dino_wm/planning.py)
+    via ``execute`` and K-WM's ``BeliefPlanningEnv`` (kwm/planning/belief_cem.py)
+    via ``execute_steps``. ``actions`` holds every env action executed so far,
     (B, T_so_far, 2) in env units; ``cur_states`` is each episode's latest state.
     """
 
@@ -105,20 +116,37 @@ class ReplayFromStart:
         self.states: np.ndarray | None = None
         self.chunk_starts: list[int] = []  # env step at which each execute's actions begin (one per replan)
 
-    def execute(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Append (B, t, 10) normalized model actions and replay everything from the start states.
-
-        Returns the latest frame as a one-frame model observation.
-        """
-        self.chunk_starts.append(self.actions.shape[1])  # where this chunk starts, in env steps
-        # Append along time: (B, T_so_far + 5t, 2)
+    def _append_and_replay(self, actions: torch.Tensor) -> tuple[int, dict[str, np.ndarray]]:
+        """Append (B, t, 10) normalized model actions, replay from start, and return (chunk_start, obs)."""
+        t0 = self.actions.shape[1]                                # where this chunk starts, in env steps
+        self.chunk_starts.append(t0)
+        # Append along time: (B, T_so_far + frameskip * t, 2)
         self.actions = np.concatenate([self.actions, denormalize_actions(actions, self.frameskip)], axis=1)
         # Replay everything from the start, as DINO-WM does
         obs, states = self.env.rollout(self.seeds, self.init_states, self.actions)
-        self.cur_states = states[:, -1]  # the state after the last action
-        self.last_obs, self.states = obs, states  # the whole episode so far, for viz and the saved episodes
-        # Only the last frame matters to the planner: {k: (B, ...)} -> model obs.
+        self.cur_states = states[:, -1]                           # the state after the last action
+        self.last_obs, self.states = obs, states                  # the whole episode so far, for viz and saved episodes
+        return t0, obs
+
+    def execute(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Append (B, t, 10) normalized model actions and replay everything from the start states.
+
+        Returns the latest frame as a one-frame model observation (for DINO-WM's ``PlanningEnv``).
+        """
+        _, obs = self._append_and_replay(actions)
+        # Only the last frame matters to DINO-WM's planner: {k: (B, ...)} -> model obs.
         return model_obs({k: v[:, -1] for k, v in obs.items()}, self.device)
+
+    def execute_steps(self, actions: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Append (B, t, 10) normalized model actions, replay from start, and return all t model-step frames.
+
+        Returns {"visual": (B, t, 3, 224, 224), "proprio": (B, t, D)} where
+        frame j is the board after executing chunk j (env step ``t0 + (j + 1) * frameskip``),
+        so ``plan_belief_mpc`` can predict and correct at every executed chunk.
+        """
+        t0, obs = self._append_and_replay(actions)
+        step_idx = [t0 + (j + 1) * self.frameskip for j in range(actions.shape[1])]
+        return model_obs_seq({k: v[:, step_idx] for k, v in obs.items()}, self.device)
 
     def success(self) -> np.ndarray:
         """(B,) bool: does each episode's current state pass the success test?"""
@@ -200,20 +228,38 @@ def setup_goals(cfg, model, device: torch.device, n: int, keep: Sequence[int] | 
                    obs_g=model_obs({k: v[:, -1] for k, v in obs.items()}, device))   # last frame: the goal image
 
 
-def cem_config(p) -> CEMConfig:
-    """The ``planner`` group (already checked against CEMConfig by Hydra) -> CEMConfig. Rejects any other planner."""
-    if p.name != "dino_wm_cem":                             # the shared planner is not wired into these suites yet
-        raise ValueError("the plan and viz suites currently run DINO-WM's own planner (planner=dino_wm_cem)")
-    return CEMConfig(**OmegaConf.to_container(p, resolve=True))
+_BELIEF_MODEL_METHODS = ("init_belief", "predict", "correct", "encode_goal", "goal_cost")
 
 
-def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.device) -> tuple[ReplayFromStart, dict[str, Any]]:
+def cem_config(p, model=None) -> CEMConfig | BeliefCEMConfig:
+    """Resolve the ``planner`` config group into ``CEMConfig`` or ``BeliefCEMConfig`` and check model compatibility."""
+    resolved = OmegaConf.to_container(p, resolve=True)
+    if p.name == "dino_wm_cem":
+        cfg: CEMConfig | BeliefCEMConfig = CEMConfig(**resolved)
+        if model is not None and not (hasattr(model, "rollout") and hasattr(model, "encode_obs")):
+            raise ValueError(f"planner='dino_wm_cem' requires DINO-WM's rollout() and encode_obs() "
+                             f"(got {type(model).__name__}); pass planner=belief_cem")
+        return cfg
+    if p.name == "belief_cem":
+        cfg = BeliefCEMConfig(**resolved)
+        if model is not None:
+            missing = [m for m in _BELIEF_MODEL_METHODS if not hasattr(model, m)]
+            if missing:
+                raise ValueError(f"planner='belief_cem' requires {type(model).__name__} to implement {missing}")
+        return cfg
+    raise ValueError(f"unknown planner {p.name!r}; expected 'dino_wm_cem' or 'belief_cem'")
+
+
+def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig,
+             device: torch.device) -> tuple[ReplayFromStart, dict[str, Any]]:
     """Step 3 for one mode ("open_loop" or "mpc"): plan, execute, score.
 
-    Each call gets a fresh ReplayFromStart, so every mode starts from the
-    same states. Returns the runner (its ``last_obs`` holds every frame
-    executed) and the per-goal metrics {"success", "state_dist"}, plus
-    "replans" and "replans_to_success" for MPC.
+    Dispatches to ``kwm.planning.belief_cem`` for ``planner=belief_cem`` or
+    ``kwm.models.dino_wm.planning`` for ``planner=dino_wm_cem``. Each call gets
+    a fresh ReplayFromStart, so every mode starts from the same states. Returns
+    the runner (its ``last_obs`` holds every frame executed) and the per-goal
+    metrics {"success", "state_dist"}, plus "replans" and "replans_to_success"
+    for MPC.
     """
     s = cfg.suite
     if mode not in ("open_loop", "mpc"):
@@ -228,18 +274,26 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig, device: torch.de
         f"imagined rollouts of {cem.horizon} steps" + (" per replan" if mode == "mpc" else "")
         + (f", up to {s.max_replans} replans" if mode == "mpc" and s.max_replans else "")
         + (", stopping early when the simulator says all goals are solved" if early else ""))
+    use_belief = isinstance(cem, BeliefCEMConfig)
     if mode == "open_loop":
-        mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early, progress=report,
-                         rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)  # one plan, (B, 5, 10)
+        if use_belief:
+            belief_0 = model.init_belief(g.obs_0)
+            goal = model.encode_goal(g.obs_g)
+            mu, _ = plan_belief_cem(model, belief_0, goal, cem, early_stop=early, progress=report,
+                                    rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
+        else:
+            mu, _ = plan_cem(model, g.obs_0, g.obs_g, cem, early_stop=early, progress=report,
+                             rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
         report.close()
         runner.execute(mu)                                  # run all 25 env steps of it
         # Success and state distance per goal, judged on the final state
         m = g.env.eval_state(g.goal_states, runner.cur_states)
         m["plans"] = mu.detach().float().cpu().numpy()[None]  # (1, B, 5, 10): the one plan, for the saved episodes
-    else:                                                   # mpc: replan from each new observation
-        out = plan_mpc(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
-                       max_replans=s.max_replans, early_stop=early, progress=report,
-                       rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
+    else:                                                   # mpc: replan after executing chunks_per_replan chunks
+        mpc_fn = plan_belief_mpc if use_belief else plan_mpc
+        out = mpc_fn(model, runner, g.obs_0, g.obs_g, cem, n_taken_actions=s.chunks_per_replan,
+                     max_replans=s.max_replans, early_stop=early, progress=report,
+                     rollout_batch_size=cfg.perf.rollout_batch_size, batch_goals=cfg.perf.batch_goals)
         report.close()
         m = g.env.eval_state(g.goal_states, runner.cur_states)  # distances at the final state
         m["success"] = out["success"]                       # sticky: success at any replan counts

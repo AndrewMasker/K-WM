@@ -21,7 +21,7 @@ from kwm.models.kwm_core import (
 
 from .config import DecoderConfig, KWMPatchConfig, PatchLossConfig
 from .decoder import Decoder
-from .model import KWMPatch, build
+from .model import KWMPatch, PatchGoal, build
 
 __all__ = [
     "CoreLossConfig",
@@ -36,6 +36,7 @@ __all__ = [
     "KWMCoreConfig",
     "KWMPatch",
     "KWMPatchConfig",
+    "PatchGoal",
     "PatchLossConfig",
     "PerceptionConfig",
     "PerceptionReadout",

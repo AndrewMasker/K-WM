@@ -54,12 +54,12 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     a summary with success_rate, mean_state_dist, per-goal lists and seconds}.
     kwm/eval.py writes it to a JSON file.
     """
-    s, p = cfg.suite, cfg.planner                           # configs/suite/plan.yaml and configs/planner/dino_wm_cem.yaml
+    s, p = cfg.suite, cfg.planner                           # configs/suite/plan.yaml and configs/planner/{dino_wm_cem,belief_cem}.yaml
     valid = ("open_loop", "mpc")
     bad = [m for m in s.modes if m not in valid]
     if bad:                                                 # fail loudly on typos like suite.modes=[openloop]
         raise ValueError(f"unknown planning mode(s) {bad}; expected a subset of {list(valid)}")
-    cem = cem_config(p)                                     # checks the planner first, before the slow setup
+    cem = cem_config(p, model)                              # checks the planner and model contract before the slow setup
     g = setup_goals(cfg, model, device, s.n_goals)          # steps 1 and 2: 50 goals, replayed
     model.eval()                                            # no dropout while planning
     folder = out_stem(cfg)                                  # one .npz per goal and mode goes in here

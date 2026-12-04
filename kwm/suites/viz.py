@@ -53,7 +53,7 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     i = int(s.goal_index)
     if i < 0:
         raise ValueError(f"suite.goal_index must be >= 0, got {i}")
-    cem = cem_config(cfg.planner)                            # checks the planner before the slow setup
+    cem = cem_config(cfg.planner, model)                     # checks the planner and model contract before the slow setup
     # Sample goals 0..i in DINO-WM's order and keep only goal i.
     g = setup_goals(cfg, model, device, n=i + 1, keep=[i])
     model.eval()                                             # no dropout while planning

@@ -1,0 +1,6 @@
+# Shared belief-based CEM planner (kwm/planning/belief_cem.py). Every setting and its
+# default (matching DINO-WM's Push-T search budget) is in BeliefCEMConfig, kwm/planning/config.py.
+# Override from the command line, e.g. planner=belief_cem planner.opt_steps=4 planner.alpha=0.0.
+defaults:
+  - belief_cem_schema
+  - _self_

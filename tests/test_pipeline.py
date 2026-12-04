@@ -620,3 +620,84 @@ def test_cli_train_and_eval_entrypoints(fake_pusht, tmp_path):
     bad_eval = subprocess.run([sys.executable, "-m", "kwm.eval", f"results_dir={tmp_path}", "suite.n_goal=1"],
                               cwd=ROOT, capture_output=True, text=True, check=False)
     assert bad_eval.returncode != 0
+
+
+def test_kwm_patch_eval_plan_and_viz_suites_with_belief_cem(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """Train a tiny KWMPatch from cache, then run both suite=plan and suite=viz with planner=belief_cem."""
+    import av
+    import cv2
+
+    from kwm.eval import evaluate
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    run_dir = tmp_path / "kwm_run"
+    run_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    tcfg = compose_cfg("train", ["experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
+                                 f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.steps=2",
+                                 "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+                                 "train.device=cpu", *TINY_KWM_PATCH])
+    train(tcfg)
+
+    # Plan suite (both open_loop and mpc), overriding model.load_encoder=true and n_plan_patches=16 on top of the run.
+    plan_cfg = compose_cfg("eval", [f"run={run_dir}", "suite=plan", "planner=belief_cem", "suite.n_goals=2",
+                                    "suite.max_replans=2", f"results_dir={tmp_path / 'plan_res'}", "device=cpu", *TINY_CEM])
+    plan_res = evaluate(plan_cfg, overrides=["model.load_encoder=true", "model.decoder.n_plan_patches=16"])
+    assert plan_res["planner"]["name"] == "belief_cem"
+    for mode in ("open_loop", "mpc"):
+        assert 0.0 <= plan_res[mode]["success_rate"] <= 1.0
+        assert len(plan_res[mode]["success"]) == 2
+    assert 1 <= plan_res["mpc"]["replans"] <= 2
+    folder = Path(plan_res["episodes_dir"])
+    assert sorted(p.name for p in folder.glob("*.npz")) == [f"goal{i:02d}_{m}.npz" for i in (0, 1) for m in ("mpc", "open_loop")]
+    check_saved_episode(folder / "goal00_open_loop.npz", plan_res["open_loop"], 0, frameskip=5)
+    check_saved_episode(folder / "goal01_mpc.npz", plan_res["mpc"], 1, frameskip=5)
+
+    # Viz suite (single goal, both modes, vision-only alpha=0.0, receding-horizon chunks_per_replan=2).
+    viz_cfg = compose_cfg("eval", [f"run={run_dir}", "suite=viz", "planner=belief_cem", "planner.alpha=0.0",
+                                   "suite.goal_index=1", "suite.modes=[open_loop,mpc]", "suite.max_replans=2",
+                                   "suite.chunks_per_replan=2", "suite.hold_seconds=0.5",
+                                   f"results_dir={tmp_path / 'viz_res'}", "device=cpu", *TINY_CEM])
+    viz_res = evaluate(viz_cfg, overrides=["model.load_encoder=true"])
+    assert viz_res["goal_index"] == 1
+    assert viz_res["open_loop"]["env_steps"] == 25                    # 5 chunks x 5 env steps
+    assert viz_res["mpc"]["env_steps"] == 10 * viz_res["mpc"]["replans"]  # 2 chunks x 5 env steps per replan
+    for mode in ("open_loop", "mpc"):
+        r = viz_res[mode]
+        with av.open(r["video"]) as f:
+            frames = list(f.decode(video=0))
+        assert (frames[0].width, frames[0].height) == (2 * 2 * 224, 2 * 224 + 40)
+        assert len(frames) == r["env_steps"] + 1 + 5                  # start + executed steps + 0.5 s hold at 10 fps
+        assert cv2.imread(r["image"]).shape == (2 * 224 + 40, 3 * 2 * 224, 3)
+
+
+def test_dino_wm_and_errors_with_belief_cem(fake_pusht, fake_dino, tmp_path):
+    """DinoWM runs through planner=belief_cem; schema validates belief_cem; mismatched planner/model fails loudly."""
+    from hydra.errors import HydraException
+    from omegaconf.errors import OmegaConfBaseException
+
+    from kwm.eval import evaluate
+
+    # Default belief_cem schema matches DINO-WM's Push-T search budget and rejects typos.
+    bcfg = compose_cfg("eval", ["planner=belief_cem"])
+    assert OmegaConf.to_container(bcfg.planner) == {"name": "belief_cem", "horizon": 5, "num_samples": 300,
+                                                    "topk": 30, "opt_steps": 30, "var_scale": 1.0, "alpha": 1.0}
+    with pytest.raises((HydraException, OmegaConfBaseException)):
+        compose_cfg("eval", ["planner=belief_cem", "planner.top_k=5"])
+
+    # DinoWM runs end to end through planner=belief_cem in both plan modes.
+    ecfg = compose_cfg("eval", ["experiment=dino_wm_pusht", "suite=plan", "planner=belief_cem",
+                                f"data.root={fake_pusht}", "suite.n_goals=1", "suite.max_replans=2",
+                                "suite.visualize=false", f"results_dir={tmp_path / 'dino_belief'}",
+                                "device=cpu", *TINY_MODEL, *TINY_CEM])
+    res = evaluate(ecfg)
+    assert res["planner"]["name"] == "belief_cem"
+    assert "open_loop" in res and "mpc" in res
+
+    # Pairing kwm_patch with dino_wm_cem fails loudly before goal setup with a CLI hint.
+    mismatch = compose_cfg("eval", ["experiment=kwm_patch_pusht", "suite=plan", "planner=dino_wm_cem",
+                                    f"data.root={fake_pusht}", "suite.n_goals=1",
+                                    f"results_dir={tmp_path / 'mismatch'}", "device=cpu", *TINY_KWM_PATCH, *TINY_CEM])
+    with pytest.raises(ValueError, match="pass planner=belief_cem"):
+        evaluate(mismatch)

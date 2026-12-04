@@ -187,5 +187,7 @@ def register_schemas() -> None:
     from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig             # torch-free
     cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)         # configs/model/dino_wm.yaml
     cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)      # configs/planner/dino_wm_cem.yaml
+    from kwm.planning.config import BeliefCEMConfig                           # torch-free
+    cs.store(group="planner", name="belief_cem_schema", node=BeliefCEMConfig) # configs/planner/belief_cem.yaml
     from kwm.models.kwm_patch.config import KWMPatchConfig                    # torch-free
     cs.store(group="model", name="kwm_patch_schema", node=KWMPatchConfig)     # configs/model/kwm_patch.yaml

@@ -130,6 +130,30 @@ class DinoWMBelief:
         """Gather batch elements by 1D integer tensor ``indices`` (for multi-goal CEM batching)."""
         return DinoWMBelief(z=self.z[indices])
 
+
+@dataclass
+class DinoWMGoal:
+    """Belief-planning adapter: encoded goal frame for ``planner=belief_cem``.
+
+    visual: (b, n_patches, visual_dim) frozen visual tokens of the goal frame.
+    proprio: (b, proprio_emb_dim) learned proprio embedding of the goal frame.
+    """
+
+    visual: torch.Tensor
+    proprio: torch.Tensor
+
+    def expand_one(self, index: int, n: int) -> "DinoWMGoal":
+        """Take goal ``index`` and repeat it ``n`` times as a zero-copy view (for CEM candidates)."""
+        return DinoWMGoal(
+            visual=self.visual[index : index + 1].expand(n, -1, -1),
+            proprio=self.proprio[index : index + 1].expand(n, -1),
+        )
+
+    def select(self, indices: torch.Tensor) -> "DinoWMGoal":
+        """Gather goals by 1D integer tensor ``indices`` (for multi-goal CEM batching)."""
+        return DinoWMGoal(visual=self.visual[indices], proprio=self.proprio[indices])
+
+
 class DinoWM(nn.Module):
     """DINO-WM: frozen DINOv2 + action/proprio embeddings + frame-causal ViT predictor.
 
@@ -142,10 +166,12 @@ class DinoWM(nn.Module):
         configure_perf(perf)      optional: attention backend, fused AdamW, KV cache, compile
 
     Belief-planning adapter (for K-WM's predict/correct loop; not in upstream DINO-WM)::
-        init_belief(obs)          encode the first observation(s) into a DinoWMBelief
-        predict(belief, action)   imagine one model step (5 env steps)
-        correct(belief, obs)      overwrite the last frame with a real observation
-        decode(belief)            slice off the last frame's features for a planning cost
+        init_belief(obs)              encode the first observation(s) into a DinoWMBelief
+        predict(belief, action)       imagine one model step (5 env steps)
+        correct(belief, obs)          overwrite the last frame with a real observation
+        decode(belief)                slice off the last frame's features for a planning cost
+        encode_goal(obs)              encode a goal frame into a DinoWMGoal
+        goal_cost(belief, goal, ...)  terminal MSE on visual tokens + alpha * proprio embedding
 
     DINO-WM parity & ``dino_wm_cem`` planning (ported from visual_world_model.py)::
         encode_obs, encode_act, encode, separate_emb, replace_actions_from_z,
@@ -402,15 +428,19 @@ class DinoWM(nn.Module):
 
     # ---------------------------------------------- belief-planning adapter
     # Invented for K-WM, not in upstream DINO-WM and not called by planning.py.
-    # These four methods adapt DINO-WM's sliding frame window into a step-by-step
+    # These methods adapt DINO-WM's sliding frame window into a step-by-step
     # predict/correct filter so DINO-WM can run inside K-WM's belief planner and
     # rollout diagnostics.
-    def init_belief(self, obs: Mapping[str, torch.Tensor]) -> DinoWMBelief:
+    def init_belief(self, obs: Mapping[str, torch.Tensor],
+                    generator: torch.Generator | None = None) -> DinoWMBelief:
         """Belief-planning adapter: encode 1..history observed frames; action slots start at zero.
 
         obs: {"visual": (b, t, ...), "proprio": (b, t, 4)}; frames beyond the
-        last ``history`` are dropped. Returns a belief with z (b, t', P, 404).
+        last ``history`` are dropped. ``generator`` is accepted for interface
+        parity with ``KWMBase.init_belief`` and ignored (DINO-WM is deterministic).
+        Returns a belief with z (b, t', P, 404).
         """
+        _ = generator                                                     # deterministic encoder: no random draw
         z_obs = self.encode_obs(obs)                                      # {"visual": (b, t, P, 384), "proprio": (b, t, 10)}
         z_obs = {k: v[:, -self.cfg.history :] for k, v in z_obs.items()}  # keep at most 3 frames
         b, t = z_obs["visual"].shape[:2]                                  # t is now between 1 and history
@@ -480,6 +510,25 @@ class DinoWM(nn.Module):
             else:
                 raise ValueError(f"expected 1D (M,) or 2D (B, M) patch_idx, got shape {tuple(patch_idx.shape)}")
         return {"visual": visual, "proprio": proprio}
+
+    def encode_goal(self, obs: Mapping[str, torch.Tensor],
+                    generator: torch.Generator | None = None) -> DinoWMGoal:
+        """Belief-planning adapter: one goal frame (b, 1, ...) -> ``DinoWMGoal`` (visual tokens + proprio emb)."""
+        _ = generator                                   # deterministic encoder: no random draw
+        if obs["visual"].shape[1] != 1 or obs["proprio"].shape[1] != 1:
+            raise ValueError(f"expected one goal frame with a time axis of length 1; got visual "
+                             f"{tuple(obs['visual'].shape)} and proprio {tuple(obs['proprio'].shape)}")
+        z_obs = self.encode_obs(obs)                    # {"visual": (b, 1, P, 384), "proprio": (b, 1, 10)}
+        return DinoWMGoal(visual=z_obs["visual"][:, 0], proprio=z_obs["proprio"][:, 0])
+
+    def goal_cost(self, belief: DinoWMBelief, goal: DinoWMGoal, alpha: float = 1.0) -> torch.Tensor:
+        """Belief-planning adapter: terminal cost per candidate, shape (b,), matching ``objective_last``."""
+        pred = self.decode(belief)                      # {"visual": (b, P, 384), "proprio": (b, 10)}
+        loss_visual = ((pred["visual"].float() - goal.visual.float()) ** 2).mean(dim=(1, 2))  # (b,)
+        if alpha == 0.0:                                # vision-only ablation
+            return loss_visual
+        loss_proprio = ((pred["proprio"].float() - goal.proprio.float()) ** 2).mean(dim=1)    # (b,)
+        return loss_visual + alpha * loss_proprio
 
     # ---------------------------------------------------- framework contract
     # Duck-typed training and checkpointing hooks called by kwm/train.py and

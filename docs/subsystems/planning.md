@@ -1,43 +1,46 @@
 # Planning
 
-The planner searches over candidate action sequences by rolling **P** forward from the current belief `KWMBelief`, scoring final imagined states against a goal, executing the first action chunk of the best sequence, letting **C** correct with the observation that followed, and replanning (receding-horizon MPC). See [../method_overview.md](../method_overview.md#planning) and [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md).
+The shared belief planner lives in [`kwm/planning/belief_cem.py`](../../kwm/planning/belief_cem.py) (`planner=belief_cem`, [`configs/planner/belief_cem.yaml`](../../configs/planner/belief_cem.yaml)) and plugs into both `suite=plan` and `suite=viz`. It searches over candidate action sequences by rolling **P** forward from the current belief (`KWMBelief` or `DinoWMBelief`), scoring terminal imagined states against a goal, executing the first `chunks_per_replan` action chunks, letting **P** + **C** filter every executed chunk and its resulting observation, and replanning (receding-horizon MPC). See [../method_overview.md](../method_overview.md#planning) and [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md).
 
 ## Per planning step
 
-1. **Encode goal once.** Map the goal observation (image + optional goal proprio) into the model's cost space via `encode_goal(obs_g)`.
-2. **CEM.** Sample candidate action sequences from a Gaussian, warm-started from the previous plan shifted by one chunk. Roll each candidate forward `horizon` steps with **P** (`open_loop_rollout`), starting from the current belief `KWMBelief.K` (expanded across candidates via `KWMBelief.expand_one`).
-3. **Score.** Evaluate `goal_cost(final_belief, goal)` on each candidate's terminal imagined state.
-4. **Refit** the Gaussian to the top elites; repeat for `opt_steps` iterations.
-5. **Act.** Execute the first chunk of the best mean. **C** corrects **P**'s prediction for that chunk with the observation that followed.
+1. **Encode goal once.** Map the goal observation (image + proprio) into the model's cost space via `encode_goal(obs_g)`.
+2. **CEM (`plan_belief_cem`).** Sample candidate action sequences from a Gaussian, warm-started from the unexecuted tail of the previous plan. Roll each candidate forward `horizon` steps with `model.predict`, starting from the current belief (expanded across candidates via `expand_one` / `select` for batched rollouts).
+3. **Score.** Evaluate `goal_cost(final_belief, goal, alpha=cfg.alpha)` on each candidate's terminal imagined state.
+4. **Refit** the Gaussian to the top elites (`topk`, unbiased `torch.std`); repeat for `opt_steps` iterations.
+5. **Act and filter (`plan_belief_mpc`).** Execute the first `n_taken_actions` chunks via `env.execute_steps(taken)` and step `predict` then `correct` across every executed chunk and its resulting observation before the next replan.
 
 ## Cost per visual grounding variant
 
-Having the planner call `encode_goal(obs)` and `goal_cost(belief, goal)` lets one shared belief-based CEM planner evaluate every K-WM variant without branching on `model.name`:
+Having the planner call `encode_goal(obs)` and `goal_cost(belief, goal, alpha)` lets one shared belief-based CEM planner evaluate every K-WM variant (and `DinoWM`) without branching on `model.name`:
 
-- **`kwm_patch`:** `encode_goal` encodes the goal frame with `DinoV2Encoder` + `visual_target` (plus normalized goal proprio when matching DINO-WM's α = 1 cost). `goal_cost` decodes the terminal belief with `D(K_final, patch_idx)` (all 196 patches for DINO-WM parity, or a fixed 1D `patch_idx` subset per planning step) + `ProprioReadout(K_final)` and computes MSE.
+- **`kwm_patch`:** `encode_goal` encodes the goal frame with `DinoV2Encoder` + `visual_target` (plus normalized goal proprio) into `PatchGoal`. When `decoder.n_plan_patches` is `None` (default), all `n_patches` are kept for DINO-WM parity; setting `decoder.n_plan_patches` samples one shared 1D `patch_idx` subset. `goal_cost` decodes the terminal belief with `D(K_final, goal.patch_idx)` and computes visual MSE + `alpha` × `ProprioReadout(K_final)` MSE (skipping `ProprioReadout` when `alpha == 0`).
+- **`dino_wm`:** `encode_goal` returns `DinoWMGoal` (visual tokens + proprio embedding) and `goal_cost` computes the same terminal MSE as `objective_last`.
 - **`kwm_lp` (planned):** `encode_goal` runs the stateless target encoder **E** once to produce `e_g = E(O_g)` (plus optional goal proprio). `goal_cost` scores `||H(K_final) - e_g||_2` (plus optional `ProprioReadout` MSE), with no patch decoder call inside CEM.
 
 Known limits: a goal image also fixes the pusher's final position, and a terminal-only cost is myopic when Push-T requires going around the T first. Short horizons with replanning cover much of the second; a learned distance-to-goal head is the real fix.
 
-## Defaults
+## Settings
 
-CEM starting settings match DINO-WM's Push-T settings (`kwm/models/dino_wm/config.py`: 300 candidates, 30 elites, 30 iterations, horizon 5 model steps = 25 env steps, `var_scale = 1.0`), with 4 iterations kept as a fast-budget ablation (see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md)).
+All CEM settings and defaults live once in `BeliefCEMConfig` ([`kwm/planning/config.py`](../../kwm/planning/config.py)), matching DINO-WM's Push-T search budget (`CEMConfig` in `kwm/models/dino_wm/config.py`). See [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md) for the 30-iteration main budget and 4-iteration ablation (`planner.opt_steps=4`), vision-only ablation (`planner.alpha=0.0`), and patch-subset ablation (`model.decoder.n_plan_patches=64`).
 
 ## Guarding against exploitation
 
 - Keep candidate actions near the range covered in training and replan with short horizons.
 - If plans look good imagined and fail when executed: add an ensemble of **P** with a disagreement penalty on the cost.
 
-## Interface (planned belief planner integration)
+## Interface (`kwm/planning/belief_cem.py`)
 
 ```python
 class BeliefModel(Protocol):
-    def init_belief(self, obs, generator=None) -> KWMBelief: ...
-    def predict(self, belief: KWMBelief, action: Tensor) -> KWMBelief: ...
-    def correct(self, belief: KWMBelief, obs) -> KWMBelief: ...
-    def encode_goal(self, obs) -> Any: ...
-    def goal_cost(self, belief: KWMBelief, goal: Any) -> Tensor: ...   # (B,)
+    def init_belief(self, obs, generator=None) -> Belief: ...
+    def predict(self, belief: Belief, action: Tensor) -> Belief: ...
+    def correct(self, belief: Belief, obs) -> Belief: ...
+    def encode_goal(self, obs, generator=None) -> Goal: ...
+    def goal_cost(self, belief: Belief, goal: Goal, alpha: float = 1.0) -> Tensor: ...  # (B,)
 ```
+
+`Belief` and `Goal` each implement `expand_one(index, n)` and `select(indices)` so `_score` and `_score_batched` batch candidates across goals without knowing each model's internal representation.
 
 ## Open questions
 

@@ -9,7 +9,7 @@ On top of this shared predict-correct filter (`kwm/models/kwm_core/`), our prima
 
 Both variants share the exact same filter (**P**, **C**, **R**), standalone `ProprioReadout`, core loss terms, cached visual backbone, and optimizer so visual grounding can be compared cleanly. A future stochastic extension (adding sample slots **Q**, categorical samples **S**, fold model **F**, and KL balancing for branching under uncertainty) is documented separately in [stochastic_extension.md](stochastic_extension.md).
 
-The shared filter lives in [`kwm/models/kwm_core/`](../kwm/models/kwm_core/README.md) (`KWMCoreConfig`, `CoreLossConfig`, `KWMBase`, `KWMBelief`, `FilterRollout`) and the implemented patch-grounded model lives in [`kwm/models/kwm_patch/`](../kwm/models/kwm_patch/README.md) (`KWMPatchConfig`, `DecoderConfig`, `PatchLossConfig`, `KWMPatch`), training with `python -m kwm.train experiment=kwm_patch_pusht`. Planner integration is not wired up yet; CEM starting settings remain in [Planning](#planning) until its code is written.
+The shared filter lives in [`kwm/models/kwm_core/`](../kwm/models/kwm_core/README.md) (`KWMCoreConfig`, `CoreLossConfig`, `KWMBase`, `KWMBelief`, `FilterRollout`), the implemented patch-grounded model lives in [`kwm/models/kwm_patch/`](../kwm/models/kwm_patch/README.md) (`KWMPatchConfig`, `DecoderConfig`, `PatchLossConfig`, `KWMPatch`, `PatchGoal`), and the shared belief CEM/MPC planner lives in [`kwm/planning/`](../kwm/planning/README.md) (`BeliefCEMConfig`, `plan_belief_cem`, `plan_belief_mpc`), training with `python -m kwm.train experiment=kwm_patch_pusht` and evaluating with `python -m kwm.eval run=<dir> planner=belief_cem`.
 
 ## At a glance
 
@@ -321,24 +321,24 @@ L_roll_rec_viz = mse(D(K_roll, patch_idx), visual_target(O_roll["visual"] at pat
 
 ## Planning
 
-Planning searches over candidate action sequences by rolling **P** forward from the current belief, scoring the imagined states against a goal, and executing the first action of the best sequence. **C** corrects **P**'s prediction for that action with the observation that follows, and the search runs again (receding-horizon MPC).
+Planning (`kwm/planning/belief_cem.py`, `planner=belief_cem`) searches over candidate action sequences by rolling **P** forward from the current belief, scoring the imagined states against a goal, and executing the first `chunks_per_replan` chunks of the best sequence. **P** and **C** then step through every executed chunk and its resulting observation, and the search runs again (receding-horizon MPC).
 
 ### The goal and its cost
 
-To let one shared belief-based CEM planner evaluate every K-WM variant without branching on model type, each model maps the goal image (and optionally goal proprioception) and scores rolled-out beliefs:
+To let one shared belief-based CEM planner evaluate every K-WM variant (and `DinoWM`) without branching on model type, each model maps the goal image (and goal proprioception) via `encode_goal(obs_g)` and scores terminal imagined beliefs via `goal_cost(belief, goal, alpha)`:
 
-- **`kwm_patch`**: encodes the goal frame with `DinoV2Encoder` + `visual_target`, decodes the final imagined state with `D(K_final, patch_idx)` (plus `ProprioReadout` if matching DINO-WM's α = 1 proprio cost), and computes feature MSE.
+- **`kwm_patch`**: encodes the goal frame with `DinoV2Encoder` + `visual_target` (plus normalized goal proprio) into `PatchGoal`, decodes the final imagined state with `D(K_final, goal.patch_idx)` (all `n_patches` by default, or a shared 1D subset when `decoder.n_plan_patches` is set) plus `alpha` × `ProprioReadout(K_final)` MSE (skipped when `alpha == 0`).
 - **`kwm_lp` (planned)**: encodes the goal frame once to `e_g = E(O_g)` and scores `||H(K_final) - e_g||_2` (plus the same optional `ProprioReadout` cost), avoiding any patch decoder call inside CEM.
 
 Two known limitations of feature-space image goals: a goal image also fixes the pusher's final position, and a cost measured only at the end of the horizon is myopic when Push-T needs the pusher to go around the T first. Short horizons with replanning handle much of the second; a learned distance-to-goal head is the real fix.
 
 ### Search and guarding against exploitation
 
-CEM samples candidate action sequences from a Gaussian, scores them, refits the Gaussian to the top elites, and repeats, warm-starting each replan from the shifted previous plan. Each candidate is rolled out once. To guard against planner exploitation: keep actions near the training distribution and replan with short horizons; add an ensemble of **P** with a disagreement penalty if imagined plans look good and fail on execution.
+CEM samples candidate action sequences from a Gaussian, scores them, refits the Gaussian to the top elites, and repeats, warm-starting each replan from the unexecuted tail of the previous plan. Each candidate is rolled out once. To guard against planner exploitation: keep actions near the training distribution and replan with short horizons; add an ensemble of **P** with a disagreement penalty if imagined plans look good and fail on execution.
 
-### Starting settings
+### Settings
 
-Match DINO-WM's Push-T CEM settings (`kwm/models/dino_wm/config.py`: 300 candidates, 30 elites, 30 iterations, horizon 5 model steps = 25 env steps, `var_scale = 1.0`, one rollout per candidate = 45,000 **P** steps per plan), with 4 iterations kept as a fast-budget ablation (see [experiments/dino_wm_comparison.md](experiments/dino_wm_comparison.md)).
+CEM settings and defaults live once in `BeliefCEMConfig` (`kwm/planning/config.py`, `configs/planner/belief_cem.yaml`), matching DINO-WM's Push-T search budget (`CEMConfig` in `kwm/models/dino_wm/config.py`), with `planner.opt_steps=4` kept as a fast-budget ablation (see [experiments/dino_wm_comparison.md](experiments/dino_wm_comparison.md)).
 
 ## Rollout stability
 
