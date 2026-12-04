@@ -42,6 +42,12 @@ class PredictorConfig:
     n_heads: int = 8                    # attention heads for the predictor; must divide d_K
     hidden_ratio: float = 4.0           # MLP expansion factor inside the predictor's transformer
     dropout: float = 0.0                # dropout for the predictor during training
+    noise_scale: float = 0.05           # train-time Gaussian noise scale before K_norm (fraction of per-dim token scale; 0 disables)
+
+    def __post_init__(self) -> None:
+        """Reject negative noise scales at startup."""
+        if self.noise_scale < 0:                                     # noise std is non-negative
+            raise ValueError(f"predictor.noise_scale must be >= 0; got {self.noise_scale}")
 
 
 @dataclass
@@ -52,6 +58,12 @@ class CorrectorConfig:
     n_heads: int = 8                    # attention heads for the corrector; must divide d_K
     hidden_ratio: float = 4.0           # MLP expansion factor inside the corrector's transformer
     dropout: float = 0.0                # dropout for the corrector during training
+    noise_scale: float = 0.05           # train-time Gaussian noise scale before K_norm (turns L_rep into an information price; 0 disables)
+
+    def __post_init__(self) -> None:
+        """Reject negative noise scales at startup."""
+        if self.noise_scale < 0:                                     # noise std is non-negative
+            raise ValueError(f"corrector.noise_scale must be >= 0; got {self.noise_scale}")
 
 
 @dataclass

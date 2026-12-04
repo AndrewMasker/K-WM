@@ -20,11 +20,11 @@ Implemented in `Predictor` ([`kwm/models/kwm_core/predictor.py`](../../kwm/model
 
 1. **Action embedding:** `Vec2TokensEmbedding` (`kwm_core/embeddings.py`) maps the flat chunked action via one bias-free linear layer into `predictor.n_A` action tokens of width `d_K`, adding per-token learned `mod_emb`.
 2. **Joint self-attention:** Concatenate `[K, A]` (`n_K + n_A` tokens, with no positional or index embeddings on **K**) and run a pre-norm self-attention `Transformer` (`kwm_core/blocks.py`, `predictor.depth` blocks + final LayerNorm).
-3. **Zero-initialized residual + norm:** Split off the `n_K` knowledge rows, project through a zero-initialized `out_proj` (weights and bias 0), add in place to **K**, and apply the idempotent `K_norm` (`kwm_core/norms.py`).
+3. **Zero-initialized residual, train-time noise, and norm:** Split off the `n_K` knowledge rows, project through a zero-initialized `out_proj` (weights and bias 0), add in place to **K**, optionally add train-time Gaussian noise `sigma * eps` (`sigma` is a `@property` computed via `K_noise_sigma` in `kwm_core/norms.py` from `predictor.noise_scale`, `K_norm`, and `d_K`; deterministic in `eval()` mode or when `noise_scale = 0`), and apply the idempotent `K_norm`.
 
-Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as the exact identity on normalized **K** for any action.
+Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as the exact identity on normalized **K** in `eval()` mode (or when `noise_scale = 0`) for any action.
 
-**Variants:** one token per env sub-action, cross-attention or FiLM action conditioning instead of joint self-attention, and input noise on **K** in the training loop (`Predictor.forward` itself is deterministic).
+**Variants:** one token per env sub-action, cross-attention or FiLM action conditioning instead of joint self-attention, and setting `predictor.noise_scale = 0` to keep closed-loop predictions noiseless while leaving `corrector.noise_scale > 0`.
 
 ## Modes
 
@@ -40,8 +40,8 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as th
 
 - **Visual grounding:** `L_rec_viz` through `K_closed` in `kwm_patch`; `L_obs` directly through `K_hat_closed` in planned `kwm_lp`.
 - **Shared proprioception:** `L_prop` and `L_roll_prop` via `ProprioReadout`.
-- **L_dyn:** paired token distance from `K_hat` to `sg(K_closed[1:])`, floored at `tau`.
-- **Open-loop rollouts (Stage 2):** `L_roll_match` (latent overshooting against detached `K_closed`), `L_roll_prop`, and visual open-loop grounding (`L_roll_rec_viz` / `L_roll_obs`).
+- **L_dyn:** paired token distance from `K_hat` to **C**'s detached noiseless corrected mean `sg(norm(K_hat + delta_K))`, floored at `tau`.
+- **Open-loop rollouts (Stage 2):** `L_roll_match` (latent overshooting against **C**'s detached noiseless corrected means), `L_roll_prop`, and visual open-loop grounding (`L_roll_rec_viz` / `L_roll_obs`).
 - **L_var:** across-batch standard deviation floor on `K_closed`.
 
 ## Stability measures that live in P
@@ -50,13 +50,15 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as th
 | --- | --- |
 | Zero-init residual update | Makes "nothing changes" (preserving static properties like friction) the starting behavior |
 | Idempotent per-step `K_norm` | Stops scale drift over long rollouts |
-| Input noise on **K** during training (variant) | Bridges the gap between corrected training states and open-loop rollout states |
+| Train-time Gaussian noise (`predictor.noise_scale`) | Regularizes open-loop rollouts and bounds channel capacity on **P**'s outputs during training (`eval()` stays deterministic) |
 | Ensemble of **P** with disagreement penalty (fallback) | Guards against planner exploitation |
 
 ## Interface
 
 ```python
 class Predictor(nn.Module):               # kwm/models/kwm_core/predictor.py
+    @property
+    def sigma(self) -> float: ...         # norm-adjusted Gaussian noise std (K_noise_sigma)
     def forward(self, K: Tensor, a: Tensor) -> Tensor:
         """Returns K_hat of shape (B, n_K, d_K)."""
 ```
@@ -64,5 +66,5 @@ class Predictor(nn.Module):               # kwm/models/kwm_core/predictor.py
 ## Open questions
 
 - Action conditioning variants: `Vec2TokensEmbedding` over the whole chunk (current `kwm_core`) vs. one token per sub-action vs. cross-attention or FiLM.
-- Input-noise scale and where it is added in the training loop.
+- Tuning `predictor.noise_scale` (including `0.0` vs. matching `corrector.noise_scale`).
 - Depth and width trade-offs for Push-T (`PredictorConfig` holds the starting defaults; **P** runs `candidates × horizon × iterations` times per planning step, so its cost sets the planning budget — see [planning.md](planning.md)).

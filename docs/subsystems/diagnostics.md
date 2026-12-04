@@ -26,7 +26,7 @@ From the real-loop belief on held-out episodes, roll **P** open-loop for H steps
 | --- | --- | --- |
 | `delta_K_norm` large on frame 0, small in free motion, spikes at contacts | Healthy Kalman-like innovation | Keep going |
 | `d_dyn` stuck at or below `loss.tau` while visual loss stays high | **C** is copying **P** and ignoring observations | Lower `loss.l_rep` or raise `loss.tau` |
-| `d_dyn` high and open-loop rollouts poor | **C** is encoding detail **P** cannot anticipate | Raise `loss.l_rep` slightly, or test noisy correction (`σ > 0`) |
+| `d_dyn` high and open-loop rollouts poor | **C** is encoding detail **P** cannot anticipate | Raise `loss.l_rep` or `corrector.noise_scale` slightly |
 | `delta_K_norm` stays high in static scenes | **C** is encoding observation noise | Lower visual grounding weight relative to `l_rep`, or ablate PCA (`kwm_patch`) |
 
 ## What K spends capacity on
