@@ -40,7 +40,7 @@ class BeliefModel(Protocol):
     def goal_cost(self, belief: Belief, goal: Goal, alpha: float = 1.0) -> Tensor: ...  # (B,)
 ```
 
-`Belief` and `Goal` each implement `expand_one(index, n)` and `select(indices)` so `_score` and `_score_batched` batch candidates across goals without knowing each model's internal representation.
+`Belief` and `Goal` each implement `expand_one(index, n)` and `select(indices)` so `_score` and `_score_batched` batch candidates across goals without knowing each model's internal representation. Models may also define an optional `rollout_belief(belief, actions) -> Belief` fast path (used by `DinoWM` to share its prefix KV cache and last-layer query trim with `planner=dino_wm_cem`).
 
 ## Open questions
 

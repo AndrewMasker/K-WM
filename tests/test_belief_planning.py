@@ -220,21 +220,59 @@ def test_belief_cem_batching_and_chunking_are_numerically_identical(batch_goals,
     assert np.allclose(got_hist, ref_hist, atol=1e-5)
 
 
-def test_belief_cem_matches_dino_wm_cem_on_dino_wm():
+@pytest.mark.parametrize("kv_cache", [False, True])
+def test_belief_cem_matches_dino_wm_cem_on_dino_wm(kv_cache):
     """On DinoWM from one start frame, plan_belief_cem reproduces dino_wm.planning.plan_cem identically."""
     model = _tiny_dino_wm(seed=6)
+    model._kv_cache = kv_cache
     obs_0 = _random_obs(model, b=2, t=1, seed=15)
     obs_g = _random_obs(model, b=2, t=1, seed=25)
-    d_cfg = CEMConfig(horizon=4, num_samples=16, topk=4, opt_steps=4, var_scale=1.0, alpha=1.0)
-    b_cfg = BeliefCEMConfig(horizon=4, num_samples=16, topk=4, opt_steps=4, var_scale=1.0, alpha=1.0)
+    d_cfg = CEMConfig(horizon=5, num_samples=16, topk=4, opt_steps=4, var_scale=1.0, alpha=1.0)
+    b_cfg = BeliefCEMConfig(horizon=5, num_samples=16, topk=4, opt_steps=4, var_scale=1.0, alpha=1.0)
 
     mu_dino, hist_dino = plan_dino_cem(model, obs_0, obs_g, d_cfg, generator=torch.Generator().manual_seed(99))
     belief_0 = model.init_belief(obs_0)
     goal = model.encode_goal(obs_g)
+    calls = 0
+    orig_rb = model.rollout_belief
+
+    def _count_rb(b, a):
+        nonlocal calls
+        calls += 1
+        return orig_rb(b, a)
+
+    model.rollout_belief = _count_rb
     mu_belief, hist_belief = plan_belief_cem(model, belief_0, goal, b_cfg, generator=torch.Generator().manual_seed(99))
 
+    assert calls > 0                                                 # plan_belief_cem took DinoWM's KV-cached fast path
     assert torch.allclose(mu_belief, mu_dino, atol=1e-5)
     assert np.allclose(hist_belief, hist_dino, atol=1e-5)
+
+
+@pytest.mark.parametrize("n_init", [1, 2, 3])
+@pytest.mark.parametrize("kv_cache", [False, True])
+def test_dino_wm_rollout_belief_matches_step_by_step_predict(n_init, kv_cache):
+    """DinoWM.rollout_belief matches looping predict() for any history length 1..3 and leaves input belief untouched."""
+    model = _tiny_dino_wm(seed=11)
+    model._kv_cache = kv_cache
+    obs = _random_obs(model, b=2, t=n_init, seed=31)
+    belief = model.init_belief(obs)
+    # Simulate an MPC belief with real past actions on frames 0..n_init-2.
+    for t in range(n_init - 1):
+        obs_t = {k: v[:, t + 1 : t + 2] for k, v in obs.items()}
+        act_t = torch.randn(2, model.cfg.model_action_dim, generator=torch.Generator().manual_seed(40 + t))
+        belief = model.correct(model.predict(belief, act_t), obs_t)
+    z_before = belief.z.clone()
+
+    actions = torch.randn(2, 5, model.cfg.model_action_dim, generator=torch.Generator().manual_seed(50))
+    fast = model.rollout_belief(belief, actions)
+    step = belief
+    for j in range(actions.shape[1]):
+        step = model.predict(step, actions[:, j])
+
+    assert torch.equal(belief.z, z_before)                           # caller's belief is never mutated
+    assert torch.allclose(fast.z, step.z, atol=1e-5)
+    assert torch.equal(model.rollout_belief(belief, actions[:, :0]).z, z_before)
 
 
 def test_belief_cem_warm_start_early_stop_progress_and_errors():

@@ -168,6 +168,7 @@ class DinoWM(nn.Module):
     Belief-planning adapter (for K-WM's predict/correct loop; not in upstream DINO-WM)::
         init_belief(obs)              encode the first observation(s) into a DinoWMBelief
         predict(belief, action)       imagine one model step (5 env steps)
+        rollout_belief(belief, acts)  optional KV-cached multi-step rollout for belief_cem
         correct(belief, obs)          overwrite the last frame with a real observation
         decode(belief)                slice off the last frame's features for a planning cost
         encode_goal(obs)              encode a goal frame into a DinoWMGoal
@@ -360,6 +361,45 @@ class DinoWM(nn.Module):
             return self.predictor.forward_last(z.reshape(b, t * p, d)).reshape(b, 1, p, d)
         return self.predict_z(z)[:, -1:]
 
+    def _rollout_z(self, z: torch.Tensor, next_actions: torch.Tensor) -> torch.Tensor:
+        """Roll encoded frames ``z`` (b, n, P, D) forward ``next_actions.shape[1] + 1`` steps with optional KV cache.
+
+        ``z[:, -1]`` must already hold the action for step 0; ``next_actions``
+        has shape ``(b, total_steps - 1, A)`` and supplies the actions attached
+        to each newly predicted frame. Returns ``(b, n + total_steps, P, D)``.
+        """
+        b, n, p, d = z.shape
+        h = self.cfg.history
+        total_steps = next_actions.shape[1] + 1  # step 0 uses z[:, -1]'s action; remaining steps attach next_actions
+        # Prefix KV caching only pays off when starting below `history` frames (and at least 2 steps run),
+        # since earlier frames stay in the exact same pos_embedding slots until the sliding window shifts.
+        use_kv = self._kv_cache and n < h and total_steps > 1
+        kv_cache = None                          # per-layer (k, v) cache while cur_len <= history
+        cached_len = 0                           # how many prefix frames are currently in kv_cache
+
+        for step in range(total_steps):          # step 0..total_steps-2 also attach the next action
+            cur_len = z.shape[1]
+            if use_kv and cur_len <= h:
+                # Feed only the new frame(s) beyond cached_len; drop the cache once cur_len reaches h
+                # (the next step slides the window, shifting pos_embedding slots).
+                x_new = z[:, cached_len:].reshape(b, (cur_len - cached_len) * p, d)
+                keep_kv = cur_len < h and step < total_steps - 1
+                out = self.predictor.forward_cached(x_new, frame_offset=cached_len, kv_cache=kv_cache,
+                                                    return_kv=keep_kv)
+                if keep_kv:
+                    out, kv_cache = out
+                else:
+                    kv_cache = None              # free KV cache VRAM before sliding-window steps
+                cached_len = cur_len
+                z_new = out.reshape(b, 1, p, d)
+            else:
+                # Window has reached full history and shifted: predict from the last `history` frames.
+                z_new = self._predict_next(z[:, -h:])
+            if step < total_steps - 1:           # attach the action that will be taken from this imagined frame
+                z_new = self.replace_actions_from_z(z_new, next_actions[:, step : step + 1])
+            z = torch.cat([z, z_new], dim=1)     # grow along time; z keeps every frame, not just 3
+        return z
+
     def rollout(self, obs_0: Mapping[str, torch.Tensor], act: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """Open-loop imagination, exactly as visual_world_model.py:289-314 (used by ``planning.py``).
 
@@ -392,37 +432,7 @@ class DinoWM(nn.Module):
         """
         n = obs_0["visual"].shape[1]          # how many real frames the rollout starts from (1 when planning)
         z = self.encode(obs_0, act[:, :n])    # (b, n, P, 404): the real frames with their actions
-        b, _, p, d = z.shape
-        h = self.cfg.history
-        total_steps = act.shape[1] - n + 1    # number of next-frame predictions to make
-        # Prefix KV caching only pays off when starting below `history` frames (and at least 2 steps run),
-        # since earlier frames stay in the exact same pos_embedding slots until the sliding window shifts.
-        use_kv = self._kv_cache and n < h and total_steps > 1
-        kv_cache = None                       # per-layer (k, v) cache while cur_len <= history
-        cached_len = 0                        # how many prefix frames are currently in kv_cache
-
-        for step in range(total_steps):       # step 0..total_steps-2 also attach the next action
-            cur_len = z.shape[1]
-            if use_kv and cur_len <= h:
-                # Feed only the new frame(s) beyond cached_len; drop the cache once cur_len reaches h
-                # (the next step slides the window, shifting pos_embedding slots).
-                x_new = z[:, cached_len:].reshape(b, (cur_len - cached_len) * p, d)
-                keep_kv = cur_len < h and step < total_steps - 1
-                out = self.predictor.forward_cached(x_new, frame_offset=cached_len, kv_cache=kv_cache,
-                                                    return_kv=keep_kv)
-                if keep_kv:
-                    out, kv_cache = out
-                else:
-                    kv_cache = None           # free KV cache VRAM before sliding-window steps
-                cached_len = cur_len
-                z_new = out.reshape(b, 1, p, d)
-            else:
-                # Window has reached full history and shifted: predict from the last `history` frames.
-                z_new = self._predict_next(z[:, -h:])
-            if step < total_steps - 1:        # attach the action that will be taken from this imagined frame
-                t = n + step
-                z_new = self.replace_actions_from_z(z_new, act[:, t : t + 1])
-            z = torch.cat([z, z_new], dim=1)  # grow along time; z keeps every frame, not just 3
+        z = self._rollout_z(z, act[:, n:])    # (b, n + h + 1, P, 404)
         z_obs, _ = self.separate_emb(z)       # drop the action dims, keep visual and proprio
         return z_obs, z
 
@@ -468,6 +478,21 @@ class DinoWM(nn.Module):
         # Append and keep a sliding window of the last `history` frames.
         z = torch.cat([z, z_next], dim=1)[:, -self.cfg.history :]
         return DinoWMBelief(z=z)
+
+    def rollout_belief(self, belief: DinoWMBelief, actions: torch.Tensor) -> DinoWMBelief:
+        """Fast multi-step open-loop rollout for ``planner=belief_cem``, sharing ``rollout``'s KV-cache path.
+
+        actions: (b, horizon, frameskip * action_dim), normalized. Runs the exact
+        same prefix KV cache (``forward_cached``) and final-layer query trim
+        (``forward_last``) as ``rollout``, giving ``planner=belief_cem`` full
+        speed and kernel parity with ``planner=dino_wm_cem``.
+        """
+        if actions.shape[1] == 0:                                   # zero-step rollout returns a copy of belief
+            return DinoWMBelief(z=belief.z.clone())
+        z = belief.z[:, -self.cfg.history :].clone()                # never mutate caller's belief in place
+        z[:, -1, :, self._action] = self._tile(self.encode_act(actions[:, :1]))[:, 0]
+        z = self._rollout_z(z, actions[:, 1:])                      # exact same KV-cached loop as rollout()
+        return DinoWMBelief(z=z[:, -self.cfg.history :])            # keep sliding window of the last `history` frames
 
     def correct(self, belief: DinoWMBelief, obs: Mapping[str, torch.Tensor]) -> DinoWMBelief:
         """Belief-planning adapter: overwrite the predicted last frame with the real observation.
