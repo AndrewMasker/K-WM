@@ -38,7 +38,7 @@ From the real-loop belief on held-out episodes, roll **P** open-loop for H steps
 
 ## What K spends capacity on
 
-- **Pose probes (directly comparable across `kwm_patch` and `kwm_lp`).** Linear, stop-gradient readouts from **K** to T-block pose and pusher pose. Training loss falling while pose probes stagnate means **K** is spending capacity on irrelevant variation (or, in `kwm_lp`, static background cues).
+- **Pose probes (directly comparable across `kwm_patch` and `kwm_lp`).** Linear, stop-gradient ridge readouts from permutation-invariant pooled **K** statistics (`[mean, max, min, std]` over **K**'s token axis) to T-block pose and pusher pose. Training loss falling while pose probes stagnate means **K** is spending capacity on irrelevant variation (or, in `kwm_lp`, static background cues).
 - **Patch error map (`kwm_patch`).** `L_rec_viz` per patch averaged over a batch and drawn on the image: remaining error should sit on hard-to-predict, task-relevant regions (pusher and T block).
 
 ## Rollout stability

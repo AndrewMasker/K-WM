@@ -18,8 +18,27 @@ a state, the framework contract, and the belief-planning adapter), then
 planning.py (how DINO-WM itself plans).
 """
 
-from .model import DinoWM, DinoWMBelief, DinoWMConfig, DinoWMGoal, build, load_released_checkpoint
-from .planning import CEMConfig, objective_last, plan_cem, plan_mpc
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING
+
+from .config import CEMConfig, DinoWMConfig
+
+if TYPE_CHECKING:
+    from .model import DinoWM, DinoWMBelief, DinoWMGoal, build, load_released_checkpoint
+    from .planning import objective_last, plan_cem, plan_mpc
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "DinoWM": ".model",
+    "DinoWMBelief": ".model",
+    "DinoWMGoal": ".model",
+    "build": ".model",
+    "load_released_checkpoint": ".model",
+    "objective_last": ".planning",
+    "plan_cem": ".planning",
+    "plan_mpc": ".planning",
+}
 
 __all__ = [
     "DinoWM",
@@ -33,3 +52,12 @@ __all__ = [
     "plan_mpc",
     "build",
 ]
+
+
+def __getattr__(name: str):
+    """Lazily import torch-dependent symbols so ``kwm.models.dino_wm.config`` stays torch-free."""
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is not None:
+        module = importlib.import_module(module_name, __name__)
+        return getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

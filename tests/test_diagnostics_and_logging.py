@@ -58,11 +58,12 @@ def test_train_logs_window_mean_std_lr_grad_norm_and_tensorboard(fake_pusht, fak
     records = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
     train_recs = [r for r in records if "total_loss" in r]
     val_recs = [r for r in records if "val_total_loss" in r]
-    assert [r["step"] for r in train_recs] == [1, 2, 4]              # step 1 and every log_every=2
+    assert [r["step"] for r in train_recs] == [1, 2, 4, 5]           # step 1, every log_every=2, and tail flush at step 5
     assert len(val_recs) >= 1
     assert train_recs[0]["total_loss_std"] == 0.0                    # step 1 window has 1 sample
     assert train_recs[1]["total_loss_std"] == 0.0                    # step 2 window has only step 2
     assert train_recs[2]["total_loss_std"] >= 0.0                    # step 4 averages steps 3 and 4
+    assert train_recs[3]["total_loss_std"] == 0.0                    # tail step 5 window has 1 sample
     assert "delta_K_norm" in train_recs[2] and "delta_K_norm_std" in train_recs[2]
     assert "grad_norm_std" in train_recs[2] and "lr" in train_recs[2]
     assert "val_delta_K_norm" in val_recs[-1]
@@ -181,6 +182,47 @@ def test_rankme_and_ridge_math_sanity():
     m_dead = _fit_ridge(X_dead, Y_dead, ridge=1.0)
     X_val_shift = np.column_stack([rng.normal(size=(10, 4)), np.full((10, 1), 0.5)])
     assert np.all(np.abs(m_dead.predict(X_val_shift)) < 50.0)
+
+
+def test_pose_probes_are_permutation_invariant_over_K_tokens():
+    """Pooled K probe features and fitted pose probes are strictly invariant to per-sample K slot permutations."""
+    from types import SimpleNamespace
+
+    from kwm.suites.diagnostics import _evaluate_pose_probes, _pool_K_features
+
+    rng = np.random.default_rng(7)
+    n_train, n_val, n_K, d_K = 40, 16, 6, 8
+    K_train = rng.normal(size=(n_train, n_K, d_K)).astype(np.float32)
+    K_val = rng.normal(size=(n_val, n_K, d_K)).astype(np.float32)
+    # Build targets from pooled K statistics so ridge has real signal to fit.
+    feat_tr = _pool_K_features(K_train)
+    feat_va = _pool_K_features(K_val)
+    assert feat_tr.shape == (n_train, 4 * d_K)
+    W = rng.normal(size=(4 * d_K, 7)).astype(np.float32)
+    state_train = feat_tr @ W
+    state_val = feat_va @ W
+
+    # Randomly permute the n_K token slots independently for every single sample.
+    K_train_perm = np.stack([k[rng.permutation(n_K)] for k in K_train])
+    K_val_perm = np.stack([k[rng.permutation(n_K)] for k in K_val])
+    assert np.allclose(_pool_K_features(K_train_perm), feat_tr, atol=1e-6)
+
+    tr_a = [SimpleNamespace(K_closed=torch.from_numpy(K_train), states=state_train)]
+    va_a = [SimpleNamespace(K_closed=torch.from_numpy(K_val), states=state_val)]
+    ol_a = {1: [(K_val[i], state_val[i]) for i in range(4)]}
+
+    tr_b = [SimpleNamespace(K_closed=torch.from_numpy(K_train_perm), states=state_train)]
+    va_b = [SimpleNamespace(K_closed=torch.from_numpy(K_val_perm), states=state_val)]
+    ol_b = {1: [(K_val_perm[i], state_val[i]) for i in range(4)]}
+
+    res_a, scat_a, olp_a = _evaluate_pose_probes(tr_a, va_a, ol_a, ridge=1.0)
+    res_b, scat_b, olp_b = _evaluate_pose_probes(tr_b, va_b, ol_b, ridge=1.0)
+    for key in ("pusher_pos", "block_pos"):
+        assert res_a[key]["rmse_px"] == pytest.approx(res_b[key]["rmse_px"], abs=1e-6)
+        assert res_a[key]["r2"] == pytest.approx(res_b[key]["r2"], abs=1e-6)
+    assert res_a["block_angle"]["mae_deg"] == pytest.approx(res_b["block_angle"]["mae_deg"], abs=1e-6)
+    assert np.allclose(scat_a["pusher_pred"], scat_b["pusher_pred"], atol=1e-5)
+    assert olp_a["probe_pusher_rmse_px"] == pytest.approx(olp_b["probe_pusher_rmse_px"], abs=1e-6)
 
 
 def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_path, monkeypatch):

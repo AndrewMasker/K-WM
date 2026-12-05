@@ -46,17 +46,19 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 ## Running it
 
 ```bash
-uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false
+uv run python -m kwm.train experiment=kwm_patch_pusht
 uv run tensorboard --logdir runs/                          # live curves from <run_dir>/tb/
 uv run python -m kwm.plot runs/kwm_patch_pusht/<time>      # static PNG with mean +/- std bands
 ```
 
-[`kwm/train.py`](../../kwm/train.py) accumulates `total_loss`, every loss/diagnostic term, and pre-clip `grad_norm` across each `train.log_every` window on-device and logs window mean (`<k>`), window std (`<k>_std`), and current `lr` to `<run_dir>/metrics.jsonl`, plus `val_*` epoch averages. When `train.tensorboard` is enabled (`TrainSettings` in [`kwm/config/schema.py`](../../kwm/config/schema.py)), the same scalars are mirrored to `<run_dir>/tb/`.
+[`kwm/train.py`](../../kwm/train.py) accumulates `total_loss`, every loss/diagnostic term, and pre-clip `grad_norm` across each `train.log_every` window on-device and logs window mean (`<k>`), window std (`<k>_std`), and current `lr` to `<run_dir>/metrics.jsonl`, flushing any trailing steps at epoch end or when `train.steps` is reached. When `train.tensorboard` is enabled (`TrainSettings` in [`kwm/config/schema.py`](../../kwm/config/schema.py)), the same scalars are mirrored to `<run_dir>/tb/`.
+
+During long epochs, `train.val_every_steps` runs mid-epoch validation and `train.save_every_steps` atomically overwrites `<run_dir>/checkpoints/last.pt` (recording the batch offset so `train.resume` continues from the next batch in the same epoch without repeating earlier batches or accumulating extra checkpoint files). Set either to `0` to disable mid-epoch triggers; epoch-end validation and checkpointing always run.
 
 ## Data
 
 - Push-T trajectories (`pusht_noise`) with frames, actions, and agent state; see [../experiments/dino_wm_comparison.md](../experiments/dino_wm_comparison.md).
-- Observation tokens are read from the shared 14×14 DINOv2 feature cache (`kwm/data/cache.py`), avoiding running the frozen encoder during training.
+- By default (`data.use_cache=false`, `model.load_encoder=true`), training decodes video frames and runs the frozen DINOv2 encoder on the fly, avoiding the large disk footprint of a full token cache. An optional 14×14 DINOv2 feature cache (`kwm/data/cache.py`, `data.use_cache=true model.load_encoder=false`) is available when disk space allows or for episode subsets (`--episodes N` + `data.n_episodes=N`).
 - Actions are grouped into `frameskip`-step chunks (`5 × 2 = 10` dims on Push-T); one **K** step per chunk.
 
 ## Open questions
@@ -64,4 +66,4 @@ uv run python -m kwm.plot runs/kwm_patch_pusht/<time>      # static PNG with mea
 - Carrying detached **K** across consecutive windows of the same episode vs. fresh `_init_K` per window.
 - Growing `rollout_steps` during training vs. fixed `rollout_steps`.
 - Tuning `predictor.noise_scale` and `corrector.noise_scale` (including `0.0` ablations).
-- Scaling `tau`, `l_dyn`, and `l_rep` across different `K_norm` geometries (`rmsnorm`/`layernorm` vs. `sphericalnorm`).
+- Comparing `K_norm` geometries (`rmsnorm`, `layernorm`, `sphericalnorm`) now that `tau`, `gamma_var`, and `noise_scale` scale automatically with `K_coord_scale` (`kwm/models/kwm_core/norms.py`), and checking whether `l_dyn` / `l_rep` need any separate rescaling under `sphericalnorm`.

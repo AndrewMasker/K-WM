@@ -53,7 +53,20 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     i = int(s.goal_index)
     if i < 0:
         raise ValueError(f"suite.goal_index must be >= 0, got {i}")
+    valid = ("open_loop", "mpc")
+    bad = [m for m in s.modes if m not in valid]
+    if bad:                                                  # fail loudly before replaying goals
+        raise ValueError(f"unknown planning mode(s) {bad}; expected a subset of {list(valid)}")
+    if s.max_replans is not None and int(s.max_replans) < 1:  # 0 replans would execute nothing and leave runner.last_obs None
+        raise ValueError(f"suite.max_replans must be >= 1 or null, got {s.max_replans}")
+    if int(s.chunks_per_replan) < 1:
+        raise ValueError(f"suite.chunks_per_replan must be >= 1, got {s.chunks_per_replan}")
     cem = cem_config(cfg.planner, model)                     # checks the planner and model contract before the slow setup
+    if "mpc" in s.modes and int(s.chunks_per_replan) > cem.horizon:
+        raise ValueError(f"suite.chunks_per_replan ({s.chunks_per_replan}) must be <= planner.horizon ({cem.horizon})")
+    if getattr(model, "encoder", None) is None:              # simulator always produces raw RGB frames
+        raise ValueError("suite=viz requires an image encoder (model.encoder is None); "
+                         "re-run with model.load_encoder=true")
     # Sample goals 0..i in DINO-WM's order and keep only goal i.
     g = setup_goals(cfg, model, device, n=i + 1, keep=[i])
     model.eval()                                             # no dropout while planning
@@ -80,6 +93,9 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         log(f"[viz] goal {i} {mode}: {'SUCCESS' if success else 'FAIL'} (state dist {dist:.1f})")
         log(f"[viz]   video   {video}\n[viz]   image   {image}\n[viz]   episode {episode}")
     return results
+
+
+run.requires_encoder = True                                  # simulator produces raw RGB images (read by kwm/eval.py)
 
 
 def write_goal_media(folder: Path, goal_index: int, mode: str, frames: np.ndarray, goal: np.ndarray, success: bool,

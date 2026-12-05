@@ -381,6 +381,8 @@ def plan_belief_mpc(
     cfg = cfg or BeliefCEMConfig()
     if n_taken_actions < 1 or n_taken_actions > cfg.horizon:
         raise ValueError(f"n_taken_actions must be in [1, horizon={cfg.horizon}], got {n_taken_actions}")
+    if max_replans is not None and max_replans < 1:          # 0 replans would execute nothing and leave env unstepped
+        raise ValueError(f"max_replans must be >= 1 or None, got {max_replans}")
     model.eval()                                             # deterministic init_belief, predict, and correct
     init_gen = generator if init_generator is None else init_generator
     goal_gen = (generator if isinstance(generator, torch.Generator) else None) if goal_generator is None else goal_generator

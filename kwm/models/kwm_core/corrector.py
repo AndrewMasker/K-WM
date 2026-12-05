@@ -32,7 +32,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .blocks import Transformer
+from .blocks import Transformer , mark_cudagraph_step
 from .norms import K_noise_sigma , make_K_norm
 from .perception import PerceptionReadout
 
@@ -138,6 +138,7 @@ class Corrector(nn.Module):
         K_tokens = self.pair_proj(torch.cat([K , z_obs] , dim=-1))              # (B , n_K , 2 * d_K) -> (B , n_K , d_K), paired in place
         glob_tokens = z_glob + self.glob_emb                                    # (B , n_glob , d_K): add global slot/type embeddings
 
+        mark_cudagraph_step(self.transformer)                                   # safe under compile_mode="reduce-overhead" / "max-autotune"
         x = self.transformer(torch.cat([K_tokens , glob_tokens] , dim=1))       # (B , n_K + n_glob , d_K): cross-token mixing
 
         delta_K , _ = x.split([K.shape[1] , self.n_glob] , dim=1)               # keep the n_K knowledge rows, discard the n_glob global rows

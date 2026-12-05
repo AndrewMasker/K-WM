@@ -564,14 +564,31 @@ def _eval_angle_probe(probe: _RidgeModel, X: np.ndarray, angles: np.ndarray) -> 
     }
 
 
+def _pool_K_features(K: np.ndarray) -> np.ndarray:
+    """Permutation-invariant token-set summary for linear probes: ``(N, n_K, d_K) -> (N, 4 * d_K)``.
+
+    ``K`` is an unordered set of tokens initialized from fresh i.i.d. noise per
+    episode and updated by permutation-equivariant P and C, so slot index ``i``
+    carries no fixed meaning across episodes. Pooling ``[mean, max, min, std]``
+    over the token axis keeps the probe strictly permutation-invariant while
+    capturing both distributed (``mean``) and slot-localized (``max`` / ``min``
+    / ``std``) pose encodings without overfitting random slot bindings.
+    """
+    K64 = K.astype(np.float64)                                    # (N, n_K, d_K)
+    return np.concatenate(
+        [K64.mean(axis=1), K64.max(axis=1), K64.min(axis=1), K64.std(axis=1)],
+        axis=-1,
+    )                                                             # (N, 4 * d_K)
+
+
 def _evaluate_pose_probes(
     train_episodes: list[_EpisodeData], val_episodes: list[_EpisodeData],
     open_loop_pairs: dict[int, list[tuple[np.ndarray, np.ndarray]]], ridge: float,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, list[float]]]:
-    """Fit ridge pose probes on train K and evaluate on val closed-loop and open-loop K."""
-    X_tr = np.concatenate([ep.K_closed.numpy().reshape(ep.K_closed.shape[0], -1) for ep in train_episodes], axis=0)
+    """Fit permutation-invariant ridge pose probes on train K and evaluate on val closed-loop and open-loop K."""
+    X_tr = _pool_K_features(np.concatenate([ep.K_closed.numpy() for ep in train_episodes], axis=0))
     S_tr = np.concatenate([ep.states for ep in train_episodes], axis=0)  # (N_tr, 7)
-    X_va = np.concatenate([ep.K_closed.numpy().reshape(ep.K_closed.shape[0], -1) for ep in val_episodes], axis=0)
+    X_va = _pool_K_features(np.concatenate([ep.K_closed.numpy() for ep in val_episodes], axis=0))
     S_va = np.concatenate([ep.states for ep in val_episodes], axis=0)    # (N_va, 7)
 
     pusher_probe = _fit_ridge(X_tr, S_tr[:, 0:2], ridge)          # agent x, y in board pixels
@@ -588,7 +605,7 @@ def _evaluate_pose_probes(
     ol_probes: dict[str, list[float]] = {"probe_pusher_rmse_px": [], "probe_block_rmse_px": [], "probe_angle_mae_deg": []}
     for h in horizons:
         pairs = open_loop_pairs[h]
-        X_h = np.stack([k.reshape(-1) for k, _ in pairs], axis=0)
+        X_h = _pool_K_features(np.stack([k for k, _ in pairs], axis=0))  # (N_h, 4 * d_K)
         S_h = np.stack([st for _, st in pairs], axis=0)
         ol_probes["probe_pusher_rmse_px"].append(_eval_pos_probe(pusher_probe, X_h, S_h[:, 0:2])[0]["rmse_px"])
         ol_probes["probe_block_rmse_px"].append(_eval_pos_probe(block_probe, X_h, S_h[:, 2:4])[0]["rmse_px"])

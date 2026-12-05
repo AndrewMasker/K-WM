@@ -195,6 +195,18 @@ class Transformer(nn.Module):
         return self.final_norm(x_q)                                    # (B , n_q , dim)
 
 
+def mark_cudagraph_step(module: nn.Module) -> None:
+    """Mark a CUDA Graph step boundary before calling an in-place compiled ``nn.Module``.
+
+    K-WM calls compiled ``Transformer`` stacks repeatedly inside one training
+    window and across CEM rollouts. Marking each invocation keeps
+    ``perf.compile_mode="reduce-overhead"`` and ``"max-autotune"`` from
+    overwriting live output buffers across calls.
+    """
+    if getattr(module , "_compiled_call_impl" , None) is not None and hasattr(torch.compiler , "cudagraph_mark_step_begin"):
+        torch.compiler.cudagraph_mark_step_begin()
+
+
 def make_2d_sincos(h: int , w: int , dim: int) -> torch.Tensor:
     """Fixed 2D sine-cosine position codes for an ``h x w`` grid in row-major order: (h * w , dim).
 

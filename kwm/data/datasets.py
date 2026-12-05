@@ -126,7 +126,9 @@ class PushTTrajectories:
         else:
             self.shapes = ["T"] * len(states)
 
-        n = n_episodes or len(states)                                    # None (or 0) means every episode
+        if n_episodes is not None and n_episodes < 1:                    # negative values would silently slice from the end
+            raise ValueError(f"n_episodes must be >= 1 or None; got {n_episodes}")
+        n = n_episodes if n_episodes is not None else len(states)        # None means every episode
         states, actions, self.seq_lengths, self.shapes = states[:n], actions[:n], self.seq_lengths[:n], self.shapes[:n]
         proprio = states[..., :2].clone()                                # agent position
         if with_velocity:                                                # DINO-WM: with_velocity: true

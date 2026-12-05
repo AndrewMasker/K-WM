@@ -889,3 +889,215 @@ def test_kwm_patch_schedule_and_grad_clip_survive_resume_and_eval_composes(fake_
     assert lr_step6 == pytest.approx(1e-3 * lr_multiplier(6, total_steps=6, warmup_steps=2, schedule="cosine"))
     assert lr_step6 < lr_step3                                     # cosine decay kept decreasing from peak LR, not from resumed LR
 
+
+def test_register_schemas_is_torch_free():
+    """register_schemas() must not import torch (AGENTS.md invariant for fast Hydra startup)."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "from kwm.config.schema import register_schemas; "
+        "register_schemas(); "
+        "assert 'torch' not in sys.modules, 'register_schemas() imported torch'"
+    )
+    res = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_mid_epoch_checkpoint_val_and_resume(fake_pusht, tmp_path, monkeypatch):
+    """Mid-epoch save/val fire during long epochs, resume continues from step_in_epoch, and fused flag is preserved."""
+    import json
+
+    from kwm.runs import load_checkpoint, save_checkpoint
+    from kwm.train import _EpochShuffleSampler, train
+
+    # Sampler yields distinct permutations per epoch and slices cleanly from start_batch on mid-epoch resume.
+    sampler = _EpochShuffleSampler(n=20, base_seed=7, batch_size=4)
+    sampler.set_epoch(1, start_batch=0)
+    ep1_full = list(sampler)
+    sampler.set_epoch(1, start_batch=2)
+    ep1_tail = list(sampler)
+    assert ep1_tail == ep1_full[8:]                                # skips first 2 batches (8 samples) exactly
+    sampler.set_epoch(2, start_batch=0)
+    assert list(sampler) != ep1_full                               # epoch 2 gets a fresh seeded permutation
+
+    # load_checkpoint preserves the current optimizer's fused flag rather than overwriting it from the saved device.
+    p = torch.nn.Parameter(torch.zeros(4))
+    opt = torch.optim.AdamW([p], lr=1e-3)
+    opt.param_groups[0]["fused"] = True
+    ckpt_path = save_checkpoint(tmp_path / "fused_run", torch.nn.Linear(2, 2), [opt],
+                                epoch=1, step=3, step_in_epoch=3, epoch_done=False)
+    opt2 = torch.optim.AdamW([p], lr=1e-3)
+    opt2.param_groups[0]["fused"] = False
+    state = load_checkpoint(ckpt_path, torch.nn.Linear(2, 2), [opt2])
+    assert opt2.param_groups[0]["fused"] is False                  # kept current machine's fused setting
+    assert state.epoch == 1 and state.step == 3 and state.step_in_epoch == 3 and state.epoch_done is False
+
+    # Train a cached K-WM-Patch run with mid-epoch val (every 4) and save (every 3), stopping at step 5 of 12.
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    shared = [
+        "experiment=kwm_patch_pusht", "seed=5", f"data.root={fake_pusht}", "data.use_cache=true",
+        f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.epochs=2",
+        "train.batch_size=4", "train.num_workers=0", "train.val_batches=1", "train.log_every=2",
+        "train.save_every=1", "train.save_every_steps=3", "train.val_every_steps=4",
+        "train.tensorboard=false", "train.device=cpu", *TINY_KWM_PATCH,
+    ]
+    run1, run2 = tmp_path / "mid1", tmp_path / "mid2"
+    run1.mkdir(); run2.mkdir()
+    monkeypatch.chdir(run1)
+    train(compose_cfg("train", [*shared, "train.steps=5"]))
+    ckpt1 = torch.load(run1 / "checkpoints" / "last.pt", weights_only=True)
+    assert ckpt1["epoch"] == 1 and ckpt1["step"] == 5 and ckpt1["step_in_epoch"] == 5 and ckpt1["epoch_done"] is False
+    assert not (run1 / "checkpoints" / "epoch_1.pt").exists()      # periodic epoch snapshot waits for epoch completion
+    recs1 = [json.loads(line) for line in (run1 / "metrics.jsonl").read_text().splitlines()]
+    val_steps1 = [r["step"] for r in recs1 if "val_total_loss" in r]
+    assert 4 in val_steps1 and 5 in val_steps1                     # mid-epoch val at step 4 + exit val at step 5
+
+    # Resuming from mid-epoch last.pt finishes epoch 1 at step 12 (7 remaining batches, no duplicate epoch 1 start).
+    monkeypatch.chdir(run2)
+    train(compose_cfg("train", [*shared, "train.steps=12", f"train.resume={run1 / 'checkpoints' / 'last.pt'}"]))
+    ckpt2 = torch.load(run2 / "checkpoints" / "last.pt", weights_only=True)
+    assert ckpt2["epoch"] == 1 and ckpt2["step"] == 12 and ckpt2["epoch_done"] is True
+    assert (run2 / "checkpoints" / "epoch_1.pt").exists()          # written once epoch 1 actually completes
+
+
+def test_eval_run_auto_encoder_inherited_name_and_cli_model_overrides(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """kwm.eval auto-enables encoder for plan/viz, inherits run name, and validates model.* CLI overrides on run=."""
+    import subprocess
+    import sys
+
+    from kwm.eval import evaluate
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    run_dir = tmp_path / "kwm_run"
+    run_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    train(compose_cfg("train", [
+        "experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "data.use_cache=true",
+        f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.steps=1",
+        "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+        "train.tensorboard=false", "train.device=cpu", *TINY_KWM_PATCH,
+    ]))
+
+    # 1. suite=plan on a cache-trained run needs NO model.load_encoder=true and inherits name=kwm_patch_pusht.
+    plan_dir = tmp_path / "plan_auto"
+    plan_cfg = compose_cfg("eval", [
+        f"run={run_dir}", "suite=plan", "planner=belief_cem", "suite.n_goals=1",
+        "suite.modes=[open_loop]", "suite.visualize=false", f"results_dir={plan_dir}", "device=cpu", *TINY_CEM,
+    ])
+    plan_res = evaluate(plan_cfg)
+    assert plan_res["planner"]["name"] == "belief_cem"
+    jsons = list(plan_dir.glob("*.json"))
+    assert len(jsons) == 1 and jsons[0].name.startswith("kwm_patch_pusht_plan_")
+
+    # Explicit name= override is respected.
+    custom_dir = tmp_path / "plan_custom"
+    custom_cfg = compose_cfg("eval", [
+        f"run={run_dir}", "suite=plan", "planner=belief_cem", "name=custom_label", "suite.n_goals=1",
+        "suite.modes=[open_loop]", "suite.visualize=false", f"results_dir={custom_dir}", "device=cpu", *TINY_CEM,
+    ])
+    evaluate(custom_cfg, name_overridden=True)
+    assert any(p.name.startswith("custom_label_plan_") for p in custom_dir.glob("*.json"))
+
+    # 2. suite=diagnostics keeps load_encoder=false on the cached run and inherits the run name.
+    diag_dir = tmp_path / "diag_auto"
+    diag_cfg = compose_cfg("eval", [
+        f"run={run_dir}", "suite=diagnostics", "suite.n_episodes=1", "suite.max_steps=4",
+        "suite.open_loop_horizon=2", "suite.probe_episodes=0", "suite.visualize=false",
+        f"results_dir={diag_dir}", "device=cpu",
+    ])
+    evaluate(diag_cfg)
+    assert any(p.name.startswith("kwm_patch_pusht_diagnostics_") for p in diag_dir.glob("*.json"))
+
+    # 3. Subprocess CLI accepts kwm_patch-specific model.* overrides with run= (no KeyError against DinoWMConfig).
+    cli_dir = tmp_path / "cli_diag"
+    ok = subprocess.run([
+        sys.executable, "-m", "kwm.eval", f"run={run_dir}", "suite=diagnostics",
+        "suite.n_episodes=1", "suite.max_steps=4", "suite.open_loop_horizon=2",
+        "suite.probe_episodes=0", "suite.visualize=false",
+        "model.decoder.n_plan_patches=16", f"results_dir={cli_dir}", "device=cpu",
+    ], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert ok.returncode == 0, ok.stderr
+
+    # Subprocess CLI still rejects typos under model.* and still rejects explicit model= group swaps with run=.
+    typo = subprocess.run([
+        sys.executable, "-m", "kwm.eval", f"run={run_dir}", "suite=diagnostics",
+        "model.decoder.n_plan_patche=16", f"results_dir={cli_dir}", "device=cpu",
+    ], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert typo.returncode != 0
+
+    swap = subprocess.run([
+        sys.executable, "-m", "kwm.eval", f"run={run_dir}", "model=dino_wm",
+        "suite=diagnostics", f"results_dir={cli_dir}", "device=cpu",
+    ], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert swap.returncode != 0 and "come from the run's config" in (swap.stderr + swap.stdout)
+
+
+def test_early_validation_for_suites_data_and_train(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """Invalid data.n_episodes, train mid-epoch settings, suite MPC/modes settings, and missing encoder fail loudly."""
+    from kwm.config.schema import PlanSuiteConfig, PushTDataConfig, TrainSettings, VizSuiteConfig
+    from kwm.data.datasets import PushTTrajectories
+    from kwm.eval import evaluate
+    from kwm.planning.belief_cem import plan_belief_mpc
+    from kwm.train import train
+
+    monkeypatch.chdir(tmp_path)
+
+    # Dataset and schema dataclasses reject n_episodes < 1 and negative mid-epoch intervals.
+    with pytest.raises(ValueError, match="n_episodes"):
+        PushTTrajectories(fake_pusht / "val", n_episodes=0)
+    with pytest.raises(ValueError, match="n_episodes"):
+        PushTDataConfig(n_episodes=0)
+    with pytest.raises(ValueError, match="save_every_steps"):
+        TrainSettings(save_every_steps=-1)
+    with pytest.raises(ValueError, match="val_every_steps"):
+        TrainSettings(val_every_steps=-1)
+    for bad_train in ("train.save_every_steps=-1", "train.val_every_steps=-1"):
+        with pytest.raises(ValueError):
+            train(compose_cfg("train", [bad_train]))
+
+    # Suite schema and runtime validation reject max_replans < 1 and chunks_per_replan < 1.
+    with pytest.raises(ValueError, match="max_replans"):
+        PlanSuiteConfig(max_replans=0)
+    with pytest.raises(ValueError, match="chunks_per_replan"):
+        VizSuiteConfig(chunks_per_replan=0)
+    with pytest.raises(ValueError, match="max_replans"):
+        plan_belief_mpc(None, None, None, None, max_replans=0)     # fails before touching model/env
+    with pytest.raises(ValueError, match="max_replans"):
+        evaluate(compose_cfg("eval", [
+            "experiment=kwm_patch_pusht", "planner=belief_cem", "suite=plan", f"data.root={fake_pusht}",
+            "suite.max_replans=0", f"results_dir={tmp_path / 'bad_replans'}", "device=cpu", *TINY_KWM_PATCH, *TINY_CEM,
+        ]))
+    with pytest.raises(ValueError, match="chunks_per_replan"):
+        evaluate(compose_cfg("eval", [
+            "experiment=kwm_patch_pusht", "planner=belief_cem", "suite=viz", f"data.root={fake_pusht}",
+            "suite.chunks_per_replan=0", f"results_dir={tmp_path / 'bad_cpr'}", "device=cpu", *TINY_KWM_PATCH, *TINY_CEM,
+        ]))
+
+    # chunks_per_replan > planner.horizon fails loudly when mpc is enabled.
+    bad_chunk = compose_cfg("eval", [
+        "experiment=kwm_patch_pusht", "planner=belief_cem", "suite=plan", f"data.root={fake_pusht}",
+        "suite.modes=[mpc]", "suite.chunks_per_replan=6", "planner.horizon=5",
+        f"results_dir={tmp_path / 'bad_chunk'}", "device=cpu", *TINY_KWM_PATCH, *TINY_CEM,
+    ])
+    with pytest.raises(ValueError, match="chunks_per_replan"):
+        evaluate(bad_chunk)
+
+    # suite=viz validates suite.modes before loading goals, and both plan/viz fail cleanly if encoder is None.
+    bad_viz_mode = compose_cfg("eval", [
+        "experiment=kwm_patch_pusht", "planner=belief_cem", "suite=viz", f"data.root={fake_pusht}",
+        "suite.modes=[bogus]", f"results_dir={tmp_path / 'bad_viz_mode'}", "device=cpu", *TINY_KWM_PATCH, *TINY_CEM,
+    ])
+    with pytest.raises(ValueError, match="unknown planning mode"):
+        evaluate(bad_viz_mode)
+
+    for suite_name in ("plan", "viz"):
+        no_enc = compose_cfg("eval", [
+            "experiment=kwm_patch_pusht", "planner=belief_cem", f"suite={suite_name}", f"data.root={fake_pusht}",
+            "model.load_encoder=false", f"results_dir={tmp_path / f'no_enc_{suite_name}'}",
+            "device=cpu", *TINY_KWM_PATCH, *TINY_CEM,
+        ])
+        with pytest.raises(ValueError, match="requires an image encoder"):
+            evaluate(no_enc)

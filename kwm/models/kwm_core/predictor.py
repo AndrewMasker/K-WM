@@ -32,7 +32,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .blocks import Transformer
+from .blocks import Transformer , mark_cudagraph_step
 from .embeddings import Vec2TokensEmbedding
 from .norms import K_noise_sigma , make_K_norm
 
@@ -95,6 +95,7 @@ class Predictor(nn.Module):
             raise ValueError(f"expected 3D K (B, n_K, d_K), got shape {tuple(K.shape)}")
         A = self.action_emb(a)                                       # (B , d_a) -> (B , n_A , d_K); also checks a.ndim == 2
         x = torch.cat([K , A] , dim=1)                               # (B , n_K + n_A , d_K): joint set of K and action tokens
+        mark_cudagraph_step(self.transformer)                        # safe under compile_mode="reduce-overhead" / "max-autotune"
         x = self.transformer(x)                                      # (B , n_K + n_A , d_K): every token attends to every other
         delta_K , _ = x.split([K.shape[1] , self.n_A] , dim=1)       # keep the n_K knowledge rows, discard the n_A action rows
         delta_K = self.out_proj(delta_K)                             # (B , n_K , d_K): starts at 0 before training

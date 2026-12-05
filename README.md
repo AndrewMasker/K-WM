@@ -21,13 +21,13 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth
 # Retrain DINO-WM:
 uv run python -m kwm.train
-# Train K-WM-Patch, view live TensorBoard / plot curves, and run diagnostics + belief CEM planning:
-uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false
+# Train K-WM-Patch (from videos by default, no token cache needed), view live TensorBoard / plot curves, and evaluate:
+uv run python -m kwm.train experiment=kwm_patch_pusht
 uv run tensorboard --logdir runs/
 uv run python -m kwm.plot runs/kwm_patch_pusht/<time>
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem model.load_encoder=true
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem
 ```
 
 DINO-WM on Push-T is the default experiment, so the DINO-WM commands need no `experiment=`. See [docs/subsystems/dino_wm_baseline.md](docs/subsystems/dino_wm_baseline.md#running-it) for what the download fetches, training and the token cache.

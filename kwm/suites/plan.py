@@ -59,7 +59,18 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     bad = [m for m in s.modes if m not in valid]
     if bad:                                                 # fail loudly on typos like suite.modes=[openloop]
         raise ValueError(f"unknown planning mode(s) {bad}; expected a subset of {list(valid)}")
+    if int(s.n_goals) < 1:                                  # must evaluate at least one goal
+        raise ValueError(f"suite.n_goals must be >= 1, got {s.n_goals}")
+    if s.max_replans is not None and int(s.max_replans) < 1:  # 0 replans would skip execution and leave runner.states None
+        raise ValueError(f"suite.max_replans must be >= 1 or null, got {s.max_replans}")
+    if int(s.chunks_per_replan) < 1:                        # each replan must execute at least one chunk
+        raise ValueError(f"suite.chunks_per_replan must be >= 1, got {s.chunks_per_replan}")
     cem = cem_config(p, model)                              # checks the planner and model contract before the slow setup
+    if "mpc" in s.modes and int(s.chunks_per_replan) > cem.horizon:
+        raise ValueError(f"suite.chunks_per_replan ({s.chunks_per_replan}) must be <= planner.horizon ({cem.horizon})")
+    if getattr(model, "encoder", None) is None:             # simulator always produces raw RGB frames
+        raise ValueError("suite=plan requires an image encoder (model.encoder is None); "
+                         "re-run with model.load_encoder=true")
     g = setup_goals(cfg, model, device, s.n_goals)          # steps 1 and 2: 50 goals, replayed
     model.eval()                                            # no dropout while planning
     folder = out_stem(cfg)                                  # one .npz per goal and mode goes in here
@@ -86,6 +97,9 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         extra = f" after {m['replans']} replans" if mode == "mpc" else ""
         log(f"[plan] {mode} success {res['success_rate']:.3f}{extra}, in {fmt_time(res['seconds'])}")
     return results
+
+
+run.requires_encoder = True                                 # simulator produces raw RGB images (read by kwm/eval.py)
 
 
 def _write_media(folder: Path, g: GoalSet, runner: ReplayFromStart, m: dict[str, Any], mode: str, s,

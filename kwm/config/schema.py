@@ -68,9 +68,32 @@ class TrainSettings:
     device: str = "auto"               # auto = cuda if available
     log_every: int = 50                # log window mean/std metrics every N optimizer steps
     tensorboard: bool = True           # mirror logged scalars to <run_dir>/tb/ for TensorBoard
-    val_batches: Optional[int] = 50    # validation batches per epoch, from a fixed seeded shuffle of the val windows; null = all
+    val_batches: Optional[int] = 50    # validation batches per check, from a fixed seeded shuffle of the val windows; null = all
+    val_every_steps: int = 1000        # run mid-epoch validation every N optimizer steps (0 = end of epoch only)
     save_every: int = 10               # write a weights-only epoch_N.pt every N epochs (0 = last.pt only)
+    save_every_steps: int = 1000       # atomically refresh checkpoints/last.pt every N optimizer steps (0 = end of epoch only)
     resume: Optional[str] = None       # path to a run checkpoint (e.g. runs/.../checkpoints/last.pt) to continue
+
+    def __post_init__(self) -> None:
+        """Reject invalid loop counts and intervals at construction."""
+        if self.epochs < 1:                                            # at least one epoch
+            raise ValueError(f"train.epochs must be >= 1; got {self.epochs}")
+        if self.steps is not None and self.steps < 1:                  # step budget must be positive when set
+            raise ValueError(f"train.steps must be >= 1 or null; got {self.steps}")
+        if self.batch_size < 1:                                        # DataLoader batch size must be positive
+            raise ValueError(f"train.batch_size must be >= 1; got {self.batch_size}")
+        if self.num_workers < 0:                                       # worker count cannot be negative
+            raise ValueError(f"train.num_workers must be >= 0; got {self.num_workers}")
+        if self.log_every < 1:                                         # modulo by <= 0 would fail or never log
+            raise ValueError(f"train.log_every must be >= 1; got {self.log_every}")
+        if self.val_batches is not None and self.val_batches < 0:      # negative slice would drop windows from the end
+            raise ValueError(f"train.val_batches must be >= 0 or null; got {self.val_batches}")
+        if self.val_every_steps < 0:                                   # 0 disables mid-epoch validation
+            raise ValueError(f"train.val_every_steps must be >= 0; got {self.val_every_steps}")
+        if self.save_every < 0:                                        # 0 disables periodic epoch_N.pt snapshots
+            raise ValueError(f"train.save_every must be >= 0; got {self.save_every}")
+        if self.save_every_steps < 0:                                  # 0 disables mid-epoch last.pt saves
+            raise ValueError(f"train.save_every_steps must be >= 0; got {self.save_every_steps}")
 
 
 @dataclass
@@ -132,6 +155,11 @@ class PushTDataConfig:
     action_chunk: int = 5                                                # frameskip: env actions per model step
     proprio_dim: int = 4                                                 # agent x, y, vx, vy
 
+    def __post_init__(self) -> None:
+        """Reject non-positive episode caps instead of slicing from the end."""
+        if self.n_episodes is not None and self.n_episodes < 1:          # negative values would silently drop trailing episodes
+            raise ValueError(f"data.n_episodes must be >= 1 or null; got {self.n_episodes}")
+
 
 @dataclass
 class PushTEnvConfig:
@@ -157,6 +185,19 @@ class _BasePlanSuiteConfig:
     scale: int = 2                                                 # enlarge the 224 px frames this many times
     hold_seconds: float = 1.0                                      # hold the last frame so the outcome can be read
 
+    def __post_init__(self) -> None:
+        """Reject invalid MPC and media settings at construction."""
+        if self.max_replans is not None and self.max_replans < 1:  # 0 replans would execute nothing and leave runner.states None
+            raise ValueError(f"suite.max_replans must be >= 1 or null; got {self.max_replans}")
+        if self.chunks_per_replan < 1:                             # each replan must execute at least one chunk
+            raise ValueError(f"suite.chunks_per_replan must be >= 1; got {self.chunks_per_replan}")
+        if self.fps < 1:                                           # video frame rate must be positive
+            raise ValueError(f"suite.fps must be >= 1; got {self.fps}")
+        if self.scale < 1:                                         # enlargement factor must be positive
+            raise ValueError(f"suite.scale must be >= 1; got {self.scale}")
+        if self.hold_seconds < 0:                                  # hold duration cannot be negative
+            raise ValueError(f"suite.hold_seconds must be >= 0; got {self.hold_seconds}")
+
 
 @dataclass
 class PlanSuiteConfig(_BasePlanSuiteConfig):
@@ -167,6 +208,12 @@ class PlanSuiteConfig(_BasePlanSuiteConfig):
     modes: list[str] = field(default_factory=lambda: ["open_loop", "mpc"])
     visualize: bool = True                                         # also write each goal's mp4 and PNG (kwm/suites/viz.py)
 
+    def __post_init__(self) -> None:
+        """Validate shared plan settings plus ``n_goals``."""
+        super().__post_init__()
+        if self.n_goals < 1:                                       # must evaluate at least one goal
+            raise ValueError(f"suite.n_goals must be >= 1; got {self.n_goals}")
+
 
 @dataclass
 class VizSuiteConfig(_BasePlanSuiteConfig):
@@ -175,6 +222,12 @@ class VizSuiteConfig(_BasePlanSuiteConfig):
     name: str = "viz"
     goal_index: int = 0                                            # which goal (0-49 matches the plan suite)
     modes: list[str] = field(default_factory=lambda: ["open_loop"])
+
+    def __post_init__(self) -> None:
+        """Validate shared plan settings plus ``goal_index``."""
+        super().__post_init__()
+        if self.goal_index < 0:                                    # negative index would sample wrong goal count
+            raise ValueError(f"suite.goal_index must be >= 0; got {self.goal_index}")
 
 
 @dataclass
