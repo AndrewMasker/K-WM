@@ -39,6 +39,10 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, detach `K_closed[:, start_index]`, roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match` and `L_roll_prop`.
 3. **Visual grounding:** Subclass computes its visual terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached).
 
+## Optimization
+
+`KWMBase.configure_optimizers` ([`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py)) builds one AdamW optimizer with `weight_decay` applied to linear/convolution weights only (biases, norms, and learned query/modality parameters stay at `0.0`). `KWMBase.optimization_settings` passes `grad_clip`, `warmup_steps`, and `lr_schedule` (`"constant"` or `"cosine"`, stateless in step count so `train.resume` continues on the exact schedule) to [`kwm/train.py`](../../kwm/train.py). Defaults live in `KWMCoreConfig` ([`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)).
+
 ## Running it
 
 ```bash

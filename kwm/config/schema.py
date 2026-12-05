@@ -23,6 +23,8 @@ from typing import Any, Optional
 
 from hydra.core.config_store import ConfigStore
 
+LR_SCHEDULES = ("constant", "cosine")  # allowed lr_schedule names for kwm/train.py
+
 
 @dataclass
 class PerfSettings:

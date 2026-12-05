@@ -20,6 +20,9 @@ Kept free of torch so Hydra schemas load without importing PyTorch or model code
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
+
+from kwm.config.schema import LR_SCHEDULES
 
 
 @dataclass
@@ -41,11 +44,13 @@ class PredictorConfig:
     depth: int = 6                      # depth of the predictor's transformer
     n_heads: int = 8                    # attention heads for the predictor; must divide d_K
     hidden_ratio: float = 4.0           # MLP expansion factor inside the predictor's transformer
-    dropout: float = 0.0                # dropout for the predictor during training
-    noise_scale: float = 0.05           # train-time Gaussian noise scale before K_norm (fraction of per-dim token scale; 0 disables)
+    dropout: float = 0.1                # dropout for the predictor during training (matches DINO-WM / LeWM)
+    noise_scale: float = 0.02           # train-time Gaussian noise scale before K_norm (fraction of per-dim token scale; 0 disables)
 
     def __post_init__(self) -> None:
-        """Reject negative noise scales at startup."""
+        """Reject invalid dropout rates and negative noise scales at startup."""
+        if not 0.0 <= self.dropout < 1.0:                            # PyTorch Dropout requires [0, 1)
+            raise ValueError(f"predictor.dropout must be in [0, 1); got {self.dropout}")
         if self.noise_scale < 0:                                     # noise std is non-negative
             raise ValueError(f"predictor.noise_scale must be >= 0; got {self.noise_scale}")
 
@@ -57,11 +62,13 @@ class CorrectorConfig:
     depth: int = 6                      # depth of the corrector's transformer
     n_heads: int = 8                    # attention heads for the corrector; must divide d_K
     hidden_ratio: float = 4.0           # MLP expansion factor inside the corrector's transformer
-    dropout: float = 0.0                # dropout for the corrector during training
+    dropout: float = 0.1                # dropout for the corrector during training (matches DINO-WM / LeWM)
     noise_scale: float = 0.05           # train-time Gaussian noise scale before K_norm (turns L_rep into an information price; 0 disables)
 
     def __post_init__(self) -> None:
-        """Reject negative noise scales at startup."""
+        """Reject invalid dropout rates and negative noise scales at startup."""
+        if not 0.0 <= self.dropout < 1.0:                            # PyTorch Dropout requires [0, 1)
+            raise ValueError(f"corrector.dropout must be in [0, 1); got {self.dropout}")
         if self.noise_scale < 0:                                     # noise std is non-negative
             raise ValueError(f"corrector.noise_scale must be >= 0; got {self.noise_scale}")
 
@@ -74,7 +81,12 @@ class ProprioReadoutConfig:
     depth: int = 1                      # depth of the readout's cross-attention transformer
     n_heads: int = 4                    # attention heads for the readout; must divide d_prop
     hidden_ratio: float = 4.0           # MLP expansion factor inside the readout's transformer
-    dropout: float = 0.0                # dropout for the readout during training
+    dropout: float = 0.1                # dropout for the readout during training
+
+    def __post_init__(self) -> None:
+        """Reject invalid dropout rates at startup."""
+        if not 0.0 <= self.dropout < 1.0:                            # PyTorch Dropout requires [0, 1)
+            raise ValueError(f"proprio_readout.dropout must be in [0, 1); got {self.dropout}")
 
 
 @dataclass
@@ -82,20 +94,20 @@ class CoreLossConfig:
     """Shared filter and proprioception loss settings for ``KWMBase._run_filter_losses`` (see docs/method_overview.md)."""
 
     # Windows and open-loop rollouts
-    window_len: int = 21                # frames per training window: n * rollout_steps + 1, so the rollout chunks tile it
-    rollout_steps: int = 4              # P steps per open-loop chunk (0 skips Stage 2 open-loop rollouts)
+    window_len: int = 11                # frames per training window: 2 * rollout_steps + 1 (55 env steps; fits >= 100-step Push-T episodes)
+    rollout_steps: int = 5              # P steps per open-loop chunk (matches Push-T planning horizon = 5; 0 skips Stage 2)
     rollout_stride: int = 1             # frames between chunk starts: 1 starts a chunk at every frame, rollout_steps tiles them
 
     # Loss weights (each term is multiplied by its l_<term>)
-    l_prop: float = 1.0                 # L_prop: proprio readout of the corrected states vs. the measured proprio (0 disables)
-    l_dyn: float = .5                   # L_dyn: P's prediction K_hat vs. C's corrected K (trains P)
-    l_rep: float = .1                   # L_rep: C's corrected K vs. P's prediction K_hat (keeps C's corrections small)
-    l_var: float = 1.0                  # L_var: floor on the across-batch std of K and z_obs
-    l_roll_match: float = .1            # L_roll_match: open-loop K_hats vs. the closed-loop Ks at the same steps
-    l_roll_prop: float = .1             # L_roll_prop: proprio readout of the open-loop states vs. the real proprio
+    l_prop: float = 0.1                 # L_prop: proprio readout of the corrected states vs. measured proprio (scaled for 4 dims vs. visual patches; 0 disables)
+    l_dyn: float = 0.5                  # L_dyn: P's prediction K_hat vs. C's corrected K (DreamerV3 5:1 balance against l_rep)
+    l_rep: float = 0.1                  # L_rep: C's corrected K vs. P's prediction K_hat (keeps C's corrections small)
+    l_var: float = 0.1                  # L_var: gentle collapse backstop on the across-batch std of K and z_obs
+    l_roll_match: float = 0.5           # L_roll_match: open-loop K_hats vs. closed-loop Ks at matching steps (matches l_dyn, PlaNet overshooting)
+    l_roll_prop: float = 0.05           # L_roll_prop: proprio readout of the open-loop states vs. real proprio
 
     # Floors
-    tau: float = .01                    # free distance: L_dyn, L_rep and L_roll_match do not penalize distances below this
+    tau: float = 1e-3                   # free distance: RMS ~0.032 across all tokens (< corrector.noise_scale), so L_dyn/L_rep stay active on real errors
     # RMSNorm/LayerNorm pin per-token RMS to 1, so 1.0 sits at the ceiling and penalizes shared non-zero means.
     # Scale by 1 / sqrt(d_K) if ablating sphericalnorm.
     gamma_var: float = 0.5              # std that L_var asks of every position of K and z_obs, across the batch
@@ -145,15 +157,29 @@ class KWMCoreConfig:
     corrector: CorrectorConfig = field(default_factory=CorrectorConfig)
     proprio_readout: ProprioReadoutConfig = field(default_factory=ProprioReadoutConfig)
 
-    # Optimizers (read by configure_optimizers)
-    lr: float = 5e-4
+    # Optimization (read by configure_optimizers and optimization_settings in base.py)
+    lr: float = 3e-4                    # peak AdamW learning rate (TD-MPC2 / pre-norm transformer BPTT)
+    weight_decay: float = 1e-2          # AdamW weight decay on linear/conv weights only (biases, norms and embeddings get 0)
+    grad_clip: Optional[float] = 1.0    # max global L2 gradient norm (LeWM / ViT; null disables)
+    warmup_steps: int = 1000            # linear LR warmup steps (DreamerV3; 0 disables)
+    lr_schedule: str = "cosine"         # constant | cosine (LeWM / ViT cosine decay to 0 after warmup)
 
     def __post_init__(self) -> None:
-        """Reject invalid knowledge-state counts at startup."""
+        """Reject invalid knowledge-state counts and optimization settings at startup."""
         if self.n_K < 1:                                               # K must hold at least one token
             raise ValueError(f"n_K must be >= 1; got {self.n_K}")
         if self.init_belief_steps < 1:                                 # K_0 must run C on O_0 at least once
             raise ValueError(f"init_belief_steps must be >= 1; got {self.init_belief_steps}")
+        if self.lr <= 0:                                               # learning rate must be strictly positive
+            raise ValueError(f"lr must be > 0; got {self.lr}")
+        if self.weight_decay < 0:                                      # weight decay is non-negative
+            raise ValueError(f"weight_decay must be >= 0; got {self.weight_decay}")
+        if self.grad_clip is not None and self.grad_clip <= 0:         # max grad norm must be positive when enabled
+            raise ValueError(f"grad_clip must be > 0 or None; got {self.grad_clip}")
+        if self.warmup_steps < 0:                                      # warmup count is non-negative
+            raise ValueError(f"warmup_steps must be >= 0; got {self.warmup_steps}")
+        if self.lr_schedule not in LR_SCHEDULES:                       # fail loudly on unknown schedule names
+            raise ValueError(f"lr_schedule must be one of {LR_SCHEDULES}; got {self.lr_schedule!r}")
 
     @property
     def model_action_dim(self) -> int:

@@ -33,12 +33,14 @@ class DecoderConfig:
     n_heads: int = 8                    # attention heads for the decoder; must divide d_dec
     d_pos: int = 64                     # width of the visual sin-cos position code; must be divisible by 4
     hidden_ratio: float = 4.0           # MLP expansion factor inside the decoder's transformer
-    dropout: float = 0.0                # dropout for the decoder during training
+    dropout: float = 0.1                # dropout for the decoder during training (matches DINO-WM / LeWM)
     viz_target_layernorm: bool = True   # whether to use parameter-free layernorm on the visual targets
     n_plan_patches: Optional[int] = None  # visual patches scored in goal_cost (None = all n_patches, e.g. 64 for subset ablation)
 
     def __post_init__(self) -> None:
-        """Reject non-positive planning patch counts at startup."""
+        """Reject invalid dropout rates and non-positive planning patch counts at startup."""
+        if not 0.0 <= self.dropout < 1.0:                              # PyTorch Dropout requires [0, 1)
+            raise ValueError(f"decoder.dropout must be in [0, 1); got {self.dropout}")
         if self.n_plan_patches is not None and self.n_plan_patches < 1:  # planning must score at least one patch
             raise ValueError(f"decoder.n_plan_patches must be >= 1 or None; got {self.n_plan_patches}")
 
@@ -52,7 +54,7 @@ class PatchLossConfig(CoreLossConfig):
 
     # Visual patch loss weights (each term is multiplied by its l_<term>)
     l_rec_viz: float = 1.0              # L_rec_viz: decoded visual tokens of the corrected states vs. the real frames
-    l_roll_rec_viz: float = .1          # L_roll_rec_viz: decoded visual tokens of the open-loop states vs. the real frames
+    l_roll_rec_viz: float = 0.5         # L_roll_rec_viz: decoded visual tokens of the open-loop states vs. the real frames (matches l_roll_match)
 
     def __post_init__(self) -> None:
         """Validate inherited core loss settings plus ``n_rec_patches``."""
