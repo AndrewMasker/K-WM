@@ -38,7 +38,10 @@ From the real-loop belief on held-out episodes, roll **P** open-loop for H steps
 
 ## What K spends capacity on
 
-- **Pose probes (directly comparable across `kwm_patch` and `kwm_lp`).** Linear, stop-gradient ridge readouts from permutation-invariant pooled **K** statistics (`[mean, max, min, std]` over **K**'s token axis) to T-block pose and pusher pose. Training loss falling while pose probes stagnate means **K** is spending capacity on irrelevant variation (or, in `kwm_lp`, static background cues).
+- **Pose probes (directly comparable across `kwm_patch` and `kwm_lp`).** Stop-gradient readouts from **K** to T-block pose and pusher pose, run in two complementary forms on both closed-loop val states and open-loop rollouts:
+  - **Pooled ridge:** closed-form linear ridge on permutation-invariant `[mean, max, min, std]` statistics over **K**'s token axis (measures globally linear readability).
+  - **Cross-attention:** a 1-layer, no-MLP multi-head cross-attention probe (`suite.probe_attn_heads`, tracking the model's decoder/readout head count by default) that measures content-addressable readability and reports per-target attention entropy plus pusher/T-block slot overlap.
+  - Training loss falling while both probes stagnate means **K** is spending capacity on irrelevant variation (or, in `kwm_lp`, static background cues); ridge staying weak while cross-attention is strong indicates slot-specialized content addressing.
 - **Patch error map (`kwm_patch`).** `L_rec_viz` per patch averaged over a batch and drawn on the image: remaining error should sit on hard-to-predict, task-relevant regions (pusher and T block).
 
 ## Rollout stability
