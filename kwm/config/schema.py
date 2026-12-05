@@ -68,7 +68,7 @@ class TrainSettings:
     device: str = "auto"               # auto = cuda if available
     log_every: int = 50                # log window mean/std metrics every N optimizer steps
     tensorboard: bool = True           # mirror logged scalars to <run_dir>/tb/ for TensorBoard
-    val_batches: Optional[int] = 50    # validation batches per epoch; null = all
+    val_batches: Optional[int] = 50    # validation batches per epoch, from a fixed seeded shuffle of the val windows; null = all
     save_every: int = 10               # write a weights-only epoch_N.pt every N epochs (0 = last.pt only)
     resume: Optional[str] = None       # path to a run checkpoint (e.g. runs/.../checkpoints/last.pt) to continue
 
