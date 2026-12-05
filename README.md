@@ -21,8 +21,11 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth
 # Retrain DINO-WM:
 uv run python -m kwm.train
-# Train K-WM-Patch and evaluate it with the belief CEM planner:
+# Train K-WM-Patch, view live TensorBoard / plot curves, and run diagnostics + belief CEM planning:
 uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false
+uv run tensorboard --logdir runs/
+uv run python -m kwm.plot runs/kwm_patch_pusht/<time>
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem model.load_encoder=true
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem model.load_encoder=true
 ```
@@ -31,11 +34,12 @@ DINO-WM on Push-T is the default experiment, so the DINO-WM commands need no `ex
 
 ## Code layout
 
-The DINO-WM baseline, shared belief planner (`planner=belief_cem`), and the pipeline they run on are complete. The shared K-WM predict-correct filter lives in `kwm/models/kwm_core/` and the patch-grounded variant lives in `kwm/models/kwm_patch/`, training (`experiment=kwm_patch_pusht`) and evaluating (`planner=belief_cem` on `suite=plan` and `suite=viz`) through the shared pipeline. The $L_p$-grounded variant (`kwm_lp`) and the future stochastic extension are designed in `docs/` with no code yet.
+The DINO-WM baseline, shared belief planner (`planner=belief_cem`), and the pipeline they run on are complete. The shared K-WM predict-correct filter lives in `kwm/models/kwm_core/` and the patch-grounded variant lives in `kwm/models/kwm_patch/`, training (`experiment=kwm_patch_pusht`) and evaluating (`planner=belief_cem` on `suite=plan`, `suite=viz`, and `suite=diagnostics`) through the shared pipeline. The $L_p$-grounded variant (`kwm_lp`) and the future stochastic extension are designed in `docs/` with no code yet.
 
 ```
 kwm/
   train.py  eval.py      entry points (python -m kwm.train / kwm.eval)
+  plot.py                training curve plotter (python -m kwm.plot <run_dir>...)
   perf.py                precision, attention backend, torch.compile, fused AdamW
   registry.py            finds a model or suite from its config name (name = module name)
   runs.py                run folders: config, metrics, checkpoints
@@ -52,9 +56,11 @@ kwm/
                          corrector.py, proprio.py, base.py
   models/kwm_patch/      Patch-grounded K-WM: config.py (KWMPatchConfig, DecoderConfig, PatchLossConfig),
                          decoder.py (vision-only D), model.py (KWMPatch, PatchGoal)
-  suites/                plan.py, viz.py (one goal as a video), common.py (shared helpers), episodes.py (saved episodes)
+  suites/                plan.py, viz.py (one goal as a video), diagnostics.py (K-WM health/rollout/probe suite),
+                         common.py (shared helpers), episodes.py (saved episodes)
 configs/                 train.yaml, eval.yaml, and groups data/ model/ planner/ suite/ experiment/
-tests/                   test_dino_wm.py, test_kwm_patch.py, test_belief_planning.py, test_pipeline.py, test_download.py, test_progress.py
+tests/                   test_dino_wm.py, test_kwm_patch.py, test_belief_planning.py, test_pipeline.py,
+                         test_download.py, test_progress.py, test_diagnostics_and_logging.py
 ```
 
 Every setting is defined once in a dataclass (DINO-WM's in `kwm/models/dino_wm/config.py`, the belief planner's in `kwm/planning/config.py`, K-WM's shared filter in `kwm/models/kwm_core/config.py`, K-WM-Patch's in `kwm/models/kwm_patch/config.py`, the top level plus data and suite groups in `kwm/config/schema.py`). Hydra checks the YAML and the command line against the dataclasses, so a misspelled key or wrong type fails at startup.

@@ -47,7 +47,11 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 
 ```bash
 uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false
+uv run tensorboard --logdir runs/                          # live curves from <run_dir>/tb/
+uv run python -m kwm.plot runs/kwm_patch_pusht/<time>      # static PNG with mean +/- std bands
 ```
+
+[`kwm/train.py`](../../kwm/train.py) accumulates `total_loss`, every loss/diagnostic term, and pre-clip `grad_norm` across each `train.log_every` window on-device and logs window mean (`<k>`), window std (`<k>_std`), and current `lr` to `<run_dir>/metrics.jsonl`, plus `val_*` epoch averages. When `train.tensorboard` is enabled (`TrainSettings` in [`kwm/config/schema.py`](../../kwm/config/schema.py)), the same scalars are mirrored to `<run_dir>/tb/`.
 
 ## Data
 

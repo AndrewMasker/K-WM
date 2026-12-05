@@ -97,12 +97,13 @@ uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem pla
 
 ---
 
-## 4. Switching suites (`suite=plan` vs. `suite=viz`)
+## 4. Switching suites (`suite=plan`, `suite=viz`, `suite=diagnostics`) and plotting
 
 | Suite | Purpose | Key overrides |
 | --- | --- | --- |
 | `suite=plan` | Multi-goal Push-T benchmark (`kwm/suites/plan.py`). Writes one results JSON plus per-goal `.npz`, `.mp4`, and `.png`. | `suite.n_goals=50`, `suite.visualize=false` (skip videos/PNGs, keep `.npz`), `suite.modes=...` |
 | `suite=viz` | Single-goal run saved as an executed-vs-goal `.mp4`, a start/final/goal `.png`, and an `.npz` (`kwm/suites/viz.py`). | `suite.goal_index=7`, `suite.modes=...`, `suite.fps=10`, `suite.scale=2`, `suite.hold_seconds=1.0` |
+| `suite=diagnostics` | K-WM belief stability over full episodes, open-loop horizon error vs. baselines, collapse/RankMe/attention entropy, spatial patch error maps, and linear ridge pose probes (`kwm/suites/diagnostics.py`). Works directly on cached tokens without loading DINOv2. | `suite.n_episodes=...`, `suite.open_loop_horizon=...`, `suite.probe_episodes=0`, `suite.visualize=false` |
 
 ```bash
 # Multi-goal eval without rendering videos (faster):
@@ -110,6 +111,14 @@ uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=plan suite.n_goa
 
 # Single goal video (goal_index=7 is goal 7 of suite=plan's goal set for the same suite.seed):
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem model.load_encoder=true
+
+# K-WM diagnostics (writes JSON + 4 PNGs under results/):
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics name=kwm_patch_pusht
+
+# Plot training curves from metrics.jsonl (single run or multi-run comparison) or launch TensorBoard:
+uv run python -m kwm.plot runs/kwm_patch_pusht/<time>
+uv run python -m kwm.plot runs/kwm_patch_pusht/<run1> runs/kwm_patch_pusht/<run2> --labels run1 run2 -o compare.png
+uv run tensorboard --logdir runs/
 ```
 
 ---

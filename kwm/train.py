@@ -124,17 +124,57 @@ def to_device(x: Any, device: torch.device) -> Any:
     return x
 
 
+class _MetricWindow:
+    """Accumulate scalar tensors across a ``log_every`` window without intermediate GPU syncs.
+
+    Each step appends a detached float32 0-d tensor per key (a few bytes on
+    device). ``flush()`` stacks all keys into one ``(n_keys, n_steps)`` tensor,
+    computes exact window mean and population std on device, and copies every
+    number to CPU in a single ``.tolist()`` transfer.
+    """
+
+    def __init__(self) -> None:
+        """Start an empty window."""
+        self._buf: dict[str, list[torch.Tensor]] = {}          # key -> list of 0-d float32 tensors
+
+    def update(self, values: dict[str, torch.Tensor]) -> None:
+        """Append one step's detached scalar tensors."""
+        for k, v in values.items():
+            self._buf.setdefault(k, []).append(v.detach().float())
+
+    def flush(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Return ``(means, stds)`` as Python floats and clear the window."""
+        if not self._buf:
+            return {}, {}
+        keys = list(self._buf)
+        # (n_keys, n_steps): stack every key's history together so one .tolist() syncs the whole window.
+        mat = torch.stack([torch.stack(self._buf[k]) for k in keys], dim=0)
+        means = mat.mean(dim=1)                                 # (n_keys,)
+        stds = mat.std(dim=1, unbiased=False) if mat.shape[1] > 1 else torch.zeros_like(means)
+        mean_vals, std_vals = torch.stack([means, stds], dim=0).tolist()
+        self._buf.clear()
+        return dict(zip(keys, mean_vals, strict=True)), dict(zip(keys, std_vals, strict=True))
+
+
+def _total_grad_norm(params: list[torch.nn.Parameter], device: torch.device) -> torch.Tensor:
+    """Read-only global L2 norm of every non-None gradient in ``params`` (used when ``grad_clip`` is None)."""
+    norms = [p.grad.detach().float().norm(2) for p in params if p.grad is not None]
+    if not norms:
+        return torch.zeros((), device=device)
+    return torch.linalg.vector_norm(torch.stack(norms), ord=2)
+
+
 @torch.inference_mode()
 def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batches: int | None,
              seed: int | None = None) -> dict[str, float]:
-    """Average each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix.
+    """Average ``total_loss`` and each loss part over (up to ``max_batches``) validation batches. Keys get a ``val_`` prefix.
 
     When ``seed`` is given, runs inside ``torch.random.fork_rng`` seeded with
     ``seed`` so stochastic loss steps (K_0 initialization, random patch
     subsampling) are identical across epochs and never mutate the training RNG.
     """
     model.eval()                                            # dropout off
-    totals: dict[str, float] = {}                           # running sum of each loss part
+    totals: dict[str, float] = {}                           # running sum of total_loss and each loss part
     n = 0                                                   # batches seen
     fork_devices = [device.index or 0] if device.type == "cuda" else []
     with torch.random.fork_rng(devices=fork_devices, enabled=seed is not None):
@@ -144,7 +184,8 @@ def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batch
             if max_batches is not None and i >= max_batches:  # train.val_batches caps validation time
                 break                                       # enough batches
             with torch.autocast(**amp):                     # bf16 on CUDA when enabled, no-op otherwise
-                _, parts = model.loss(to_device(batch, device))  # the same loss as training, without backward
+                loss, parts = model.loss(to_device(batch, device))  # the same loss as training, without backward
+            totals["total_loss"] = totals.get("total_loss", 0.0) + loss.item()
             for k, v in parts.items():                      # e.g. z_loss, z_visual_loss, z_proprio_loss
                 totals[k] = totals.get(k, 0.0) + v.item()   # .item(): 0-dim tensor -> Python float
             n += 1                                          # one more batch
@@ -161,6 +202,8 @@ def train(cfg: DictConfig) -> dict[str, float]:
     run_dir = output_dir()                                      # runs/<name>/<time>/, made by Hydra
     save_config(run_dir, cfg)                                   # first, so even a crashed run records what it was
     t = cfg.train                                               # the train: block (TrainSettings in kwm/config/schema.py)
+    if t.log_every < 1:                                         # modulo by <= 0 would fail or never log
+        raise ValueError(f"train.log_every must be >= 1; got {t.log_every}")
     device = pick_device(t.device)                              # cuda or cpu
     perf = resolve_perf(cfg.perf, device)                       # TF32/bf16 flags, attention, compile, fused AdamW
     amp = perf.amp                                              # kwargs for torch.autocast(**amp)
@@ -207,47 +250,71 @@ def train(cfg: DictConfig) -> dict[str, float]:
     if len(loaders["train"]) == 0:                              # drop_last=True yields nothing -> would loop forever with train.steps
         raise ValueError(f"train split has {len(data['train'])} windows, fewer than train.batch_size={t.batch_size}")
     total_steps = t.steps if t.steps is not None else max(t.epochs * len(loaders["train"]), 1)
+    writer = None
+    if t.tensorboard:                                           # imported lazily so import kwm.train stays fast
+        from torch.utils.tensorboard import SummaryWriter
+
+        writer = SummaryWriter(log_dir=str(run_dir / "tb"))     # live curves: `uv run tensorboard --logdir runs/`
     print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows; "
           f"device {device}; perf: {format_perf(perf, include_train=True)}")
 
     last: dict[str, float] = {}                                 # latest logged metrics
+    window = _MetricWindow()                                    # accumulates per-step scalars between log_every flushes
     val_seed = derive_seed(cfg.seed, "val")                     # fixed across epochs so val curves have no RNG jitter
     # train.steps (smoke tests) overrides the epoch count: run until that many steps.
     epochs = t.epochs if t.steps is None else math.inf
-    # One pass over the training windows per iteration
-    while epoch < epochs and (t.steps is None or step < t.steps):
-        epoch += 1                                              # this epoch's number
-        model.train()                                           # dropout on (the frozen encoder ignores this, see encoder.py)
-        for batch in loaders["train"]:                          # batch: the dict layout of PushTWindows with a leading batch axis
-            with torch.autocast(**amp):                         # bf16 on CUDA when enabled, no-op otherwise
-                loss, parts = model.loss(to_device(batch, device))  # forward pass: scalar loss plus named parts
-            # The usual three steps, for every optimizer the model asked for:
-            # clear old gradients, backpropagate, optionally clip/schedule, update the parameters.
-            for o in optimizers:
-                o.zero_grad(set_to_none=True)                   # None instead of zeros: a little faster
-            loss.backward()                                     # gradients for every parameter that requires them
-            if grad_clip is not None:                           # bound global L2 grad norm (guards recurrent BPTT)
-                torch.nn.utils.clip_grad_norm_(clip_params, grad_clip)
-            if use_schedule:                                    # stateless warmup/cosine LR from 1-indexed next step
-                mult = lr_multiplier(step + 1, total_steps, warmup_steps, lr_schedule)
-                for o, group_lrs in zip(optimizers, base_lrs, strict=True):
-                    for g, base_lr in zip(o.param_groups, group_lrs, strict=True):
-                        g["lr"] = base_lr * mult
-            for o in optimizers:                                # then update
-                o.step()                                        # AdamW update of its parameter group
-            step += 1                                           # one more optimizer step
-            if step % t.log_every == 0 or step == 1:            # log the first step and every log_every-th
-                last = {k: v.item() for k, v in parts.items()}  # tensors -> floats for JSON
-                log_metrics(run_dir, {"epoch": epoch, "step": step, **last})  # append a line to metrics.jsonl
-                print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in last.items()))
-            if t.steps is not None and step >= t.steps:         # step budget reached mid-epoch
-                break                                           # leave the epoch early; validation and checkpoint still run below
-        val = evaluate(model, loaders["val"], device, amp, t.val_batches, seed=val_seed)  # average validation loss parts
-        log_metrics(run_dir, {"epoch": epoch, "step": step, **val})  # one line per epoch
-        print(f"epoch {epoch} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
-        keep = t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
-        save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep)  # last.pt, plus periodic epoch_N.pt
-        last.update(val)                                        # return value: last train metrics plus this epoch's validation
+    try:
+        # One pass over the training windows per iteration
+        while epoch < epochs and (t.steps is None or step < t.steps):
+            epoch += 1                                          # this epoch's number
+            model.train()                                       # dropout on (the frozen encoder ignores this, see encoder.py)
+            for batch in loaders["train"]:                      # batch: the dict layout of PushTWindows with a leading batch axis
+                with torch.autocast(**amp):                     # bf16 on CUDA when enabled, no-op otherwise
+                    loss, parts = model.loss(to_device(batch, device))  # forward pass: scalar loss plus named parts
+                # The usual three steps, for every optimizer the model asked for:
+                # clear old gradients, backpropagate, optionally clip/schedule, update the parameters.
+                for o in optimizers:
+                    o.zero_grad(set_to_none=True)               # None instead of zeros: a little faster
+                loss.backward()                                 # gradients for every parameter that requires them
+                if grad_clip is not None:                       # bound global L2 grad norm (returns pre-clip norm)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(clip_params, grad_clip)
+                else:                                           # read-only norm so DINO-WM gradients stay untouched
+                    grad_norm = _total_grad_norm(clip_params, device)
+                if use_schedule:                                # stateless warmup/cosine LR from 1-indexed next step
+                    mult = lr_multiplier(step + 1, total_steps, warmup_steps, lr_schedule)
+                    for o, group_lrs in zip(optimizers, base_lrs, strict=True):
+                        for g, base_lr in zip(o.param_groups, group_lrs, strict=True):
+                            g["lr"] = base_lr * mult
+                for o in optimizers:                            # then update
+                    o.step()                                    # AdamW update of its parameter group
+                step += 1                                       # one more optimizer step
+                window.update({"total_loss": loss, **parts, "grad_norm": grad_norm})  # on-device, no GPU sync
+                if step % t.log_every == 0 or step == 1:        # flush window mean and std on step 1 and every log_every-th
+                    means, stds = window.flush()                # single GPU->CPU transfer for the whole window
+                    lr = float(optimizers[0].param_groups[0]["lr"])
+                    last = {**means, **{f"{k}_std": v for k, v in stds.items()}, "lr": lr}
+                    log_metrics(run_dir, {"epoch": epoch, "step": step, **last})  # append a line to metrics.jsonl
+                    if writer is not None:
+                        for k, v in means.items():
+                            writer.add_scalar(f"train/{k}", v, step)
+                        for k, v in stds.items():
+                            writer.add_scalar(f"train_std/{k}", v, step)
+                        writer.add_scalar("train/lr", lr, step)
+                    print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in means.items()) + f" lr {lr:.2e}")
+                if t.steps is not None and step >= t.steps:     # step budget reached mid-epoch
+                    break                                       # leave the epoch early; validation and checkpoint still run below
+            val = evaluate(model, loaders["val"], device, amp, t.val_batches, seed=val_seed)  # average validation loss parts
+            log_metrics(run_dir, {"epoch": epoch, "step": step, **val})  # one line per epoch
+            if writer is not None:
+                for k, v in val.items():
+                    writer.add_scalar(f"val/{k.removeprefix('val_')}", v, step)
+            print(f"epoch {epoch} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
+            keep = t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
+            save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep)  # last.pt, plus periodic epoch_N.pt
+            last.update(val)                                    # return value: last train metrics plus this epoch's validation
+    finally:
+        if writer is not None:
+            writer.close()                                      # flush pending TensorBoard events even on early exit
     return last
 
 

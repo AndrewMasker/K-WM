@@ -13,4 +13,5 @@ Offline CPU test suite (`uv run pytest`) requiring zero network downloads.
 | [test_pipeline.py](test_pipeline.py) | End-to-end tests composing real Hydra configs (`compose_cfg`, `TINY_MODEL`, `TINY_KWM_PATCH`, `TINY_CEM`) across Push-T env, datasets, token cache, training (DINO-WM and K-WM-Patch), checkpoint resume, `eval` with `run=` overrides, `plan` and `viz` suites under both `dino_wm_cem` and `belief_cem`, finding models and suites by name (`kwm/registry.py`), and episode replay |
 | [test_download.py](test_download.py) | Tests for `kwm.download` against a local in-process HTTP server (`FakeOSF`) mocking OSF's paginated JSON API and resumable zip/file downloads |
 | [test_progress.py](test_progress.py) | Tests for console formatting, throttling, `stage()` timing, and `PlanReporter` output |
+| [test_diagnostics_and_logging.py](test_diagnostics_and_logging.py) | Tests for `_MetricWindow`, training window mean/std & TensorBoard logging, `kwm.plot` single/multi-run figures, and `suite=diagnostics` (closed-loop stability, open-loop horizon error, RankMe/collapse, ridge pose probes, and PNG outputs) |
 | [`__init__.py`](__init__.py) | Package marker |
