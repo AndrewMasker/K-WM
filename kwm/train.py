@@ -36,13 +36,46 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 
-from kwm.config.schema import register_schemas
+from kwm.config.schema import LR_SCHEDULES, register_schemas
 from kwm.data.datasets import build_datasets
 from kwm.perf import apply_perf, format_perf, resolve_perf
 from kwm.registry import build_model
 from kwm.runs import load_checkpoint, log_metrics, output_dir, save_checkpoint, save_config
 
 register_schemas()          # must happen before @hydra.main composes the config
+
+
+def lr_multiplier(step: int, total_steps: int, warmup_steps: int = 0, schedule: str = "constant") -> float:
+    """Stateless LR multiplier for 1-indexed optimizer ``step`` (linear warmup, then constant or cosine decay).
+
+    Keeping the schedule a pure function of ``step`` means checkpoint resume
+    continues at the exact right LR without storing separate scheduler state.
+
+    Args:
+        step: 1-indexed optimizer step about to execute (>= 1).
+        total_steps: planned total optimizer steps for the run (>= 1).
+        warmup_steps: steps of linear ramp from ``1 / warmup_steps`` to ``1.0``
+            (0 disables warmup).
+        schedule: ``"constant"`` (stays at 1.0 after warmup) or ``"cosine"``
+            (half-cosine decay from 1.0 toward 0.0 over the remaining steps).
+    """
+    if step < 1:                                                # optimizer steps are 1-indexed
+        raise ValueError(f"step must be >= 1; got {step}")
+    if total_steps < 1:                                         # a run must plan at least one step
+        raise ValueError(f"total_steps must be >= 1; got {total_steps}")
+    if warmup_steps < 0:                                        # negative warmup makes no sense
+        raise ValueError(f"warmup_steps must be >= 0; got {warmup_steps}")
+    if schedule not in LR_SCHEDULES:                            # fail loudly on unknown schedules
+        raise ValueError(f"lr_schedule must be one of {LR_SCHEDULES}; got {schedule!r}")
+    if warmup_steps > 0 and step <= warmup_steps:               # linear ramp: step 1..warmup_steps -> 1/W .. 1.0
+        return step / warmup_steps
+    if schedule == "constant":                                  # flat after warmup (DINO-WM parity)
+        return 1.0
+    # Half-cosine decay after warmup: first post-warmup step starts at 1.0 (matches PyTorch CosineAnnealingLR
+    # and keeps 1-step smoke tests non-zero), then decays smoothly toward 0.0 by total_steps.
+    decay_steps = max(total_steps - warmup_steps, 1)
+    progress = min(max(step - warmup_steps - 1, 0) / decay_steps, 1.0)
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def derive_seed(base_seed: int, *parts: object) -> int:
@@ -137,6 +170,22 @@ def train(cfg: DictConfig) -> dict[str, float]:
     model = build_model(OmegaConf.to_container(cfg.model, resolve=True)).to(device)
     apply_perf(model, perf)                                     # attention backend, fused optimizer flag, torch.compile
     optimizers = model.configure_optimizers()                   # the model decides its optimizers and learning rates
+    # Record each param group's peak LR before resume loads mid-schedule optimizer state.
+    base_lrs = [[g["lr"] for g in o.param_groups] for o in optimizers]
+    # Optional duck-typed optimization settings (e.g. KWMBase): DINO-WM omits this hook to keep exact parity.
+    opt_hook = getattr(model, "optimization_settings", None)
+    opt_cfg = opt_hook() if opt_hook is not None else {}
+    grad_clip = opt_cfg.get("grad_clip")                        # None disables clipping (DINO-WM)
+    warmup_steps = int(opt_cfg.get("warmup_steps", 0))          # 0 disables warmup (DINO-WM)
+    lr_schedule = str(opt_cfg.get("lr_schedule", "constant"))   # "constant" | "cosine"
+    if grad_clip is not None and grad_clip <= 0:
+        raise ValueError(f"grad_clip must be > 0 or None; got {grad_clip}")
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be >= 0; got {warmup_steps}")
+    if lr_schedule not in LR_SCHEDULES:
+        raise ValueError(f"lr_schedule must be one of {LR_SCHEDULES}; got {lr_schedule!r}")
+    use_schedule = warmup_steps > 0 or lr_schedule != "constant"
+    clip_params = [p for o in optimizers for g in o.param_groups for p in g["params"]]  # deduplicated by configure_optimizers
     epoch, step = (0, 0)                                        # counted from 1 inside the loop
     if t.resume is not None:                                    # continue from an earlier run's last.pt
         epoch, step = load_checkpoint(t.resume, model, optimizers, map_location=device)
@@ -157,6 +206,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
     }
     if len(loaders["train"]) == 0:                              # drop_last=True yields nothing -> would loop forever with train.steps
         raise ValueError(f"train split has {len(data['train'])} windows, fewer than train.batch_size={t.batch_size}")
+    total_steps = t.steps if t.steps is not None else max(t.epochs * len(loaders["train"]), 1)
     print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows; "
           f"device {device}; perf: {format_perf(perf, include_train=True)}")
 
@@ -172,10 +222,17 @@ def train(cfg: DictConfig) -> dict[str, float]:
             with torch.autocast(**amp):                         # bf16 on CUDA when enabled, no-op otherwise
                 loss, parts = model.loss(to_device(batch, device))  # forward pass: scalar loss plus named parts
             # The usual three steps, for every optimizer the model asked for:
-            # clear old gradients, backpropagate, update the parameters.
+            # clear old gradients, backpropagate, optionally clip/schedule, update the parameters.
             for o in optimizers:
                 o.zero_grad(set_to_none=True)                   # None instead of zeros: a little faster
             loss.backward()                                     # gradients for every parameter that requires them
+            if grad_clip is not None:                           # bound global L2 grad norm (guards recurrent BPTT)
+                torch.nn.utils.clip_grad_norm_(clip_params, grad_clip)
+            if use_schedule:                                    # stateless warmup/cosine LR from 1-indexed next step
+                mult = lr_multiplier(step + 1, total_steps, warmup_steps, lr_schedule)
+                for o, group_lrs in zip(optimizers, base_lrs, strict=True):
+                    for g, base_lr in zip(o.param_groups, group_lrs, strict=True):
+                        g["lr"] = base_lr * mult
             for o in optimizers:                                # then update
                 o.step()                                        # AdamW update of its parameter group
             step += 1                                           # one more optimizer step

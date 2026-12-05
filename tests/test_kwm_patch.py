@@ -913,3 +913,47 @@ def test_kwm_patch_train_mode_noise_preserves_mean_distance_and_eval_determinism
     assert torch.equal(loss_eval_1, loss_eval_2)                   # eval() is strictly deterministic
     assert not torch.allclose(loss_train_1, loss_eval_1)           # train() noise actually perturbed the pass
 
+
+def test_kwm_patch_optimizer_splits_decay_and_validates_optimization_settings():
+    """AdamW decays linear weights only (never biases, norms, or learned queries/embeddings) and config validates optimization fields."""
+    model = _tiny_kwm_patch(n_patches=196, encoder=DinoV2Encoder(backbone=FakeDino()))
+    opts = model.configure_optimizers()
+    assert len(opts) == 1
+    groups = {g["weight_decay"]: g["params"] for g in opts[0].param_groups}
+    assert set(groups) == {model.cfg.weight_decay, 0.0}
+
+    decay_ids = {id(p) for p in groups[model.cfg.weight_decay]}
+    no_decay_ids = {id(p) for p in groups[0.0]}
+    assert decay_ids.isdisjoint(no_decay_ids)                      # every trainable parameter appears once
+
+    # Every frozen encoder parameter is excluded; linear weights decay; biases, norms, and learned tokens do not.
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            assert id(p) not in decay_ids and id(p) not in no_decay_ids, name
+        elif name.endswith(".bias") or "norm" in name or name.endswith(("_emb", ".query", ".x_q_glob")):
+            assert id(p) in no_decay_ids, f"should not decay {name}"
+        else:
+            assert id(p) in decay_ids, f"should decay {name}"
+
+    assert model.optimization_settings() == {
+        "grad_clip": model.cfg.grad_clip,
+        "warmup_steps": model.cfg.warmup_steps,
+        "lr_schedule": model.cfg.lr_schedule,
+    }
+
+    # Invalid optimization and dropout settings fail loudly at construction.
+    for bad in (
+        {"lr": 0.0},
+        {"weight_decay": -1e-3},
+        {"grad_clip": 0.0},
+        {"warmup_steps": -1},
+        {"lr_schedule": "linear"},
+    ):
+        with pytest.raises(ValueError):
+            KWMPatchConfig(**bad)
+    for cls in (PredictorConfig, CorrectorConfig, ProprioReadoutConfig, DecoderConfig):
+        with pytest.raises(ValueError, match="dropout"):
+            cls(dropout=1.0)
+        with pytest.raises(ValueError, match="dropout"):
+            cls(dropout=-0.1)
+

@@ -785,3 +785,61 @@ def test_training_is_reproducible_and_validation_is_rng_isolated(fake_pusht, tmp
     v2 = val_evaluate(model, loader, torch.device("cpu"), {"device_type": "cpu", "enabled": False}, 1, seed=v_seed)
     assert v1 == v2 and out1["val_L_rec_viz"] == pytest.approx(v1["val_L_rec_viz"], abs=1e-6)
     assert np.isfinite(out2["val_L_rec_viz"])
+
+
+def test_lr_multiplier_warmup_cosine_and_validation():
+    """lr_multiplier ramps linearly during warmup, stays 1.0 for constant, decays smoothly for cosine, and rejects bad inputs."""
+    from kwm.train import lr_multiplier
+
+    # Constant with no warmup: exact DINO-WM parity (always 1.0).
+    assert [lr_multiplier(s, total_steps=10, warmup_steps=0, schedule="constant") for s in (1, 5, 10)] == [1.0, 1.0, 1.0]
+    # Linear warmup then constant.
+    assert lr_multiplier(1, total_steps=10, warmup_steps=4, schedule="constant") == pytest.approx(0.25)
+    assert lr_multiplier(4, total_steps=10, warmup_steps=4, schedule="constant") == pytest.approx(1.0)
+    assert lr_multiplier(10, total_steps=10, warmup_steps=4, schedule="constant") == pytest.approx(1.0)
+    # Cosine decay: 1-step run stays at 1.0; multi-step run starts at 1.0 post-warmup and decays smoothly toward 0.
+    assert lr_multiplier(1, total_steps=1, warmup_steps=0, schedule="cosine") == pytest.approx(1.0)
+    assert lr_multiplier(5, total_steps=14, warmup_steps=4, schedule="cosine") == pytest.approx(1.0)
+    assert lr_multiplier(10, total_steps=14, warmup_steps=4, schedule="cosine") == pytest.approx(0.5)
+    assert 0.0 < lr_multiplier(14, total_steps=14, warmup_steps=4, schedule="cosine") < 0.05
+
+    with pytest.raises(ValueError, match="step"):
+        lr_multiplier(0, total_steps=10)
+    with pytest.raises(ValueError, match="lr_schedule"):
+        lr_multiplier(1, total_steps=10, schedule="linear")
+
+
+def test_kwm_patch_schedule_and_grad_clip_survive_resume_and_eval_composes(fake_pusht, tmp_path, monkeypatch):
+    """Warmup + cosine LR continues from saved step on resume without clobbering peak LR, and eval composes kwm_patch_pusht."""
+    from kwm.train import lr_multiplier, train
+
+    # Eval must still compose experiment=kwm_patch_pusht cleanly (optimization settings live on cfg.model, not cfg.train).
+    eval_cfg = compose_cfg("eval", ["experiment=kwm_patch_pusht", "planner=belief_cem"])
+    assert eval_cfg.model.name == "kwm_patch" and eval_cfg.model.grad_clip == 1.0 and eval_cfg.model.lr_schedule == "cosine"
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
+    shared = [
+        "experiment=kwm_patch_pusht", "seed=0", f"data.root={fake_pusht}", "data.use_cache=true",
+        f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false",
+        "model.lr=1e-3", "model.warmup_steps=2", "model.lr_schedule=cosine", "model.grad_clip=0.5",
+        "train.batch_size=2", "train.num_workers=0", "train.val_batches=1", "train.save_every=0",
+        "train.device=cpu", *TINY_KWM_PATCH,
+    ]
+    # Run 1 stops after step 3 (post-warmup cosine); run 2 resumes to step 6 and must match the exact step-6 LR.
+    run1, run2 = tmp_path / "run1", tmp_path / "run2"
+    run1.mkdir(); run2.mkdir()
+    monkeypatch.chdir(run1)
+    train(compose_cfg("train", [*shared, "train.steps=3"]))
+    ckpt1 = torch.load(run1 / "checkpoints" / "last.pt", weights_only=True)
+    assert ckpt1["step"] == 3
+    lr_step3 = ckpt1["optimizers"][0]["param_groups"][0]["lr"]
+    assert lr_step3 == pytest.approx(1e-3 * lr_multiplier(3, total_steps=3, warmup_steps=2, schedule="cosine"))
+
+    monkeypatch.chdir(run2)
+    train(compose_cfg("train", [*shared, "train.steps=6", f"train.resume={run1 / 'checkpoints' / 'last.pt'}"]))
+    ckpt2 = torch.load(run2 / "checkpoints" / "last.pt", weights_only=True)
+    assert ckpt2["step"] == 6
+    lr_step6 = ckpt2["optimizers"][0]["param_groups"][0]["lr"]
+    assert lr_step6 == pytest.approx(1e-3 * lr_multiplier(6, total_steps=6, warmup_steps=2, schedule="cosine"))
+    assert lr_step6 < lr_step3                                     # cosine decay kept decreasing from peak LR, not from resumed LR
+

@@ -14,7 +14,7 @@
   for the concrete model's visual grounding loss.
 - The duck-typed training and checkpointing hooks (``from_config``,
   ``configure_perf``, ``trainable_state_dict``, ``train_window``,
-  ``configure_optimizers``).
+  ``configure_optimizers``, ``optimization_settings``).
 
 Concrete runnable models (such as ``KWMPatch`` in ``kwm/models/kwm_patch/``)
 subclass ``KWMBase``, set ``CONFIG_CLS``, attach their visual grounding head,
@@ -505,9 +505,36 @@ class KWMBase(nn.Module):
         return self.cfg.loss.window_len , self.cfg.frameskip
 
     def configure_optimizers(self) -> list[torch.optim.Optimizer]:
-        """One AdamW over every trainable parameter; the frozen encoder is excluded.
+        """One AdamW over every trainable parameter, with weight decay on linear/conv weights only.
 
-        kwm/train.py steps every optimizer in this list after each backward pass.
+        Biases, LayerNorm gains/biases, and learned query/modality parameters
+        (``mod_emb``, ``glob_emb``, ``x_q_glob``, ``proprio_readout.query``)
+        receive ``weight_decay=0.0`` so norms and query vectors are not shrunk.
+        The frozen encoder is excluded. kwm/train.py steps every optimizer in
+        this list after each backward pass.
         """
-        trainable = [p for p in self.parameters() if p.requires_grad]  # DINOv2's parameters have requires_grad=False (encoder.py)
-        return [torch.optim.AdamW(trainable , lr=self.cfg.lr , fused=self._fused_optimizer)]
+        # Only projection/convolution weight matrices are decayed; biases, norms, and learned tokens stay at 0.
+        decay_ids = {
+            id(mod.weight)
+            for mod in self.modules()
+            if isinstance(mod, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d))
+        }
+        decay, no_decay = [], []
+        for p in self.parameters():
+            if not p.requires_grad:                                   # DINOv2's parameters have requires_grad=False (encoder.py)
+                continue
+            (decay if id(p) in decay_ids else no_decay).append(p)
+        groups = []
+        if decay:
+            groups.append({"params": decay, "weight_decay": self.cfg.weight_decay})
+        if no_decay:
+            groups.append({"params": no_decay, "weight_decay": 0.0})
+        return [torch.optim.AdamW(groups, lr=self.cfg.lr, fused=self._fused_optimizer)]
+
+    def optimization_settings(self) -> dict[str, Any]:
+        """Optional training-loop controls read by kwm/train.py: grad_clip, warmup_steps and lr_schedule."""
+        return {
+            "grad_clip"    : self.cfg.grad_clip ,
+            "warmup_steps" : self.cfg.warmup_steps ,
+            "lr_schedule"  : self.cfg.lr_schedule ,
+        }
