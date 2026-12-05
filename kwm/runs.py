@@ -22,6 +22,7 @@ Two kinds of checkpoint exist in this repo, and they are loaded differently:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import time
 from pathlib import Path
@@ -29,6 +30,16 @@ from typing import Any, Sequence
 
 import torch
 from omegaconf import DictConfig, OmegaConf
+
+
+@dataclass(frozen=True)
+class CheckpointState:
+    """Progress metadata returned by ``load_checkpoint`` for resuming training."""
+
+    epoch: int               # 1-indexed epoch number of this checkpoint
+    step: int                # global optimizer step count completed so far
+    step_in_epoch: int = 0   # batches already completed inside ``epoch`` (0 when ``epoch_done``)
+    epoch_done: bool = True  # False for mid-epoch checkpoints; resume continues the same epoch
 
 
 def output_dir() -> Path:
@@ -81,22 +92,24 @@ def load_model_state(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> 
         raise RuntimeError(f"checkpoint does not match the model: missing {bad_missing}, unexpected {result.unexpected_keys}")
 
 
-def save_checkpoint(run_dir: Path, model, optimizers, epoch: int, step: int, keep_epoch: bool = False) -> Path:
+def save_checkpoint(run_dir: Path, model, optimizers, epoch: int, step: int, keep_epoch: bool = False,
+                    step_in_epoch: int = 0, epoch_done: bool = True) -> Path:
     """Atomically save ``checkpoints/last.pt`` (with optimizers) and optionally a weights-only ``epoch_N.pt``."""
     ckpt_dir = run_dir / "checkpoints"                                 # runs/<name>/<time>/checkpoints
     ckpt_dir.mkdir(parents=True, exist_ok=True)                        # create on the first save
     weights = model_state(model)                                       # trainable weights only (no frozen DINOv2)
     path = ckpt_dir / "last.pt"                                        # always the newest, resumable
     _atomic_save({"model": weights, "optimizers": [o.state_dict() for o in optimizers],
-                  "epoch": epoch, "step": step}, path)
+                  "epoch": epoch, "step": step, "step_in_epoch": int(step_in_epoch),
+                  "epoch_done": bool(epoch_done)}, path)
     if keep_epoch:                                                     # periodic snapshot: weights only (3x smaller than with AdamW)
         _atomic_save({"model": weights, "epoch": epoch, "step": step}, ckpt_dir / f"epoch_{epoch}.pt")
     return path
 
 
 def load_checkpoint(path: str | Path, model: torch.nn.Module, optimizers: Sequence[torch.optim.Optimizer] | None = None,
-                    map_location: str | torch.device = "cpu") -> tuple[int, int]:
-    """Load model weights (and optimizer states, if requested) from a run checkpoint. Returns ``(epoch, step)``."""
+                    map_location: str | torch.device = "cpu") -> CheckpointState:
+    """Load model weights (and optimizer states, if requested) from a run checkpoint. Returns ``CheckpointState``."""
     # Plain tensors only: safe to load
     payload = torch.load(Path(path), map_location=map_location, weights_only=True)
     load_model_state(model, payload["model"])
@@ -106,8 +119,18 @@ def load_checkpoint(path: str | Path, model: torch.nn.Module, optimizers: Sequen
         if len(payload["optimizers"]) != len(optimizers):
             raise RuntimeError(f"checkpoint {path} has {len(payload['optimizers'])} optimizers, model has {len(optimizers)}")
         for opt, state in zip(optimizers, payload["optimizers"], strict=True):
+            # Keep the active machine's perf.fused_optimizer choice instead of letting the saved state overwrite it.
+            orig_fused = [g.get("fused") for g in opt.param_groups]
             opt.load_state_dict(state)
-    return int(payload["epoch"]), int(payload["step"])  # save_checkpoint always writes both
+            for g, fused in zip(opt.param_groups, orig_fused, strict=True):
+                if fused is not None:
+                    g["fused"] = fused
+    return CheckpointState(
+        epoch=int(payload["epoch"]),
+        step=int(payload["step"]),
+        step_in_epoch=int(payload.get("step_in_epoch", 0)),
+        epoch_done=bool(payload.get("epoch_done", True)),
+    )
 
 
 def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str = "cpu",

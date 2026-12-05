@@ -18,7 +18,10 @@ from kwm.models.kwm_core import (
     CorrectorConfig,
     DinoV2Encoder,
     K_NORMS,
+    K_coord_scale,
+    K_dist_tau,
     K_noise_sigma,
+    K_var_gamma,
     PerceptionConfig,
     PerceptionReadout,
     Predictor,
@@ -27,6 +30,7 @@ from kwm.models.kwm_core import (
     ProprioReadoutConfig,
     Vec2TokensEmbedding,
     make_K_norm,
+    mark_cudagraph_step,
 )
 from kwm.models.kwm_patch import (
     Decoder,
@@ -95,6 +99,83 @@ def test_k_noise_sigma_scales_with_norm_and_validates():
         K_noise_sigma(0.05, "rmsnorm", 0)
     with pytest.raises(ValueError, match="norm must be one of"):
         K_noise_sigma(0.05, "batchnorm", d_K)
+
+
+def test_k_var_gamma_and_k_dist_tau_scale_with_norm_and_loss_matches():
+    """gamma_var scales linearly and tau quadratically with K_coord_scale so sphericalnorm matches rmsnorm."""
+    d_K = 16
+    assert K_coord_scale("rmsnorm", d_K) == 1.0
+    assert K_coord_scale("layernorm", d_K) == 1.0
+    assert K_coord_scale("sphericalnorm", d_K) == pytest.approx(1.0 / math.sqrt(d_K))
+    assert K_var_gamma(0.5, "rmsnorm", d_K) == pytest.approx(0.5)
+    assert K_var_gamma(0.5, "sphericalnorm", d_K) == pytest.approx(0.5 / math.sqrt(d_K))
+    assert K_dist_tau(0.05, "rmsnorm", d_K) == pytest.approx(0.05)
+    assert K_dist_tau(0.05, "sphericalnorm", d_K) == pytest.approx(0.05 / d_K)
+
+    # In KWMPatch, zero-initialized P/C give d_dyn == d_rep == 0, so L_dyn/L_rep hit the scaled tau floor,
+    # and var_floor triggers identically at the same normalized batch dispersion under rmsnorm vs. sphericalnorm.
+    base_kw = dict(
+        load_encoder=False, n_K=4, d_K=d_K, init_belief_steps=1, n_patches=9, visual_dim=8, proprio_dim=4,
+        perception={"d_obs": 16, "n_glob": 2, "n_heads": 2, "d_pos": 8, "n_proprio": 2},
+        predictor={"n_A": 2, "depth": 1, "n_heads": 2, "noise_scale": 0.0},
+        corrector={"depth": 1, "n_heads": 2, "noise_scale": 0.0},
+        proprio_readout={"d_prop": 16, "depth": 1, "n_heads": 2},
+        decoder={"d_dec": 16, "depth": 1, "n_heads": 2, "d_pos": 8},
+        loss={"window_len": 4, "rollout_steps": 1, "n_rec_patches": 4, "tau": 0.08, "gamma_var": 0.8},
+    )
+    m_rms = KWMPatch.from_config({**base_kw, "K_norm": "rmsnorm"})
+    m_sph = KWMPatch.from_config({**base_kw, "K_norm": "sphericalnorm"})
+
+    torch.manual_seed(0)
+    raw = torch.randn(4, 3, 5, d_K) * 0.2                          # small dispersion so floor is active
+    k_rms = make_K_norm("rmsnorm", d_K)(raw)
+    k_sph = make_K_norm("sphericalnorm", d_K)(raw)
+    v_rms = m_rms.var_floor(k_rms)
+    v_sph = m_sph.var_floor(k_sph)
+    assert v_rms.item() > 0.0
+    assert torch.allclose(v_sph, v_rms / math.sqrt(d_K), atol=1e-5)
+
+    batch = _random_batch(m_rms, batch=2, frames=4)
+    _, p_rms = m_rms.loss(batch)
+    _, p_sph = m_sph.loss(batch)
+    assert p_rms["L_dyn"].item() == pytest.approx(0.08, abs=1e-6)
+    assert p_rms["L_rep"].item() == pytest.approx(0.08, abs=1e-6)
+    assert p_sph["L_dyn"].item() == pytest.approx(0.08 / d_K, abs=1e-6)
+    assert p_sph["L_rep"].item() == pytest.approx(0.08 / d_K, abs=1e-6)
+
+    assert K_var_gamma(0.0, "sphericalnorm", d_K) == 0.0
+    assert K_dist_tau(0.0, "sphericalnorm", d_K) == 0.0
+    with pytest.raises(ValueError, match="gamma_var"):
+        K_var_gamma(-0.01, "rmsnorm", d_K)
+    with pytest.raises(ValueError, match="tau"):
+        K_dist_tau(-0.01, "rmsnorm", d_K)
+
+
+def test_mark_cudagraph_step_fires_only_on_compiled_modules(monkeypatch):
+    """mark_cudagraph_step marks CUDA Graph step boundaries before compiled transformers and skips uncompiled ones."""
+    calls = 0
+
+    def fake_mark():
+        nonlocal calls
+        calls += 1
+
+    monkeypatch.setattr(torch.compiler, "cudagraph_mark_step_begin", fake_mark)
+    model = _tiny_kwm_patch()
+    batch = _random_batch(model, batch=2, frames=3)
+
+    # Uncompiled modules never trigger cudagraph_mark_step_begin.
+    model.loss(batch)
+    assert calls == 0
+
+    # Simulate torch.compile() on each submodule transformer via _compiled_call_impl and verify step marking fires.
+    for mod in (model.predictor.transformer, model.corrector.transformer,
+                model.proprio_readout.transformer, model.decoder.transformer):
+        monkeypatch.setattr(mod, "_compiled_call_impl", mod._call_impl)
+    mark_cudagraph_step(model.predictor.transformer)
+    assert calls == 1
+    calls = 0
+    model.loss(batch)
+    assert calls > 0
 
 
 # ---------------------------------------------------------------- predictor

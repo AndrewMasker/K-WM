@@ -33,6 +33,7 @@ import torch
 from kwm.data.datasets import PushTTrajectories, read_video
 from kwm.data.pusht import preprocess_frames
 from kwm.models.dino_wm.encoder import DinoV2Encoder
+from kwm.progress import Progress
 
 
 @torch.inference_mode()
@@ -56,9 +57,12 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
         trajs = PushTTrajectories(Path(root) / split, n_episodes=episodes)
         trajs.cache_dir = Path(out)                             # only so trajs.cache_path() gives the output path
         (Path(out) / split).mkdir(parents=True, exist_ok=True)  # e.g. data/cache/pusht_dinowm_196/train
+        bar = Progress(f"[cache] {split}", total=len(trajs), unit="ep")
+        split_written = 0
         for idx in range(len(trajs)):                           # every episode in the split
             path = trajs.cache_path(idx)                        # <out>/<split>/episode_00000.npy
             if path.exists():                                   # this episode is already done
+                bar.update(idx + 1, f"{idx + 1}/{len(trajs)} ({split_written} written)")
                 continue                                        # resumable: a rerun only encodes what is missing
             # Every frame of the episode: (T, H, W, 3) uint8 -> (T, 3, 224, 224) in [-1, 1].
             images = preprocess_frames(torch.from_numpy(read_video(trajs.video_path(idx))))
@@ -71,6 +75,9 @@ def build_cache(root: str | Path, out: str | Path, encoder: torch.nn.Module, epi
             np.save(tmp, tokens.numpy())
             tmp.replace(path)                                   # never leave a half-written file behind
             written += 1                                        # count it
+            split_written += 1
+            bar.update(idx + 1, f"{idx + 1}/{len(trajs)} ({split_written} written)")
+        bar.finish(f"{split_written} written, {len(trajs) - split_written} skipped")
     return written
 
 

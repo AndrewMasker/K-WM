@@ -34,13 +34,13 @@ import hydra
 import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 
-from kwm.config.schema import LR_SCHEDULES, register_schemas
+from kwm.config.schema import LR_SCHEDULES, TrainSettings, register_schemas
 from kwm.data.datasets import build_datasets
 from kwm.perf import apply_perf, format_perf, resolve_perf
 from kwm.registry import build_model
-from kwm.runs import load_checkpoint, log_metrics, output_dir, save_checkpoint, save_config
+from kwm.runs import CheckpointState, load_checkpoint, log_metrics, output_dir, save_checkpoint, save_config
 
 register_schemas()          # must happen before @hydra.main composes the config
 
@@ -107,6 +107,40 @@ def _make_worker_init_fn(base_seed: int):
     return _init
 
 
+class _EpochShuffleSampler(Sampler[int]):
+    """Deterministic per-epoch shuffle that can skip straight to a mid-epoch batch on resume.
+
+    Keying each epoch's permutation on ``(base_seed, "train_loader", epoch)``
+    guarantees that resuming into epoch 2 does not replay epoch 1's order, and
+    setting ``start_batch > 0`` skips already-completed batches without reading
+    their videos from disk. Works cleanly with ``persistent_workers=True``.
+    """
+
+    def __init__(self, n: int, base_seed: int, batch_size: int) -> None:
+        """Store dataset size, base seed and batch size; call ``set_epoch`` before each epoch."""
+        self.n = n
+        self.base_seed = base_seed
+        self.batch_size = batch_size
+        self.epoch = 1
+        self.start_batch = 0
+
+    def set_epoch(self, epoch: int, start_batch: int = 0) -> None:
+        """Configure the epoch number and how many leading full batches to skip."""
+        self.epoch = epoch
+        self.start_batch = start_batch
+
+    def __iter__(self):
+        """Yield the epoch's shuffled indices starting from ``start_batch * batch_size``."""
+        gen = torch.Generator().manual_seed(derive_seed(self.base_seed, "train_loader", self.epoch))
+        perm = torch.randperm(self.n, generator=gen)
+        offset = self.start_batch * self.batch_size
+        return iter(perm[offset:].tolist())
+
+    def __len__(self) -> int:
+        """Remaining samples in the current epoch from ``start_batch`` onward."""
+        return max(self.n - self.start_batch * self.batch_size, 0)
+
+
 def fixed_val_subset(dataset: Dataset, seed: int, n_batches: int | None, batch_size: int) -> Subset:
     """A seeded random subset of validation windows, the same on every call with the same arguments.
 
@@ -164,6 +198,10 @@ class _MetricWindow:
     def __init__(self) -> None:
         """Start an empty window."""
         self._buf: dict[str, list[torch.Tensor]] = {}          # key -> list of 0-d float32 tensors
+
+    def __bool__(self) -> bool:
+        """True when at least one step is waiting to be flushed."""
+        return bool(self._buf)
 
     def update(self, values: dict[str, torch.Tensor]) -> None:
         """Append one step's detached scalar tensors."""
@@ -226,12 +264,13 @@ def train(cfg: DictConfig) -> dict[str, float]:
     ``cfg`` is the composed train config (configs/train.yaml); tests call
     this directly with a config from ``hydra.compose``.
     """
+    # Validate every train.* setting against TrainSettings.__post_init__ before writing any files.
+    t: TrainSettings = OmegaConf.to_object(
+        OmegaConf.merge(OmegaConf.structured(TrainSettings), OmegaConf.to_container(cfg.train, resolve=True))
+    )
     seed_everything(cfg.seed)                                   # same seed, same run (up to GPU nondeterminism)
     run_dir = output_dir()                                      # runs/<name>/<time>/, made by Hydra
     save_config(run_dir, cfg)                                   # first, so even a crashed run records what it was
-    t = cfg.train                                               # the train: block (TrainSettings in kwm/config/schema.py)
-    if t.log_every < 1:                                         # modulo by <= 0 would fail or never log
-        raise ValueError(f"train.log_every must be >= 1; got {t.log_every}")
     device = pick_device(t.device)                              # cuda or cpu
     perf = resolve_perf(cfg.perf, device)                       # TF32/bf16 flags, attention, compile, fused AdamW
     amp = perf.amp                                              # kwargs for torch.autocast(**amp)
@@ -257,48 +296,91 @@ def train(cfg: DictConfig) -> dict[str, float]:
         raise ValueError(f"lr_schedule must be one of {LR_SCHEDULES}; got {lr_schedule!r}")
     use_schedule = warmup_steps > 0 or lr_schedule != "constant"
     clip_params = [p for o in optimizers for g in o.param_groups for p in g["params"]]  # deduplicated by configure_optimizers
-    epoch, step = (0, 0)                                        # counted from 1 inside the loop
+    ckpt = CheckpointState(epoch=0, step=0)                     # counted from 1 inside the loop
     if t.resume is not None:                                    # continue from an earlier run's last.pt
-        epoch, step = load_checkpoint(t.resume, model, optimizers, map_location=device)
-    frames, frameskip = model.train_window()                    # (4, 5) for DINO-WM
+        ckpt = load_checkpoint(t.resume, model, optimizers, map_location=device)
+    epoch, step = ckpt.epoch, ckpt.step
+    resume_mid_epoch = not ckpt.epoch_done                      # True when resuming a mid-epoch or train.steps checkpoint
+    resume_batch = ckpt.step_in_epoch if resume_mid_epoch else 0
+    frames, frameskip = model.train_window()                    # (4, 5) for DINO-WM, (11, 5) for K-WM-Patch
     # {"train": ..., "val": ...}
     data = build_datasets(OmegaConf.to_container(cfg.data, resolve=True), frames, frameskip)
+    steps_per_epoch = len(data["train"]) // t.batch_size        # drop_last=True: full training batches per epoch
+    if steps_per_epoch == 0:                                    # drop_last=True yields nothing -> would loop forever with train.steps
+        raise ValueError(f"train split has {len(data['train'])} windows, fewer than train.batch_size={t.batch_size}")
     # Validation reads a fixed, seeded shuffle of the val windows (see fixed_val_subset), so its loader
-    # itself never shuffles: every epoch scores the same windows, mixed across episodes.
+    # itself never shuffles: every check scores the same windows, mixed across episodes.
     val_windows = fixed_val_subset(data["val"], cfg.seed, t.val_batches, t.batch_size)
-    # Shuffle and drop the last incomplete batch only for training;
-    # a dedicated generator and worker_init_fn keep batch order repeatable and decoupled from model RNG.
-    train_gen = torch.Generator().manual_seed(derive_seed(cfg.seed, "train_loader"))
+    train_sampler = _EpochShuffleSampler(len(data["train"]), cfg.seed, t.batch_size)
     worker_init = _make_worker_init_fn(cfg.seed) if t.num_workers > 0 else None
     loaders = {
-        split: DataLoader(ds, batch_size=t.batch_size, shuffle=(split == "train"), num_workers=t.num_workers,
-                          drop_last=(split == "train"), pin_memory=device.type == "cuda",
-                          persistent_workers=(t.num_workers > 0),
-                          generator=(train_gen if split == "train" else None),
-                          worker_init_fn=worker_init)
-        for split, ds in (("train", data["train"]), ("val", val_windows))  # one loader per split
+        "train": DataLoader(data["train"], batch_size=t.batch_size, sampler=train_sampler,
+                            num_workers=t.num_workers, drop_last=True, pin_memory=device.type == "cuda",
+                            persistent_workers=(t.num_workers > 0), worker_init_fn=worker_init),
+        "val": DataLoader(val_windows, batch_size=t.batch_size, shuffle=False,
+                          num_workers=t.num_workers, drop_last=False, pin_memory=device.type == "cuda",
+                          persistent_workers=(t.num_workers > 0), worker_init_fn=worker_init),
     }
-    if len(loaders["train"]) == 0:                              # drop_last=True yields nothing -> would loop forever with train.steps
-        raise ValueError(f"train split has {len(data['train'])} windows, fewer than train.batch_size={t.batch_size}")
-    total_steps = t.steps if t.steps is not None else max(t.epochs * len(loaders["train"]), 1)
+    total_steps = t.steps if t.steps is not None else max(t.epochs * steps_per_epoch, 1)
     writer = None
     if t.tensorboard:                                           # imported lazily so import kwm.train stays fast
         from torch.utils.tensorboard import SummaryWriter
 
         writer = SummaryWriter(log_dir=str(run_dir / "tb"))     # live curves: `uv run tensorboard --logdir runs/`
-    print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows "
-          f"({len(val_windows)} scored per epoch); "
+    print(f"run dir {run_dir}; {len(data['train'])} train ({steps_per_epoch} steps/epoch) / "
+          f"{len(data['val'])} val windows ({len(val_windows)} scored per check); "
           f"device {device}; perf: {format_perf(perf, include_train=True)}")
 
     last: dict[str, float] = {}                                 # latest logged metrics
     window = _MetricWindow()                                    # accumulates per-step scalars between log_every flushes
-    val_seed = derive_seed(cfg.seed, "val")                     # fixed across epochs so val curves have no RNG jitter
+    val_seed = derive_seed(cfg.seed, "val")                     # fixed across checks so val curves have no RNG jitter
     # train.steps (smoke tests) overrides the epoch count: run until that many steps.
     epochs = t.epochs if t.steps is None else math.inf
+
+    def _flush_train_window() -> None:
+        """Flush buffered training scalars to metrics.jsonl, TensorBoard, and stdout."""
+        nonlocal last
+        if not window:
+            return
+        means, stds = window.flush()                            # single GPU->CPU transfer for the whole window
+        lr = float(optimizers[0].param_groups[0]["lr"])
+        last = {**means, **{f"{k}_std": v for k, v in stds.items()}, "lr": lr}
+        log_metrics(run_dir, {"epoch": epoch, "step": step, **last})  # append a line to metrics.jsonl
+        if writer is not None:
+            for k, v in means.items():
+                writer.add_scalar(f"train/{k}", v, step)
+            for k, v in stds.items():
+                writer.add_scalar(f"train_std/{k}", v, step)
+            writer.add_scalar("train/lr", lr, step)
+        print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in means.items()) + f" lr {lr:.2e}")
+
+    def _run_validation() -> dict[str, float]:
+        """Score validation windows, log val_* scalars, and merge them into ``last``."""
+        val = evaluate(model, loaders["val"], device, amp, t.val_batches, seed=val_seed)
+        log_metrics(run_dir, {"epoch": epoch, "step": step, **val})
+        if writer is not None:
+            for k, v in val.items():
+                writer.add_scalar(f"val/{k.removeprefix('val_')}", v, step)
+        print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
+        last.update(val)
+        return val
+
     try:
-        # One pass over the training windows per iteration
-        while epoch < epochs and (t.steps is None or step < t.steps):
-            epoch += 1                                          # this epoch's number
+        # One pass (or resumed remainder) over the training windows per iteration.
+        while (resume_mid_epoch or epoch < epochs) and (t.steps is None or step < t.steps):
+            if resume_mid_epoch and resume_batch < steps_per_epoch:
+                start_batch = resume_batch                      # continue the interrupted epoch right where last.pt stopped
+                resume_mid_epoch = False
+                resume_batch = 0
+            else:
+                resume_mid_epoch = False
+                resume_batch = 0
+                if epoch >= epochs:                             # batch-size change left resume_batch past epoch end
+                    break
+                epoch += 1                                      # this epoch's number
+                start_batch = 0
+            train_sampler.set_epoch(epoch, start_batch=start_batch)
+            batch_in_epoch = start_batch
             model.train()                                       # dropout on (the frozen encoder ignores this, see encoder.py)
             for batch in loaders["train"]:                      # batch: the dict layout of PushTWindows with a leading batch axis
                 with torch.autocast(**amp):                     # bf16 on CUDA when enabled, no-op otherwise
@@ -320,30 +402,27 @@ def train(cfg: DictConfig) -> dict[str, float]:
                 for o in optimizers:                            # then update
                     o.step()                                    # AdamW update of its parameter group
                 step += 1                                       # one more optimizer step
+                batch_in_epoch += 1                             # batches completed in this epoch
                 window.update({"total_loss": loss, **parts, "grad_norm": grad_norm})  # on-device, no GPU sync
                 if step % t.log_every == 0 or step == 1:        # flush window mean and std on step 1 and every log_every-th
-                    means, stds = window.flush()                # single GPU->CPU transfer for the whole window
-                    lr = float(optimizers[0].param_groups[0]["lr"])
-                    last = {**means, **{f"{k}_std": v for k, v in stds.items()}, "lr": lr}
-                    log_metrics(run_dir, {"epoch": epoch, "step": step, **last})  # append a line to metrics.jsonl
-                    if writer is not None:
-                        for k, v in means.items():
-                            writer.add_scalar(f"train/{k}", v, step)
-                        for k, v in stds.items():
-                            writer.add_scalar(f"train_std/{k}", v, step)
-                        writer.add_scalar("train/lr", lr, step)
-                    print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in means.items()) + f" lr {lr:.2e}")
-                if t.steps is not None and step >= t.steps:     # step budget reached mid-epoch
-                    break                                       # leave the epoch early; validation and checkpoint still run below
-            val = evaluate(model, loaders["val"], device, amp, t.val_batches, seed=val_seed)  # average validation loss parts
-            log_metrics(run_dir, {"epoch": epoch, "step": step, **val})  # one line per epoch
-            if writer is not None:
-                for k, v in val.items():
-                    writer.add_scalar(f"val/{k.removeprefix('val_')}", v, step)
-            print(f"epoch {epoch} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
-            keep = t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
-            save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep)  # last.pt, plus periodic epoch_N.pt
-            last.update(val)                                    # return value: last train metrics plus this epoch's validation
+                    _flush_train_window()
+                hit_step_limit = t.steps is not None and step >= t.steps
+                at_epoch_end = batch_in_epoch >= steps_per_epoch
+                if not hit_step_limit and not at_epoch_end:     # mid-epoch hooks (end-of-loop handles the boundary step)
+                    if t.val_every_steps > 0 and step % t.val_every_steps == 0:
+                        _run_validation()
+                        model.train()                           # restore train mode after evaluate()
+                    if t.save_every_steps > 0 and step % t.save_every_steps == 0:
+                        save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=False,
+                                        step_in_epoch=batch_in_epoch, epoch_done=False)
+                if hit_step_limit:                              # step budget reached mid-epoch
+                    break                                       # leave the epoch early; flush, val and checkpoint run below
+            _flush_train_window()                               # flush any tail steps so metrics never drop or cross epochs
+            _run_validation()                                   # average validation loss parts
+            epoch_done = batch_in_epoch >= steps_per_epoch      # False when train.steps stopped mid-epoch
+            keep = epoch_done and t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
+            save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep,
+                            step_in_epoch=(0 if epoch_done else batch_in_epoch), epoch_done=epoch_done)
     finally:
         if writer is not None:
             writer.close()                                      # flush pending TensorBoard events even on early exit

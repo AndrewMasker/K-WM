@@ -104,7 +104,7 @@ Each token passes through an **idempotent, parameter-free normalization** after 
 
 - **`"rmsnorm"`** — parameter-free `RMSNorm` (`eps=1e-6`, explicit so bf16 and fp32 match): projects each token onto the sphere of radius √d_K, keeping O(1) per-coordinate scale.
 - **`"layernorm"`** — parameter-free `LayerNorm`: zero mean and unit variance per token (also L2 norm √d_K).
-- **`"sphericalnorm"`** — `SphericalNorm`: unit L2 sphere (radius 1). Coordinates are scaled by 1/√d_K and squared token distances by 1/d_K relative to `rmsnorm` and `layernorm`, which must be accounted for when setting τ, loss weights and L_var.
+- **`"sphericalnorm"`** — `SphericalNorm`: unit L2 sphere (radius 1). Coordinates are scaled by 1/√d_K and squared token distances by 1/d_K relative to `rmsnorm` and `layernorm`; `K_coord_scale`, `K_noise_sigma`, `K_var_gamma`, and `K_dist_tau` in [`kwm/models/kwm_core/norms.py`](../kwm/models/kwm_core/norms.py) scale train-time noise, `gamma_var`, and `tau` automatically to match the active norm.
 
 **Variant:** SimNorm (from TD-MPC2) is not implemented and remains a potential alternative if grouped simplex normalization is wanted later.
 
@@ -372,7 +372,7 @@ Shared filter defaults (`n_K`, `d_K`, `K_norm`, `init_belief_steps`, `Perception
 - **Visual grounding (`kwm_patch` vs. `kwm_lp`):** how does frozen spatial patch decoding compare to RDMReg-regularized $L_p$ target embeddings on Push-T planning success, open-loop rollout horizon, pose probe accuracy, and robustness to added background distractors?
 - **$L_p$ target geometry (`kwm_lp`):** Rectified Laplace (`p = 1`, sparse) vs. isotropic Gaussian (`p = 2`, dense), target dimension `d_target`, `λ_RDMReg`, and whether matching **H**(**K̂**ₜ₊₁) alone vs. adding a detached posterior check on **H**(**K**ₜ₊₁) works better.
 - **Proprioception grounding (`l_prop`, `l_roll_prop`):** compare shared `ProprioReadout` on vs. off (`l_prop = l_roll_prop = 0`) for both `kwm_patch` and `kwm_lp`.
-- **Distance & floor τ:** squared token distance vs. cosine or Huber; how to scale τ with `n_K` and `K_norm` (`rmsnorm` / `layernorm` vs. `sphericalnorm`).
+- **Distance & floor τ:** squared token distance vs. cosine or Huber; how to scale τ with `n_K` (scaling with `K_norm` is now automatic via `K_dist_tau` in `norms.py`).
 - **State noise (`predictor.noise_scale`, `corrector.noise_scale`):** sweep separate train-time noise scales (including `0.0` on **P** and/or **C**) for long open-loop rollouts and static-property retention.
 - **Action input to C & global queries in R:** whether passing `aₜ` into **C** helps infer static properties like friction, and `perception.n_glob > 0` vs. `0`.
 - **Episode initialization:** `torch.randn` + `init_belief_steps` applications of **C** vs. learned Gaussian start, per-token learned initial values, `init_belief_steps = 1`, or multi-frame burn-in.

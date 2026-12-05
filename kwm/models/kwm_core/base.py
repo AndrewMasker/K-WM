@@ -35,6 +35,7 @@ from torch import nn
 from .config import KWMCoreConfig
 from .corrector import Corrector
 from .encoder import DinoV2Encoder
+from .norms import K_coord_scale , K_dist_tau , K_var_gamma
 from .predictor import Predictor
 from .proprio import ProprioReadout
 
@@ -387,11 +388,12 @@ class KWMBase(nn.Module):
         # noisy samples Ks flow forward through P, ProprioReadout, and visual heads).
         # Detach K_hats inside C's residual skip so L_rep never sends an opposing
         # skip-connection gradient back into P.
+        tau = K_dist_tau(w.tau , self.cfg.K_norm , self.cfg.d_K)     # scaled by K_coord_scale^2 (1 / d_K under sphericalnorm)
         K_rep = self.corrector.norm(K_hats.detach() + delta_Ks)      # (B, T - 1, n_K, d_K): C's noiseless mean, skip detached from P
         d_dyn = self.token_dist(K_hats , K_rep.detach())             # (B, T - 1): trains P toward C's noiseless corrected mean
         d_rep = self.token_dist(K_hats.detach() , K_rep)             # (B, T - 1): prices C's correction (equal in value to d_dyn)
-        L_dyn = d_dyn.clamp(min=w.tau).mean()                        # floor per step, then average, so quiet steps
-        L_rep = d_rep.clamp(min=w.tau).mean()                        # do not switch off the gradient of busy ones
+        L_dyn = d_dyn.clamp(min=tau).mean()                          # floor per step, then average, so quiet steps
+        L_rep = d_rep.clamp(min=tau).mean()                          # do not switch off the gradient of busy ones
 
         # L_var: a floor on the across-batch spread of K and of the perception tokens.
         L_var = self.var_floor(Ks) + self.var_floor(z_obs)
@@ -416,7 +418,7 @@ class KWMBase(nn.Module):
             # L_roll_match: imagined states against C's noiseless corrected means at the same steps (frames 1..T-1).
             K_roll_target = K_rep[: , target_index - 1].detach()                            # (B, n_chunks, rollout_steps, n_K, d_K): detached, so C is not pulled toward P
             d_roll = self.token_dist(K_roll , K_roll_target)                                # (B, n_chunks, rollout_steps)
-            L_roll_match = d_roll.clamp(min=w.tau).mean()
+            L_roll_match = d_roll.clamp(min=tau).mean()
 
             # L_roll_prop: proprio readout of the imagined states against the real agent state.
             obs_roll = self.extract_obs(obs=obs , at=target_index)                          # (B, n_chunks, rollout_steps, ...) for both entries
@@ -476,16 +478,19 @@ class KWMBase(nn.Module):
         """Hinge on the across-batch standard deviation: x (B, ...) -> a scalar.
 
         For every position after the batch axis (time step, token, feature),
-        the std over the batch is compared with ``loss.gamma_var``; only the
-        shortfall below it counts. A constant token, the start of collapse,
-        costs the most. Returns 0 when ``B < 2`` (e.g. a trailing size-1
-        validation batch) instead of NaN. The 1e-4 keeps the sqrt's gradient
-        finite at zero variance.
+        the std over the batch is compared with ``loss.gamma_var`` scaled to
+        ``K_norm``'s coordinate scale via ``K_var_gamma``; only the shortfall
+        below it counts. A constant token, the start of collapse, costs the
+        most. Returns 0 when ``B < 2`` (e.g. a trailing size-1 validation
+        batch) instead of NaN. The scaled ``1e-4`` variance floor keeps the
+        sqrt's gradient finite at zero variance without distorting small norms.
         """
         if x.shape[0] < 2:                                           # variance across the batch is undefined for B < 2
             return x.new_zeros(())
-        std = (x.var(dim=0) + 1e-4).sqrt()                           # (...) std over the batch, per position
-        return F.relu(self.cfg.loss.gamma_var - std).mean()
+        scale = K_coord_scale(self.cfg.K_norm , self.cfg.d_K)        # 1 for rmsnorm/layernorm, 1 / sqrt(d_K) for sphericalnorm
+        gamma = K_var_gamma(self.cfg.loss.gamma_var , self.cfg.K_norm , self.cfg.d_K)
+        std = (x.var(dim=0) + 1e-4 * (scale * scale)).sqrt()         # (...) std over the batch, per position
+        return F.relu(gamma - std).mean()
 
     # ---------------------------------------------------- framework contract
     # Duck-typed training and checkpointing hooks called by kwm/train.py and

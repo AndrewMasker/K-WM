@@ -26,7 +26,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .blocks import Transformer
+from .blocks import Transformer , mark_cudagraph_step
 
 
 class ProprioReadout(nn.Module):
@@ -61,5 +61,6 @@ class ProprioReadout(nn.Module):
         if K.ndim != 3:                                                           # fail loudly on missing batch or token axis
             raise ValueError(f"expected 3D K (B, n_K, d_K), got shape {tuple(K.shape)}")
         q = self.query.expand(K.shape[0] , -1 , -1)                               # (B , 1 , d_prop): view, not a copy
+        mark_cudagraph_step(self.transformer)                                     # safe under compile_mode="reduce-overhead" / "max-autotune"
         y = self.transformer(x_q=q , x_kv=K)                                      # (B , 1 , d_prop): cross-attend into K
         return self.head(y.squeeze(1))                                            # (B , d_proprio): matches single-frame obs["proprio"]

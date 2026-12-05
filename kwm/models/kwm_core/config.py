@@ -106,10 +106,10 @@ class CoreLossConfig:
     l_roll_match: float = 0.5           # L_roll_match: open-loop K_hats vs. closed-loop Ks at matching steps (matches l_dyn, PlaNet overshooting)
     l_roll_prop: float = 0.05           # L_roll_prop: proprio readout of the open-loop states vs. real proprio
 
-    # Floors
-    tau: float = 1e-3                   # free distance: RMS ~0.032 across all tokens (< corrector.noise_scale), so L_dyn/L_rep stay active on real errors
-    # RMSNorm/LayerNorm pin per-token RMS to 1, so 1.0 sits at the ceiling and penalizes shared non-zero means.
-    # Scale by 1 / sqrt(d_K) if ablating sphericalnorm.
+    # Floors (dimensionless in unit-RMS token coordinates; scaled automatically by K_norm via norms.py)
+    tau: float = 1e-3                   # free distance: RMS ~0.032 across all tokens (< corrector.noise_scale); scaled by K_coord_scale^2
+    # RMSNorm/LayerNorm pin per-token RMS to 1, so 1.0 sits at the ceiling and penalizes shared non-zero means;
+    # scaled automatically by K_coord_scale (1 / sqrt(d_K) under sphericalnorm).
     gamma_var: float = 0.5              # std that L_var asks of every position of K and z_obs, across the batch
 
     def __post_init__(self) -> None:

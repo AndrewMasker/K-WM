@@ -24,6 +24,7 @@ group, which is how DINO-WM's released checkpoint is evaluated
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Sequence
@@ -41,6 +42,9 @@ from kwm.runs import load_run
 from kwm.train import pick_device, seed_everything
 
 register_schemas()          # before Hydra composes configs/eval.yaml
+
+_CONFIGS_DIR = Path(__file__).resolve().parent.parent / "configs"  # repo configs/ root
+_INJECTED_MODEL_OVERRIDE: str | None = None                        # set by _cli_main() when run= supplies the model schema
 
 
 def run_overrides(run: str | None, overrides: Sequence[str]) -> list[str]:
@@ -68,7 +72,40 @@ def run_overrides(run: str | None, overrides: Sequence[str]) -> list[str]:
     return keep
 
 
-def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
+def _cli_run_model_arg(argv: Sequence[str]) -> str | None:
+    """Return ``model=<run_model>`` so Hydra validates ``model.*`` overrides against the run's model schema.
+
+    Without this, ``python -m kwm.eval run=runs/kwm_patch_pusht/... model.decoder.n_plan_patches=64``
+    fails during Hydra composition because ``configs/eval.yaml`` defaults to
+    ``model: dino_wm``. Returns ``None`` when ``run=`` is absent, when the user
+    already passed ``model=...`` or ``experiment=...`` (preserving ``run_overrides``'
+    group-swap error), or when the run config does not exist yet.
+    """
+    run_val: str | None = None
+    for arg in argv:
+        if arg.startswith("-") or "=" not in arg:
+            continue
+        key, val = arg.split("=", 1)
+        bare = key.lstrip("+~")
+        if bare in ("model", "experiment") or bare.startswith(("model/", "experiment/")):
+            return None                                        # user explicitly chose a model or experiment group
+        if bare == "run":
+            run_val = val
+    if not run_val or run_val.lower() in ("null", "none"):
+        return None
+    cfg_path = Path(run_val) / "config.yaml"
+    if not cfg_path.is_file():
+        return None
+    saved = OmegaConf.load(cfg_path)
+    model_name = saved.get("model", {}).get("name") if isinstance(saved, DictConfig) else None
+    if not isinstance(model_name, str) or not model_name.isidentifier():
+        return None
+    if not (_CONFIGS_DIR / "model" / f"{model_name}.yaml").is_file():
+        return None
+    return f"model={model_name}"
+
+
+def evaluate(cfg: DictConfig, overrides: Sequence[str] = (), *, name_overridden: bool = False) -> dict:
     """Build or load the model, run the suite named in ``cfg.suite.name``, save and return its results.
 
     ``overrides`` are applied on top of a run's saved config (see ``run_overrides``);
@@ -78,18 +115,33 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
     seed_everything(cfg.seed)                                  # reproducible evaluation
     device = pick_device(cfg.device)                           # cuda if available
     perf = resolve_perf(cfg.perf, device)                      # TF32/bf16 flags, attention, compile, rollout batching
+    suite_fn = get_suite(cfg.suite.name)                       # resolve before loading so suites can declare requires_encoder
 
     gpu = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
     log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}")
     log(f"[eval] perf: {format_perf(perf, include_eval=True)}")
     if cfg.run is not None:                                    # evaluate a model trained by kwm.train
+        effective_overrides = list(overrides)
+        has_load_enc = any(o.split("=", 1)[0].lstrip("+~") == "model.load_encoder" for o in effective_overrides)
+        # Simulator suites (plan, viz) always feed raw RGB images; turn the frozen encoder back on
+        # automatically for cache-trained runs unless the caller explicitly passed model.load_encoder=...
+        if getattr(suite_fn, "requires_encoder", False) and not has_load_enc:
+            saved_path = Path(cfg.run) / "config.yaml"
+            if saved_path.is_file():
+                saved_cfg = OmegaConf.load(saved_path)
+                if isinstance(saved_cfg, DictConfig) and saved_cfg.get("model", {}).get("load_encoder") is False:
+                    effective_overrides.append("model.load_encoder=true")
+                    log("[eval] suite requires raw images; enabling model.load_encoder=true for cache-trained run")
         # The saved config and the model with that run's weights
-        if overrides:
-            log(f"[eval] applying {' '.join(overrides)} on top of the run's config")
+        if effective_overrides:
+            log(f"[eval] applying {' '.join(effective_overrides)} on top of the run's config")
         with stage(f"[eval] loading {cfg.run} ({cfg.checkpoint})"):
-            run_cfg, model = load_run(cfg.run, cfg.checkpoint, overrides=overrides)
+            run_cfg, model = load_run(cfg.run, cfg.checkpoint, overrides=effective_overrides)
         with open_dict(cfg):                                   # the run decides what the model and its data are
             cfg.model, cfg.data = run_cfg.model, run_cfg.data  # record what was really evaluated
+            # Avoid silently labeling a non-default run (e.g. kwm_patch_pusht) as dino_wm_pusht in results/.
+            if not name_overridden and cfg.name == "dino_wm_pusht" and run_cfg.get("name"):
+                cfg.name = str(run_cfg.name)
     else:
         # From the config, e.g. the released DINO-WM checkpoint
         ckpt = cfg.model.get("checkpoint")
@@ -109,7 +161,7 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = ()) -> dict:
     # Every suite has the signature (whole eval config, model, device) -> dict of results.
     # inference_mode disables both autograd and tensor version/view tracking for lower CPU overhead.
     with torch.inference_mode(), torch.autocast(**perf.amp):   # bf16 on CUDA when enabled, no-op otherwise
-        results = get_suite(cfg.suite.name)(cfg, model, device)
+        results = suite_fn(cfg, model, device)
     # Record what was evaluated (and which perf settings ran) next to the numbers.
     results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
                "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint,
@@ -126,8 +178,26 @@ def main(cfg: DictConfig) -> None:
     """``python -m kwm.eval``: Hydra builds ``cfg`` from configs/eval.yaml and the command line."""
     # The raw command-line overrides, so model.* / data.* can follow a run= model (see run_overrides).
     task_overrides = list(HydraConfig.get().overrides.task)
-    evaluate(cfg, run_overrides(cfg.run, task_overrides))  # tests call evaluate() directly
+    if _INJECTED_MODEL_OVERRIDE is not None and task_overrides and task_overrides[0] == _INJECTED_MODEL_OVERRIDE:
+        task_overrides = task_overrides[1:]                    # strip the internal schema-matching override
+    name_overridden = any(o.split("=", 1)[0].lstrip("+~") in ("name", "experiment") for o in task_overrides)
+    evaluate(cfg, run_overrides(cfg.run, task_overrides), name_overridden=name_overridden)  # tests call evaluate() directly
+
+
+def _cli_main() -> None:
+    """Inject the saved run's model group for Hydra schema validation before entering ``main()``."""
+    global _INJECTED_MODEL_OVERRIDE
+    orig_argv = sys.argv
+    injected = _cli_run_model_arg(orig_argv[1:])
+    _INJECTED_MODEL_OVERRIDE = injected
+    if injected is not None:
+        sys.argv = [orig_argv[0], injected, *orig_argv[1:]]
+    try:
+        main()
+    finally:
+        sys.argv = orig_argv
+        _INJECTED_MODEL_OVERRIDE = None
 
 
 if __name__ == "__main__":  # run as `python -m kwm.eval`
-    main()
+    _cli_main()

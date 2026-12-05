@@ -40,17 +40,17 @@ Point `run=` at any run folder written by `kwm.train`. [`load_run`](../kwm/runs.
 uv run python -m kwm.eval run=runs/dino_wm_pusht/<time>
 
 # Trained K-WM-Patch run (requires planner=belief_cem):
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem name=kwm_patch_pusht
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem
 
 # Evaluate an earlier snapshot instead of last.pt:
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> checkpoint=epoch_50.pt planner=belief_cem name=kwm_patch_pusht
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> checkpoint=epoch_50.pt planner=belief_cem
 ```
 
 Three useful rules when `run=` is set:
 
-- **Cache-trained runs need the encoder back on for simulator eval:** if you trained with `data.use_cache=true model.load_encoder=false`, pass `model.load_encoder=true` to `kwm.eval` (single `model.*` and `data.*` overrides apply on top of the run's saved config).
-- **Output naming:** `name=...` sets the results filename prefix (`results/<name>_<suite>_<time>.json`); without it, `eval.yaml` keeps the default `dino_wm_pusht` prefix even when loading a `kwm_patch` run.
-- **No group swaps with `run=`:** passing `model=kwm_patch` or `data=...` alongside `run=` raises an error because the run's `config.yaml` owns them.
+- **Encoder auto-enabled for simulator suites:** `suite=plan` and `suite=viz` encode live simulator frames, so `kwm.eval` automatically turns `model.load_encoder=true` on cache-trained runs (whose saved config had `model.load_encoder=false`) unless you explicitly pass `model.load_encoder=...`. `suite=diagnostics` keeps the saved setting so cached runs still skip loading DINOv2.
+- **Output naming:** `kwm.eval` inherits `name` from the run's saved `config.yaml` (so results land at `results/<run_name>_<suite>_<time>.json`) unless you pass `name=...` explicitly.
+- **Model overrides, no group swaps:** single `model.*` and `data.*` overrides (such as `model.decoder.n_plan_patches=64`) are validated against the run's saved model schema and applied on top of its config. Passing `model=kwm_patch` or `data=...` alongside `run=` raises an error because the run's `config.yaml` owns the group choice.
 
 ### Evaluate without `run=` (released checkpoint or random weights)
 
@@ -83,16 +83,16 @@ Two planners exist under [`configs/planner/`](../configs/planner/README.md):
 uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth planner=belief_cem
 
 # Fast 4-iteration CEM budget ablation:
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.opt_steps=4 model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.opt_steps=4
 
 # Vision-only planning cost (skip ProprioReadout):
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.alpha=0.0 model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.alpha=0.0
 
 # 64-patch subset planning cost ablation (kwm_patch only):
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem model.decoder.n_plan_patches=64 model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem model.decoder.n_plan_patches=64
 
 # Combine both (64-patch, vision-only):
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.alpha=0.0 model.decoder.n_plan_patches=64 model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.alpha=0.0 model.decoder.n_plan_patches=64
 ```
 
 ---
@@ -107,13 +107,13 @@ uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem pla
 
 ```bash
 # Multi-goal eval without rendering videos (faster):
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=plan suite.n_goals=10 suite.visualize=false planner=belief_cem model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=plan suite.n_goals=10 suite.visualize=false planner=belief_cem
 
 # Single goal video (goal_index=7 is goal 7 of suite=plan's goal set for the same suite.seed):
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem
 
 # K-WM diagnostics (writes JSON + 4 PNGs under results/):
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics name=kwm_patch_pusht
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
 
 # Plot training curves from metrics.jsonl (single run or multi-run comparison) or launch TensorBoard:
 uv run python -m kwm.plot runs/kwm_patch_pusht/<time>
@@ -170,25 +170,28 @@ uv run python -m kwm.eval suite=viz suite.seed=7 model.checkpoint=checkpoints/pu
 ## 7. Training commands (`kwm.train`)
 
 ```bash
-# Build the frozen DINOv2 token cache once (optional, speeds up training):
-uv run python -m kwm.data.cache --root data/pusht_noise --out data/cache/pusht_dinowm_196
-# With data.use_cache=true, loading the dataset checks that every episode is cached first and fails with
-# the command to build the rest; after a partial build (--episodes N), also pass data.n_episodes=N.
-
 # Train DINO-WM from videos (default):
 uv run python -m kwm.train
 
-# Train K-WM-Patch from cached tokens (no DINOv2 loaded during training):
-uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false
+# Train K-WM-Patch from videos (default — runs frozen DINOv2 on the fly, no token cache needed):
+uv run python -m kwm.train experiment=kwm_patch_pusht
 
 # Quick smoke test (10 optimizer steps, writing to a temporary run directory):
-uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true model.load_encoder=false train.steps=10 hydra.run.dir=/tmp/kwm_smoke
+uv run python -m kwm.train experiment=kwm_patch_pusht train.steps=10 hydra.run.dir=/tmp/kwm_smoke
 
-# Resume training from a saved checkpoint:
+# Resume training from a saved checkpoint (works mid-epoch too: skips already-trained batches):
 uv run python -m kwm.train experiment=kwm_patch_pusht train.resume=runs/kwm_patch_pusht/<time>/checkpoints/last.pt
+
+# Control mid-epoch checkpointing (atomically overwrites last.pt) and mid-epoch validation (0 disables):
+uv run python -m kwm.train experiment=kwm_patch_pusht train.save_every_steps=500 train.val_every_steps=500
 
 # Override K-WM architecture or loss settings:
 uv run python -m kwm.train experiment=kwm_patch_pusht model.n_K=64 model.K_norm=layernorm model.loss.l_prop=0.0 model.loss.l_roll_prop=0.0
+
+# Optional: build a frozen DINOv2 token cache (full 18,500 episodes needs ~550 GB; use --episodes N for subsets):
+uv run python -m kwm.data.cache --root data/pusht_noise --out data/cache/pusht_dinowm_196 --episodes 500
+# After a partial build (--episodes N), pass data.n_episodes=N alongside data.use_cache=true:
+uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true data.n_episodes=500 model.load_encoder=false
 ```
 
 ---
@@ -199,7 +202,7 @@ See [performance.md](performance.md) for how each flag works. Common eval overri
 
 ```bash
 # K-WM-Patch has tiny 34-token predictor sequences, so larger rollout batches saturate GPUs on multi-goal evals:
-uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem perf.rollout_batch_size=1500 model.load_encoder=true
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem perf.rollout_batch_size=1500
 
 # Quick single-goal viz without waiting for torch.compile warmup:
 uv run python -m kwm.eval suite=viz suite.goal_index=7 model.checkpoint=checkpoints/pusht/model_latest.pth perf.compile=off

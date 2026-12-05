@@ -31,7 +31,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from kwm.models.kwm_core.blocks import Transformer
+from kwm.models.kwm_core.blocks import Transformer , mark_cudagraph_step
 from kwm.models.kwm_core.embeddings import PatchPositionEmbedding
 
 
@@ -106,5 +106,6 @@ class Decoder(nn.Module):
         else:
             raise ValueError(f"expected 1D (M,) or 2D (B, M) patch_idx, got shape {tuple(patch_idx.shape)}")
 
+        mark_cudagraph_step(self.transformer)                                                    # safe under compile_mode="reduce-overhead" / "max-autotune"
         y = self.transformer(x_q=visual_q , x_kv=K)                                              # (B , n_vis , d_dec): cross-attend into K
         return self.visual_head(y)                                                               # (B , n_vis , d_viz)
