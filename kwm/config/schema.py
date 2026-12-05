@@ -235,15 +235,38 @@ class DiagnosticsSuiteConfig:
     """The ``suite=diagnostics`` group (configs/suite/diagnostics.yaml): K-WM belief, rollout, collapse and probe diagnostics."""
 
     name: str = "diagnostics"
-    seed: int = 99                                                 # RNG seed for K_0 init and episode sampling
+    seed: int = 99                                                 # RNG seed for K_0 init, probe fitting, and episode sampling
     n_episodes: int = 16                                           # held-out validation episodes to evaluate (capped at split size)
     max_steps: Optional[int] = None                                # cap closed-loop model steps per episode; null = full episode
     open_loop_horizon: int = 15                                    # open-loop rollout horizon H in model steps
     n_rollout_starts: int = 3                                      # evenly spaced rollout start points per validation episode
-    probe_episodes: int = 32                                       # train episodes used to fit linear pose probes (0 disables probes)
-    probe_ridge: float = 1.0                                       # L2 regularization strength for closed-form ridge pose probes
+    probe_episodes: int = 32                                       # train episodes used to fit pose probes (0 disables all probes)
+    probe_ridge: float = 1.0                                       # L2 regularization strength for closed-form pooled ridge probes
+    probe_attn_heads: Optional[int] = None                         # cross-attention probe heads (null = match model's decoder/readout n_heads; 0 disables)
+    probe_attn_steps: int = 200                                    # AdamW steps to fit the 1-layer cross-attention pose probes
     n_error_maps: int = 4                                          # validation frames drawn in the spatial patch error map PNG
     visualize: bool = True                                         # write diagnostic PNG charts into the suite's output folder
+
+    def __post_init__(self) -> None:
+        """Reject invalid diagnostics suite settings at construction."""
+        if self.n_episodes < 1:
+            raise ValueError(f"suite.n_episodes must be >= 1; got {self.n_episodes}")
+        if self.max_steps is not None and self.max_steps < 2:
+            raise ValueError(f"suite.max_steps must be >= 2 or None; got {self.max_steps}")
+        if self.open_loop_horizon < 1:
+            raise ValueError(f"suite.open_loop_horizon must be >= 1; got {self.open_loop_horizon}")
+        if self.n_rollout_starts < 1:
+            raise ValueError(f"suite.n_rollout_starts must be >= 1; got {self.n_rollout_starts}")
+        if self.probe_episodes < 0:
+            raise ValueError(f"suite.probe_episodes must be >= 0; got {self.probe_episodes}")
+        if self.probe_ridge <= 0.0:
+            raise ValueError(f"suite.probe_ridge must be > 0; got {self.probe_ridge}")
+        if self.probe_attn_heads is not None and self.probe_attn_heads < 0:
+            raise ValueError(f"suite.probe_attn_heads must be >= 0 or None; got {self.probe_attn_heads}")
+        if self.probe_attn_steps < 1:
+            raise ValueError(f"suite.probe_attn_steps must be >= 1; got {self.probe_attn_steps}")
+        if self.n_error_maps < 0:
+            raise ValueError(f"suite.n_error_maps must be >= 0; got {self.n_error_maps}")
 
 
 def register_schemas() -> None:

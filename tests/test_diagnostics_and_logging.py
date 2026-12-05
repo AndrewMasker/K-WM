@@ -225,6 +225,96 @@ def test_pose_probes_are_permutation_invariant_over_K_tokens():
     assert olp_a["probe_pusher_rmse_px"] == pytest.approx(olp_b["probe_pusher_rmse_px"], abs=1e-6)
 
 
+def test_cross_attn_pose_probe_slot_specialization_permutation_invariance_and_head_resolution():
+    """Cross-attention probes recover content-addressed slots where pooled ridge fails, stay permutation-invariant, and track decoder.n_heads."""
+    from types import SimpleNamespace
+
+    from kwm.suites.diagnostics import (
+        _evaluate_cross_attn_probes,
+        _evaluate_pose_probes,
+        _resolve_probe_attn_heads,
+    )
+
+    # Head resolution tracks model.cfg.decoder.n_heads, falls back when decoder is absent, and respects overrides.
+    assert _resolve_probe_attn_heads(SimpleNamespace(cfg=SimpleNamespace(decoder=SimpleNamespace(n_heads=8))), None) == 8
+    assert _resolve_probe_attn_heads(SimpleNamespace(cfg=SimpleNamespace(proprio_readout=SimpleNamespace(n_heads=6))), None) == 6
+    assert _resolve_probe_attn_heads(SimpleNamespace(cfg=SimpleNamespace(corrector=SimpleNamespace(n_heads=5))), None) == 5
+    assert _resolve_probe_attn_heads(SimpleNamespace(), None) == 4
+    assert _resolve_probe_attn_heads(SimpleNamespace(cfg=SimpleNamespace(decoder=SimpleNamespace(n_heads=8))), 2) == 2
+    assert _resolve_probe_attn_heads(SimpleNamespace(cfg=SimpleNamespace(decoder=SimpleNamespace(n_heads=8))), 0) == 0
+
+    # Construct slot-specialized K where pusher, T-block, and distractors share coordinate dims [8:12]
+    # and are distinguished only by content tags in dims [0:8], in random slot order per sample.
+    rng = np.random.default_rng(11)
+    n_train, n_val, n_K, d_K = 240, 64, 6, 16
+    tag_pusher = np.array([1, 1, -1, -1, 1, -1, 1, -1], dtype=np.float32) * 2.0
+    tag_block = np.array([-1, 1, 1, -1, -1, 1, 1, -1], dtype=np.float32) * 2.0
+
+    def _make_split(n: int) -> tuple[np.ndarray, np.ndarray]:
+        K = np.zeros((n, n_K, d_K), dtype=np.float32)
+        S = np.zeros((n, 7), dtype=np.float32)
+        S[:, 0:2] = rng.uniform(50.0, 450.0, size=(n, 2))            # pusher x, y (px)
+        S[:, 2:4] = rng.uniform(50.0, 450.0, size=(n, 2))            # block x, y (px)
+        S[:, 4] = rng.uniform(-np.pi, np.pi, size=(n,))              # block angle (rad)
+        for i in range(n):
+            perm = rng.permutation(n_K)
+            # Pusher slot: tag_pusher + scaled (ax, ay) in shared dims [8:10]
+            K[i, perm[0], :8] = tag_pusher
+            K[i, perm[0], 8:10] = (S[i, 0:2] - 250.0) / 100.0
+            # T-block slot: tag_block + scaled (bx, by, cos, sin) in shared dims [8:12]
+            K[i, perm[1], :8] = tag_block
+            K[i, perm[1], 8:10] = (S[i, 2:4] - 250.0) / 100.0
+            K[i, perm[1], 10:12] = [np.cos(S[i, 4]), np.sin(S[i, 4])]
+            # Distractor slots have random tags and overwrite the exact same value dims [8:12].
+            for slot in perm[2:]:
+                K[i, slot, :8] = rng.normal(scale=0.6, size=8)
+                K[i, slot, 8:12] = rng.uniform(-2.5, 2.5, size=4)
+        return K, S
+
+    K_tr, S_tr = _make_split(n_train)
+    K_va, S_va = _make_split(n_val)
+    tr_ep = [SimpleNamespace(K_closed=torch.from_numpy(K_tr), states=S_tr)]
+    va_ep = [SimpleNamespace(K_closed=torch.from_numpy(K_va), states=S_va)]
+    ol_pairs = {1: [(K_va[i], S_va[i]) for i in range(12)]}
+
+    ridge_res, _, _ = _evaluate_pose_probes(tr_ep, va_ep, ol_pairs, ridge=1.0)
+    attn_res, attn_scat, ol_attn = _evaluate_cross_attn_probes(
+        tr_ep, va_ep, ol_pairs, n_heads=4, steps=200, seed=0, device=torch.device("cpu"),
+    )
+
+    # Cross-attention routes to the tagged slots and dramatically beats pooled ridge.
+    assert attn_res["pusher_pos"]["r2"] > 0.95
+    assert attn_res["block_pos"]["r2"] > 0.95
+    assert attn_res["block_angle"]["mae_deg"] < 15.0
+    assert attn_res["pusher_pos"]["rmse_px"] < ridge_res["pusher_pos"]["rmse_px"] * 0.25
+    assert attn_res["block_pos"]["rmse_px"] < ridge_res["block_pos"]["rmse_px"] * 0.25
+    assert attn_res["pusher_pos"]["attn_entropy_normalized"] < 0.75   # well below uniform (1.0)
+    assert attn_res["pusher_block_attn_overlap"] < 0.50               # pusher & block focus on different slots
+    assert ol_attn["attn_probe_pusher_rmse_px"][0] < 35.0
+
+    # Single-head probe concentrates almost exclusively on each object's tagged slot.
+    attn_h1, _, _ = _evaluate_cross_attn_probes(
+        tr_ep, va_ep, ol_pairs, n_heads=1, steps=200, seed=0, device=torch.device("cpu"),
+    )
+    assert attn_h1["pusher_pos"]["attn_entropy_normalized"] < 0.45
+    assert attn_h1["pusher_block_attn_overlap"] < 0.25
+
+    # Strictly permutation-invariant when every sample's K slots are re-permuted independently.
+    K_tr_perm = np.stack([k[rng.permutation(n_K)] for k in K_tr])
+    K_va_perm = np.stack([k[rng.permutation(n_K)] for k in K_va])
+    attn_perm, scat_perm, ol_perm = _evaluate_cross_attn_probes(
+        [SimpleNamespace(K_closed=torch.from_numpy(K_tr_perm), states=S_tr)],
+        [SimpleNamespace(K_closed=torch.from_numpy(K_va_perm), states=S_va)],
+        {1: [(K_va_perm[i], S_va[i]) for i in range(12)]},
+        n_heads=4, steps=200, seed=0, device=torch.device("cpu"),
+    )
+    assert attn_perm["pusher_pos"]["rmse_px"] == pytest.approx(attn_res["pusher_pos"]["rmse_px"], abs=1e-4)
+    assert attn_perm["block_pos"]["rmse_px"] == pytest.approx(attn_res["block_pos"]["rmse_px"], abs=1e-4)
+    assert attn_perm["pusher_block_attn_overlap"] == pytest.approx(attn_res["pusher_block_attn_overlap"], abs=1e-4)
+    assert np.allclose(scat_perm["pusher_pred"], attn_scat["pusher_pred"], atol=1e-3)
+    assert ol_perm["attn_probe_pusher_rmse_px"] == pytest.approx(ol_attn["attn_probe_pusher_rmse_px"], abs=1e-4)
+
+
 def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_path, monkeypatch):
     """suite=diagnostics runs end to end on a trained K-WM-Patch run, producing metrics and all 4 diagnostic PNGs."""
     from kwm.eval import evaluate
@@ -241,7 +331,7 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
     ecfg = compose_cfg("eval", [
         f"run={run_dir}", "suite=diagnostics", "name=kwm_diag",
         "suite.n_episodes=2", "suite.open_loop_horizon=4", "suite.n_rollout_starts=2",
-        "suite.probe_episodes=3", "suite.n_error_maps=2", "suite.visualize=true",
+        "suite.probe_episodes=3", "suite.probe_attn_steps=20", "suite.n_error_maps=2", "suite.visualize=true",
         f"results_dir={tmp_path / 'results'}", "device=cpu",
     ])
     res = evaluate(ecfg)
@@ -256,7 +346,8 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
     ol = res["open_loop"]
     assert ol["horizons"] == [1, 2, 3, 4]
     for k in ("visual_mse", "proprio_mse", "persist_visual_mse", "mean_visual_mse",
-              "K_norm", "K_drift", "probe_pusher_rmse_px", "probe_block_rmse_px"):
+              "K_norm", "K_drift", "probe_pusher_rmse_px", "probe_block_rmse_px",
+              "attn_probe_pusher_rmse_px", "attn_probe_block_rmse_px", "attn_probe_angle_mae_deg"):
         assert len(ol[k]) == 4 and all(np.isfinite(ol[k]))
 
     col = res["collapse"]
@@ -268,6 +359,12 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
     assert probes["n_train_episodes"] == 3
     assert np.isfinite(probes["pusher_pos"]["rmse_px"]) and np.isfinite(probes["block_pos"]["rmse_px"])
     assert 0.0 <= probes["block_angle"]["mae_deg"] <= 180.0
+    ca = probes["cross_attn"]
+    assert ca is not None and ca["n_heads"] == 2                     # tracks TINY_KWM_PATCH decoder.n_heads=2
+    assert np.isfinite(ca["pusher_pos"]["rmse_px"]) and np.isfinite(ca["block_pos"]["rmse_px"])
+    assert 0.0 <= ca["block_angle"]["mae_deg"] <= 180.0
+    assert 0.0 <= ca["pusher_pos"]["attn_entropy_normalized"] <= 1.0 + 1e-6
+    assert 0.0 <= ca["pusher_block_attn_overlap"] <= 1.0 + 1e-6
 
     # All four diagnostic PNGs must exist and decode as valid images.
     for key in ("closed_loop", "open_loop", "collapse_and_probes", "patch_error_map"):
@@ -275,6 +372,16 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
         assert p.exists()
         img = cv2.imread(str(p))
         assert img is not None and img.shape[0] > 100 and img.shape[1] > 100
+
+    # Cross-attention probe can be disabled independently (probe_attn_heads=0) while keeping ridge.
+    ecfg_no_attn = compose_cfg("eval", [
+        f"run={run_dir}", "suite=diagnostics", "suite.n_episodes=1", "suite.max_steps=4",
+        "suite.open_loop_horizon=2", "suite.probe_episodes=2", "suite.probe_attn_heads=0",
+        "suite.visualize=false", f"results_dir={tmp_path / 'results_no_attn'}", "device=cpu",
+    ])
+    res_no_attn = evaluate(ecfg_no_attn)
+    assert res_no_attn["probes"] is not None and res_no_attn["probes"]["cross_attn"] is None
+    assert "attn_probe_pusher_rmse_px" not in res_no_attn["open_loop"]
 
     # Probes and visualization can both be turned off cleanly.
     ecfg_fast = compose_cfg("eval", [
@@ -299,9 +406,14 @@ def test_diagnostics_suite_rejects_dino_wm_and_bad_settings(fake_pusht, fake_din
     with pytest.raises(ValueError, match="K-WM belief model"):
         evaluate(dino_cfg)
 
-    bad_cfg = compose_cfg("eval", [
-        "experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "suite=diagnostics",
-        "suite.max_steps=1", f"results_dir={tmp_path / 'r2'}", "device=cpu", *TINY_KWM_PATCH,
-    ])
-    with pytest.raises(ValueError, match="max_steps"):
-        evaluate(bad_cfg)
+    for bad_ovr, match in (
+        ("suite.max_steps=1", "max_steps"),
+        ("suite.probe_attn_heads=-1", "probe_attn_heads"),
+        ("suite.probe_attn_steps=0", "probe_attn_steps"),
+    ):
+        bad_cfg = compose_cfg("eval", [
+            "experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "suite=diagnostics",
+            bad_ovr, f"results_dir={tmp_path / 'r_bad'}", "device=cpu", *TINY_KWM_PATCH,
+        ])
+        with pytest.raises(ValueError, match=match):
+            evaluate(bad_cfg)

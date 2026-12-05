@@ -22,10 +22,14 @@ videos, matching how the model was configured):
    of ``K``, perception readout attention entropy against
    ``log(n_patches + n_proprio)``, and spatial per-patch error maps overlaid on
    sample frames.
-4. **Linear stop-gradient pose probes:** closed-form ridge regression fit on
-   frozen training-split ``K`` states and evaluated on validation closed-loop
-   and open-loop states for pusher position, T-block position, and T-block
-   orientation (in board pixels and degrees).
+4. **Stop-gradient pose probes (pooled ridge + cross-attention):** both a
+   closed-form pooled ridge probe (``[mean, max, min, std]`` over ``K``) and a
+   1-layer multi-head cross-attention probe (tracking the decoder's head count
+   by default) are fit on frozen training-split ``K`` states and evaluated on
+   validation closed-loop and open-loop states for pusher position, T-block
+   position, and T-block orientation (in board pixels and degrees). Comparing
+   the two separates globally linear readability from content-addressable slot
+   specialization.
 
 When ``suite.visualize=true``, four PNG figures are written into
 ``results/<name>_diagnostics_<time>/`` beside the results JSON:
@@ -43,9 +47,10 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
+import torch.nn as nn
 from omegaconf import OmegaConf
 
-from kwm.config.schema import PushTDataConfig
+from kwm.config.schema import DiagnosticsSuiteConfig, PushTDataConfig
 from kwm.data.datasets import PushTTrajectories, read_video
 from kwm.progress import log, stage
 from kwm.train import derive_seed
@@ -92,29 +97,19 @@ class _EpisodeData:
 # ----------------------------------------------------------- data loading
 
 
-def _validate_inputs(cfg, model) -> None:
+def _validate_inputs(cfg, model) -> DiagnosticsSuiteConfig:
     """Check the model interface and suite settings; fail loudly on bad arguments."""
     missing = [a for a in REQUIRED_MODEL_ATTRS if not hasattr(model, a)]
     if missing:
         raise ValueError(f"suite=diagnostics requires a K-WM belief model (missing {missing!r}); "
                          "run with a K-WM run or experiment=kwm_patch_pusht")
-    s = cfg.suite
-    if int(s.n_episodes) < 1:
-        raise ValueError(f"suite.n_episodes must be >= 1; got {s.n_episodes}")
-    if s.max_steps is not None and int(s.max_steps) < 2:
-        raise ValueError(f"suite.max_steps must be >= 2 or None; got {s.max_steps}")
-    if int(s.open_loop_horizon) < 1:
-        raise ValueError(f"suite.open_loop_horizon must be >= 1; got {s.open_loop_horizon}")
-    if int(s.n_rollout_starts) < 1:
-        raise ValueError(f"suite.n_rollout_starts must be >= 1; got {s.n_rollout_starts}")
-    if int(s.probe_episodes) < 0:
-        raise ValueError(f"suite.probe_episodes must be >= 0; got {s.probe_episodes}")
-    if float(s.probe_ridge) <= 0.0:
-        raise ValueError(f"suite.probe_ridge must be > 0; got {s.probe_ridge}")
-    if int(s.n_error_maps) < 0:
-        raise ValueError(f"suite.n_error_maps must be >= 0; got {s.n_error_maps}")
+    # Validate every suite.* setting against DiagnosticsSuiteConfig.__post_init__.
+    suite_cfg: DiagnosticsSuiteConfig = OmegaConf.to_object(
+        OmegaConf.merge(OmegaConf.structured(DiagnosticsSuiteConfig), OmegaConf.to_container(cfg.suite, resolve=True))
+    )
     if cfg.data.name != "pusht":
         raise ValueError(f"suite=diagnostics supports data.name='pusht'; got {cfg.data.name!r}")
+    return suite_cfg
 
 
 def _load_trajs(data_cfg: Any, split: str, n_episodes: int) -> PushTTrajectories:
@@ -538,21 +533,19 @@ def _r2_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return 1.0 - ss_res / ss_tot
 
 
-def _eval_pos_probe(probe: _RidgeModel, X: np.ndarray, y_true: np.ndarray) -> tuple[dict[str, float], np.ndarray]:
-    """Evaluate a 2D position probe in board pixels (Euclidean RMSE, MAE, and R^2)."""
-    y_pred = probe.predict(X)
+def _score_pos_predictions(y_pred: np.ndarray, y_true: np.ndarray) -> dict[str, float]:
+    """Score 2D position predictions in board pixels (Euclidean RMSE, MAE, and R^2)."""
     dist = np.linalg.norm(y_pred - y_true, axis=-1)               # Euclidean pixel error per state
     return {
         "rmse_px": float(np.sqrt(np.mean(dist ** 2))),
         "mae_px": float(np.mean(dist)),
         "r2": _r2_score(y_true, y_pred),
-    }, y_pred
+    }
 
 
-def _eval_angle_probe(probe: _RidgeModel, X: np.ndarray, angles: np.ndarray) -> dict[str, float]:
-    """Evaluate a (cos, sin) orientation probe with wrapped angular error in degrees."""
+def _score_angle_predictions(y_pred: np.ndarray, angles: np.ndarray) -> dict[str, float]:
+    """Score (cos, sin) orientation predictions with wrapped angular error in degrees."""
     y_true = np.stack([np.cos(angles), np.sin(angles)], axis=-1).astype(np.float64)
-    y_pred = probe.predict(X)
     pred_ang = np.arctan2(y_pred[:, 1], y_pred[:, 0])
     # Shortest signed angular difference on [-pi, pi], converted to degrees.
     diff_rad = np.arctan2(np.sin(pred_ang - angles), np.cos(pred_ang - angles))
@@ -562,6 +555,17 @@ def _eval_angle_probe(probe: _RidgeModel, X: np.ndarray, angles: np.ndarray) -> 
         "rmse_deg": float(np.sqrt(np.mean(diff_deg ** 2))),
         "r2_cos_sin": _r2_score(y_true, y_pred),
     }
+
+
+def _eval_pos_probe(probe: _RidgeModel, X: np.ndarray, y_true: np.ndarray) -> tuple[dict[str, float], np.ndarray]:
+    """Evaluate a 2D ridge position probe in board pixels (Euclidean RMSE, MAE, and R^2)."""
+    y_pred = probe.predict(X)
+    return _score_pos_predictions(y_pred, y_true), y_pred
+
+
+def _eval_angle_probe(probe: _RidgeModel, X: np.ndarray, angles: np.ndarray) -> dict[str, float]:
+    """Evaluate a (cos, sin) ridge orientation probe with wrapped angular error in degrees."""
+    return _score_angle_predictions(probe.predict(X), angles)
 
 
 def _pool_K_features(K: np.ndarray) -> np.ndarray:
@@ -622,6 +626,193 @@ def _evaluate_pose_probes(
     scatter = {
         "pusher_true": S_va[:, 0:2], "pusher_pred": pusher_pred,
         "block_true": S_va[:, 2:4], "block_pred": block_pred,
+    }
+    return summary, scatter, ol_probes
+
+
+def _resolve_probe_attn_heads(model: Any, override: int | None) -> int:
+    """Choose the cross-attention probe head count: explicit override, else model's decoder/readout ``n_heads``.
+
+    Tracks ``model.cfg.decoder.n_heads`` on ``kwm_patch`` so the probe matches
+    the decoder's content-addressing capacity, falling back to
+    ``proprio_readout.n_heads``, ``corrector.n_heads``, or ``4`` on models
+    without a patch decoder (e.g. future ``kwm_lp``). ``0`` disables the probe.
+    """
+    if override is not None:
+        return int(override)
+    cfg = getattr(model, "cfg", None)
+    for attr in ("decoder", "proprio_readout", "corrector"):
+        n_heads = getattr(getattr(cfg, attr, None), "n_heads", None)
+        if isinstance(n_heads, int) and n_heads >= 1:
+            return n_heads
+    return 4
+
+
+class _CrossAttnPoseProbe(nn.Module):
+    """Single-layer, no-MLP multi-head cross-attention probe over ``K`` for pusher, T-block, and angle.
+
+    Runs three completely independent probes in one vectorized pass
+    (``0 = pusher (x, y)``, ``1 = block (x, y)``, ``2 = block (cos, sin)``).
+    For a static learned query ``q_h`` per head, arbitrary ``W_k`` and ``W_v``
+    collapse algebraically into ``queries`` ``(3, H, d_K)`` and linear readout
+    ``W_out`` ``(3, H * d_K, 2)``, keeping parameter count tiny while remaining
+    strictly permutation-invariant and fully content-addressable over ``K``'s
+    unordered token set.
+    """
+
+    def __init__(
+        self, d_K: int, n_heads: int, k_scale: float,
+        y_mu: np.ndarray, y_std: np.ndarray, generator: torch.Generator,
+    ) -> None:
+        super().__init__()
+        self.d_K = d_K
+        self.n_heads = n_heads
+        self.inv_sqrt_d = 1.0 / math.sqrt(d_K)
+        self.register_buffer("k_scale", torch.tensor(float(k_scale), dtype=torch.float32))
+        self.register_buffer("y_mu", torch.as_tensor(y_mu, dtype=torch.float32))    # (3, 2)
+        self.register_buffer("y_std", torch.as_tensor(y_std, dtype=torch.float32))  # (3, 2)
+        # Small random queries break head symmetry; zero-init linear head starts at target mean.
+        self.queries = nn.Parameter(torch.randn(3, n_heads, d_K, generator=generator) * 0.02)
+        self.W_out = nn.Parameter(torch.zeros(3, n_heads * d_K, 2))
+        self.b_out = nn.Parameter(torch.zeros(3, 2))
+
+    def forward(self, K: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``K (B, n_K, d_K)`` -> ``(standardized_pred (B, 3, 2), attn (B, 3, H, n_K))``."""
+        K_norm = K / self.k_scale                                 # unit global RMS regardless of K_norm
+        logits = torch.einsum("bnd,thd->bthn", K_norm, self.queries) * self.inv_sqrt_d
+        attn = torch.softmax(logits, dim=-1)                      # (B, 3, H, n_K)
+        ctx = torch.einsum("bthn,bnd->bthd", attn, K_norm)        # (B, 3, H, d_K)
+        pred = torch.einsum("btf,tfo->bto", ctx.reshape(K.shape[0], 3, -1), self.W_out) + self.b_out
+        return pred, attn
+
+    @torch.inference_mode()
+    def predict(self, K: np.ndarray, device: torch.device, batch_size: int = 512) -> tuple[np.ndarray, np.ndarray]:
+        """Predict unnormalized targets ``(N, 3, 2)`` and attention weights ``(N, 3, H, n_K)`` as float64/float32 numpy."""
+        preds, attns = [], []
+        K_t = torch.from_numpy(np.ascontiguousarray(K, dtype=np.float32))
+        for start in range(0, K_t.shape[0], batch_size):
+            xb = K_t[start : start + batch_size].to(device)
+            pb, ab = self.forward(xb)
+            pb = pb * self.y_std + self.y_mu                      # invert target standardization
+            preds.append(pb.cpu().numpy())
+            attns.append(ab.cpu().numpy())
+        return np.concatenate(preds, axis=0).astype(np.float64), np.concatenate(attns, axis=0)
+
+
+def _pack_pose_targets(states: np.ndarray) -> np.ndarray:
+    """Pack raw Push-T states ``(N, 7)`` into ``(N, 3, 2)`` for ``[pusher_xy, block_xy, (cos, sin)]``."""
+    ang = np.stack([np.cos(states[:, 4]), np.sin(states[:, 4])], axis=-1)
+    return np.stack([states[:, 0:2], states[:, 2:4], ang], axis=1).astype(np.float32)
+
+
+def _fit_cross_attn_probes(
+    K_train: np.ndarray, states_train: np.ndarray, n_heads: int, steps: int,
+    seed: int, device: torch.device,
+) -> _CrossAttnPoseProbe:
+    """Fit the three 1-layer cross-attention pose probes with AdamW + cosine decay."""
+    K_tr = np.ascontiguousarray(K_train, dtype=np.float32)        # (N, n_K, d_K)
+    Y_tr = _pack_pose_targets(states_train)                       # (N, 3, 2)
+    k_scale = max(float(np.sqrt(np.mean(K_tr.astype(np.float64) ** 2))), 1e-6)
+    y_mu = Y_tr.mean(axis=0)                                      # (3, 2)
+    y_std = np.maximum(Y_tr.std(axis=0), 1e-6)                    # (3, 2): never divide by zero on constant targets
+    Y_norm = (Y_tr - y_mu) / y_std                                # standardized targets (N, 3, 2)
+
+    # Explicitly exit inference_mode before creating parameters/tensors so autograd works even if a caller entered inference_mode.
+    with torch.inference_mode(False), torch.enable_grad():
+        gen = torch.Generator().manual_seed(derive_seed(seed, "probe_attn"))
+        probe = _CrossAttnPoseProbe(K_tr.shape[-1], n_heads, k_scale, y_mu, y_std, gen).to(device)
+        K_dev = torch.from_numpy(K_tr).to(device)
+        Y_dev = torch.from_numpy(Y_norm).to(device)
+
+        n = K_dev.shape[0]
+        batch_size = min(256, n)
+        base_lr = 1e-2
+        opt = torch.optim.AdamW(
+            [
+                {"params": [probe.queries, probe.W_out], "weight_decay": 1e-2},
+                {"params": [probe.b_out], "weight_decay": 0.0},
+            ],
+            lr=base_lr,
+        )
+        for step in range(steps):
+            # Cosine decay down to 5% of base_lr so queries sharpen early and settle cleanly.
+            frac = step / max(steps - 1, 1)
+            lr = base_lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+            for g in opt.param_groups:
+                g["lr"] = lr
+            if batch_size < n:
+                idx = torch.randint(0, n, (batch_size,), generator=gen).to(device)
+                xb, yb = K_dev[idx], Y_dev[idx]
+            else:
+                xb, yb = K_dev, Y_dev
+            opt.zero_grad(set_to_none=True)
+            pred, _ = probe(xb)
+            # Sum across the 3 independent targets (mean over batch and 2 coords) so each target gets full gradient scale.
+            loss = ((pred - yb) ** 2).mean(dim=(0, 2)).sum()
+            loss.backward()
+            opt.step()
+    probe.eval()
+    return probe
+
+
+def _evaluate_cross_attn_probes(
+    train_episodes: list[_EpisodeData], val_episodes: list[_EpisodeData],
+    open_loop_pairs: dict[int, list[tuple[np.ndarray, np.ndarray]]],
+    n_heads: int, steps: int, seed: int, device: torch.device,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, list[float]]]:
+    """Fit 1-layer cross-attention pose probes on train K and evaluate on val closed-loop and open-loop K."""
+    K_tr = np.concatenate([ep.K_closed.numpy() for ep in train_episodes], axis=0)
+    S_tr = np.concatenate([ep.states for ep in train_episodes], axis=0)
+    K_va = np.concatenate([ep.K_closed.numpy() for ep in val_episodes], axis=0)
+    S_va = np.concatenate([ep.states for ep in val_episodes], axis=0)
+
+    probe = _fit_cross_attn_probes(K_tr, S_tr, n_heads=n_heads, steps=steps, seed=seed, device=device)
+    pred_va, attn_va = probe.predict(K_va, device)                # (N_va, 3, 2), (N_va, 3, H, n_K)
+
+    # Weight each head's attention by its readout norm ||W_out[t, h]||_F so unused heads don't dilute slot focus or overlap.
+    w_blocks = probe.W_out.detach().float().cpu().numpy().reshape(3, n_heads, probe.d_K, 2)
+    head_norms = np.linalg.norm(w_blocks, axis=(2, 3))            # (3, H)
+    norm_sums = head_norms.sum(axis=-1, keepdims=True)
+    head_weights = np.where(norm_sums > 1e-12, head_norms / np.maximum(norm_sums, 1e-12), 1.0 / n_heads)  # (3, H)
+
+    n_K = K_va.shape[1]
+    max_ent = math.log(n_K) if n_K > 1 else 1.0
+    ent = -(attn_va * np.log(np.clip(attn_va, 1e-12, 1.0))).sum(axis=-1)  # (N_va, 3, H)
+    norm_ent = ((ent / max_ent) * head_weights[None, :, :]).sum(axis=-1).mean(axis=0)  # (3,)
+
+    # Readout-weighted slot distributions for pusher vs. T-block: histogram intersection in [0, 1] (0 = disjoint slots).
+    p_slots = np.einsum("h,nhk->nk", head_weights[0], attn_va[:, 0])      # (N_va, n_K)
+    b_slots = np.einsum("h,nhk->nk", head_weights[1], attn_va[:, 1])      # (N_va, n_K)
+    slot_overlap = float(np.minimum(p_slots, b_slots).sum(axis=-1).mean())
+
+    pusher_metrics = {**_score_pos_predictions(pred_va[:, 0], S_va[:, 0:2]), "attn_entropy_normalized": float(norm_ent[0])}
+    block_metrics = {**_score_pos_predictions(pred_va[:, 1], S_va[:, 2:4]), "attn_entropy_normalized": float(norm_ent[1])}
+    angle_metrics = {**_score_angle_predictions(pred_va[:, 2], S_va[:, 4]), "attn_entropy_normalized": float(norm_ent[2])}
+
+    horizons = sorted(h for h, pairs in open_loop_pairs.items() if pairs)
+    ol_probes: dict[str, list[float]] = {
+        "attn_probe_pusher_rmse_px": [], "attn_probe_block_rmse_px": [], "attn_probe_angle_mae_deg": [],
+    }
+    for h in horizons:
+        pairs = open_loop_pairs[h]
+        K_h = np.stack([k for k, _ in pairs], axis=0)             # (N_h, n_K, d_K)
+        S_h = np.stack([st for _, st in pairs], axis=0)
+        pred_h, _ = probe.predict(K_h, device)
+        ol_probes["attn_probe_pusher_rmse_px"].append(_score_pos_predictions(pred_h[:, 0], S_h[:, 0:2])["rmse_px"])
+        ol_probes["attn_probe_block_rmse_px"].append(_score_pos_predictions(pred_h[:, 1], S_h[:, 2:4])["rmse_px"])
+        ol_probes["attn_probe_angle_mae_deg"].append(_score_angle_predictions(pred_h[:, 2], S_h[:, 4])["mae_deg"])
+
+    summary = {
+        "n_heads": n_heads,
+        "steps": steps,
+        "pusher_pos": pusher_metrics,
+        "block_pos": block_metrics,
+        "block_angle": angle_metrics,
+        "pusher_block_attn_overlap": slot_overlap,
+    }
+    scatter = {
+        "pusher_true": S_va[:, 0:2], "pusher_pred": pred_va[:, 0],
+        "block_true": S_va[:, 2:4], "block_pred": pred_va[:, 1],
     }
     return summary, scatter, ol_probes
 
@@ -726,8 +917,18 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
 
     ax = axes[1, 1]
     if "probe_pusher_rmse_px" in open_loop:
-        ax.plot(hs, open_loop["probe_pusher_rmse_px"], "-o", markersize=3.5, label="pusher RMSE (px)", color="C0")
-        ax.plot(hs, open_loop["probe_block_rmse_px"], "-s", markersize=3.5, label="T-block RMSE (px)", color="C2")
+        has_attn = "attn_probe_pusher_rmse_px" in open_loop
+        ridge_style = "--o" if has_attn else "-o"
+        ridge_block = "--s" if has_attn else "-s"
+        ax.plot(hs, open_loop["probe_pusher_rmse_px"], ridge_style, markersize=3.2, alpha=0.8,
+                label="pusher ridge (px)", color="C0")
+        ax.plot(hs, open_loop["probe_block_rmse_px"], ridge_block, markersize=3.2, alpha=0.8,
+                label="T-block ridge (px)", color="C2")
+        if has_attn:
+            ax.plot(hs, open_loop["attn_probe_pusher_rmse_px"], "-o", markersize=3.5,
+                    label="pusher x-attn (px)", color="C0")
+            ax.plot(hs, open_loop["attn_probe_block_rmse_px"], "-s", markersize=3.5,
+                    label="T-block x-attn (px)", color="C2")
         if rollout_steps > 0:
             ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7)
         ax.set_title("Frozen Pose Probe Error Along Open-Loop Rollout")
@@ -743,9 +944,9 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     fig.savefig(p_open, dpi=150); plt.close(fig)
     written["open_loop"] = str(p_open)
 
-    # 3. Collapse signals & linear pose probes.
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.4))
-    ax = axes[0]
+    # 3. Collapse signals & pose probes (pooled ridge + 1-layer cross-attention).
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8.2))
+    ax = axes[0, 0]
     for name, color in (("K_std", "C0"), ("z_obs_std", "C1"), ("z_glob_std", "C2")):
         if name in collapse_arrays:
             vals = np.sort(collapse_arrays[name])
@@ -754,7 +955,7 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     ax.set_xlabel("Feature Percentile (%)"); ax.set_ylabel("Std Across States")
     ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
-    ax = axes[1]
+    ax = axes[0, 1]
     sv = collapse_arrays["singular_values"]
     ax.plot(np.arange(1, len(sv) + 1), sv / max(sv[0], 1e-12), color="C3", linewidth=1.6)
     ax.set_yscale("log")
@@ -762,26 +963,44 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     ax.set_xlabel("Singular Value Index"); ax.set_ylabel("Normalized Singular Value")
     ax.grid(True, alpha=0.3)
 
-    ax = axes[2]
-    if probes is not None and probe_scatter is not None:
-        pt, pp = probe_scatter["pusher_true"], probe_scatter["pusher_pred"]
-        bt, bp = probe_scatter["block_true"], probe_scatter["block_pred"]
+    def _scatter_pose(ax, metrics: dict[str, Any], scat: dict[str, Any], title: str) -> None:
+        pt, pp = scat["pusher_true"], scat["pusher_pred"]
+        bt, bp = scat["block_true"], scat["block_pred"]
         ax.scatter(pt[:, 0], pp[:, 0], s=8, alpha=0.45, color="C0",
-                   label=f"pusher x (RMSE {probes['pusher_pos']['rmse_px']:.1f}px)")
+                   label=f"pusher x (RMSE {metrics['pusher_pos']['rmse_px']:.1f}px)")
         ax.scatter(bt[:, 0], bp[:, 0], s=8, alpha=0.45, color="C2",
-                   label=f"T-block x (RMSE {probes['block_pos']['rmse_px']:.1f}px)")
+                   label=f"T-block x (RMSE {metrics['block_pos']['rmse_px']:.1f}px)")
         lo = float(min(pt[:, 0].min(), bt[:, 0].min()))
         hi = float(max(pt[:, 0].max(), bt[:, 0].max()))
         ax.plot([lo, hi], [lo, hi], "--", color="grey", linewidth=1.0)
-        ax.set_title(f"Val Pose Probes (angle MAE {probes['block_angle']['mae_deg']:.1f} deg)")
+        ax.set_title(title)
         ax.set_xlabel("True x (px)"); ax.set_ylabel("Probe Predicted x (px)")
         ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+
+    ax = axes[1, 0]
+    if probes is not None and probe_scatter is not None:
+        _scatter_pose(ax, probes, probe_scatter,
+                      f"Val Pose Probes: Pooled Ridge (angle MAE {probes['block_angle']['mae_deg']:.1f} deg)")
     else:
         ax.text(0.5, 0.5, "Pose probes disabled", ha="center", va="center")
         ax.set_axis_off()
 
-    fig.suptitle("Representation Health, RankMe & Linear Pose Probes", fontsize=12)
-    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    ax = axes[1, 1]
+    attn_metrics = probes.get("cross_attn") if probes is not None else None
+    attn_scat = probe_scatter.get("cross_attn") if probe_scatter is not None else None
+    if attn_metrics is not None and attn_scat is not None:
+        _scatter_pose(
+            ax, attn_metrics, attn_scat,
+            f"Val Pose Probes: Cross-Attn H={attn_metrics['n_heads']} "
+            f"(angle {attn_metrics['block_angle']['mae_deg']:.1f} deg, overlap {attn_metrics['pusher_block_attn_overlap']:.2f})",
+        )
+    else:
+        msg = "Cross-attention probes disabled" if probes is not None else "Pose probes disabled"
+        ax.text(0.5, 0.5, msg, ha="center", va="center")
+        ax.set_axis_off()
+
+    fig.suptitle("Representation Health, RankMe & Pose Probes", fontsize=12)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
     p_col = out_dir / "collapse_and_probes.png"
     fig.savefig(p_col, dpi=150); plt.close(fig)
     written["collapse_and_probes"] = str(p_col)
@@ -848,21 +1067,20 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
 
 def run(cfg, model, device: torch.device) -> dict[str, Any]:
     """Run all K-WM diagnostics on held-out episodes, write PNGs when enabled, and return the results dict."""
-    _validate_inputs(cfg, model)
-    s = cfg.suite
+    s = _validate_inputs(cfg, model)
     model.eval()                                                  # dropout and train-time noise off
 
     train_window_len, frameskip = model.train_window()
     rollout_steps = int(getattr(getattr(model, "cfg", None), "loss", None).rollout_steps) if hasattr(getattr(model, "cfg", None), "loss") else 0
 
     with stage("[diagnostics] loading validation trajectories"):
-        val_trajs = _load_trajs(cfg.data, "val", int(s.n_episodes))
+        val_trajs = _load_trajs(cfg.data, "val", s.n_episodes)
 
     with stage(f"[diagnostics] closed-loop filter on {len(val_trajs)} validation episodes"):
         val_episodes: list[_EpisodeData] = []
         for i in range(len(val_trajs)):
             ep = _run_closed_loop_episode(
-                model, val_trajs, i, frameskip, s.max_steps, device, int(s.seed), "val", collect_details=True,
+                model, val_trajs, i, frameskip, s.max_steps, device, s.seed, "val", collect_details=True,
             )
             if ep is not None:
                 val_episodes.append(ep)
@@ -873,28 +1091,39 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
 
     with stage(f"[diagnostics] open-loop rollouts (horizon={s.open_loop_horizon})"):
         open_loop, open_loop_pairs, mean_patch_baseline = _evaluate_open_loop(
-            model, val_episodes, int(s.open_loop_horizon), int(s.n_rollout_starts), device,
+            model, val_episodes, s.open_loop_horizon, s.n_rollout_starts, device,
         )
 
     collapse, collapse_arrays = _compute_collapse_metrics(val_episodes, mean_patch_baseline)
 
     probes = None
     probe_scatter = None
-    if int(s.probe_episodes) > 0:
-        with stage(f"[diagnostics] fitting linear pose probes on up to {s.probe_episodes} train episodes"):
-            train_trajs = _load_trajs(cfg.data, "train", int(s.probe_episodes))
+    if s.probe_episodes > 0:
+        with stage(f"[diagnostics] fitting pose probes on up to {s.probe_episodes} train episodes"):
+            train_trajs = _load_trajs(cfg.data, "train", s.probe_episodes)
             train_episodes: list[_EpisodeData] = []
             for i in range(len(train_trajs)):
                 ep = _run_closed_loop_episode(
-                    model, train_trajs, i, frameskip, s.max_steps, device, int(s.seed), "train", collect_details=False,
+                    model, train_trajs, i, frameskip, s.max_steps, device, s.seed, "train", collect_details=False,
                 )
                 if ep is not None:
                     train_episodes.append(ep)
             if train_episodes:
                 probes, probe_scatter, ol_probes = _evaluate_pose_probes(
-                    train_episodes, val_episodes, open_loop_pairs, float(s.probe_ridge),
+                    train_episodes, val_episodes, open_loop_pairs, s.probe_ridge,
                 )
                 open_loop.update(ol_probes)
+                attn_heads = _resolve_probe_attn_heads(model, s.probe_attn_heads)
+                if attn_heads > 0:
+                    attn_summary, attn_scatter, ol_attn = _evaluate_cross_attn_probes(
+                        train_episodes, val_episodes, open_loop_pairs,
+                        n_heads=attn_heads, steps=s.probe_attn_steps, seed=s.seed, device=device,
+                    )
+                    probes["cross_attn"] = attn_summary
+                    probe_scatter["cross_attn"] = attn_scatter
+                    open_loop.update(ol_attn)
+                else:
+                    probes["cross_attn"] = None
 
     plots: dict[str, str] = {}
     artifacts_dir: str | None = None
@@ -904,7 +1133,7 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         with stage(f"[diagnostics] writing plots to {out_dir}"):
             plots = _write_plots(
                 out_dir, closed_loop, open_loop, collapse, collapse_arrays, probes, probe_scatter,
-                val_episodes, val_trajs, train_window_len, rollout_steps, int(s.n_error_maps),
+                val_episodes, val_trajs, train_window_len, rollout_steps, s.n_error_maps,
             )
 
     log(f"[diagnostics] closed-loop L_rec_viz={collapse['L_rec_viz_mean']:.4f} "
@@ -912,9 +1141,15 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         f"RankMe={collapse['K_rankme']:.1f}/{len(collapse_arrays['singular_values'])}, "
         f"attn_ent_norm={collapse['attn_entropy_normalized']:.3f}")
     if probes is not None:
-        log(f"[diagnostics] val pose probes: pusher RMSE={probes['pusher_pos']['rmse_px']:.1f}px "
+        log(f"[diagnostics] val pose probes (ridge): pusher RMSE={probes['pusher_pos']['rmse_px']:.1f}px "
             f"(R2={probes['pusher_pos']['r2']:.3f}), block RMSE={probes['block_pos']['rmse_px']:.1f}px "
             f"(R2={probes['block_pos']['r2']:.3f}), angle MAE={probes['block_angle']['mae_deg']:.1f}deg")
+        ca = probes.get("cross_attn")
+        if ca is not None:
+            log(f"[diagnostics] val pose probes (cross-attn, H={ca['n_heads']}): "
+                f"pusher RMSE={ca['pusher_pos']['rmse_px']:.1f}px (R2={ca['pusher_pos']['r2']:.3f}), "
+                f"block RMSE={ca['block_pos']['rmse_px']:.1f}px (R2={ca['block_pos']['r2']:.3f}), "
+                f"angle MAE={ca['block_angle']['mae_deg']:.1f}deg, slot_overlap={ca['pusher_block_attn_overlap']:.2f}")
 
     return {
         "n_val_episodes": len(val_episodes),
