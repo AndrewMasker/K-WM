@@ -34,7 +34,7 @@ import hydra
 import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset, Subset
 
 from kwm.config.schema import LR_SCHEDULES, register_schemas
 from kwm.data.datasets import build_datasets
@@ -105,6 +105,34 @@ def _make_worker_init_fn(base_seed: int):
         np.random.seed(wseed % (2**32))                     # NumPy legacy RNG takes a 32-bit unsigned seed
         torch.manual_seed(wseed)
     return _init
+
+
+def fixed_val_subset(dataset: Dataset, seed: int, n_batches: int | None, batch_size: int) -> Subset:
+    """A seeded random subset of validation windows, the same on every call with the same arguments.
+
+    ``PushTWindows`` lists windows episode by episode, one env step apart, so
+    reading the val split in order makes each batch ``batch_size`` almost
+    identical windows of one episode, and ``train.val_batches`` would only
+    ever see the first few episodes. Shuffling once with a generator seeded
+    from ``seed`` spreads every batch across episodes, and keeping the same
+    permutation means every epoch (and a resumed run) scores the same windows
+    in the same order, so val curves are comparable. A different ``seed``
+    draws a different subset.
+
+    Args:
+        dataset: the val windows.
+        seed: the run's top-level ``cfg.seed``.
+        n_batches: ``train.val_batches``; keeps the first ``n_batches * batch_size``
+            shuffled windows, or all of them when None.
+        batch_size: ``train.batch_size``.
+    """
+    if n_batches is not None and n_batches < 0:                            # a negative slice would drop windows from the end
+        raise ValueError(f"train.val_batches must be >= 0 or null; got {n_batches}")
+    gen = torch.Generator().manual_seed(derive_seed(seed, "val_subset"))  # own stream: leaves every other RNG alone
+    order = torch.randperm(len(dataset), generator=gen)                    # (n_windows,) a fixed shuffle
+    if n_batches is not None:                                              # train.val_batches caps validation time
+        order = order[: n_batches * batch_size]                            # e.g. 50 * 32 = 1600 windows
+    return Subset(dataset, order.tolist())
 
 
 def pick_device(name: str) -> torch.device:
@@ -235,6 +263,9 @@ def train(cfg: DictConfig) -> dict[str, float]:
     frames, frameskip = model.train_window()                    # (4, 5) for DINO-WM
     # {"train": ..., "val": ...}
     data = build_datasets(OmegaConf.to_container(cfg.data, resolve=True), frames, frameskip)
+    # Validation reads a fixed, seeded shuffle of the val windows (see fixed_val_subset), so its loader
+    # itself never shuffles: every epoch scores the same windows, mixed across episodes.
+    val_windows = fixed_val_subset(data["val"], cfg.seed, t.val_batches, t.batch_size)
     # Shuffle and drop the last incomplete batch only for training;
     # a dedicated generator and worker_init_fn keep batch order repeatable and decoupled from model RNG.
     train_gen = torch.Generator().manual_seed(derive_seed(cfg.seed, "train_loader"))
@@ -245,7 +276,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
                           persistent_workers=(t.num_workers > 0),
                           generator=(train_gen if split == "train" else None),
                           worker_init_fn=worker_init)
-        for split, ds in data.items()                           # one loader per split
+        for split, ds in (("train", data["train"]), ("val", val_windows))  # one loader per split
     }
     if len(loaders["train"]) == 0:                              # drop_last=True yields nothing -> would loop forever with train.steps
         raise ValueError(f"train split has {len(data['train'])} windows, fewer than train.batch_size={t.batch_size}")
@@ -255,7 +286,8 @@ def train(cfg: DictConfig) -> dict[str, float]:
         from torch.utils.tensorboard import SummaryWriter
 
         writer = SummaryWriter(log_dir=str(run_dir / "tb"))     # live curves: `uv run tensorboard --logdir runs/`
-    print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows; "
+    print(f"run dir {run_dir}; {len(data['train'])} train / {len(data['val'])} val windows "
+          f"({len(val_windows)} scored per epoch); "
           f"device {device}; perf: {format_perf(perf, include_train=True)}")
 
     last: dict[str, float] = {}                                 # latest logged metrics

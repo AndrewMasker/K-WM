@@ -155,7 +155,7 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth su
 - **`suite.seed`** controls goal sampling, per-episode simulator seeds, `K_0` initialization (`init_belief`), `n_plan_patches` subsampling (`encode_goal`), and CEM candidate sampling in both `suite=plan` and `suite=viz`.
   - Under `planner=belief_cem`, each goal index `i` gets its own BLAKE2b-derived generator streams (`init_belief`, `encode_goal`, `cem`) and each mode (`open_loop`, `mpc`) starts from fresh generators, so `suite=viz suite.goal_index=i` matches goal `i` inside `suite=plan` and `suite.modes='[mpc]'` matches the `mpc` half of `suite.modes='[open_loop,mpc]'`.
 - **`suite.goal_index`** (`suite=viz` only) picks which goal (`0`, `1`, `2`, ...) from that `suite.seed`'s sampled list to run.
-- **`seed`** (top-level) seeds training (`kwm.train`): weight initialization, a dedicated training `DataLoader` shuffle generator + worker seeds, and a `fork_rng`-isolated validation seed (so validation is repeatable across epochs and never alters the training RNG stream).
+- **`seed`** (top-level) seeds training (`kwm.train`): weight initialization, a dedicated training `DataLoader` shuffle generator + worker seeds, and a `fork_rng`-isolated validation seed (so validation is repeatable across epochs and never alters the training RNG stream), and which validation windows are scored: `fixed_val_subset` (`kwm/train.py`) shuffles the val windows once with a seeded generator and keeps the first `train.val_batches` batches, so every epoch and every resume scores the same windows, spread across episodes.
 
 ```bash
 # Same goal set (default seed), pick a different goal in viz:
@@ -172,6 +172,8 @@ uv run python -m kwm.eval suite=viz suite.seed=7 model.checkpoint=checkpoints/pu
 ```bash
 # Build the frozen DINOv2 token cache once (optional, speeds up training):
 uv run python -m kwm.data.cache --root data/pusht_noise --out data/cache/pusht_dinowm_196
+# With data.use_cache=true, loading the dataset checks that every episode is cached first and fails with
+# the command to build the rest; after a partial build (--episodes N), also pass data.n_episodes=N.
 
 # Train DINO-WM from videos (default):
 uv run python -m kwm.train

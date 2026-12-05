@@ -102,7 +102,9 @@ class PushTTrajectories:
     Args:
         split_dir: e.g. data/pusht_noise/train.
         with_velocity: add the agent velocity to states (5 -> 7) and proprio (2 -> 4).
-        cache_dir: if set, ``visual`` reads cached tokens from here instead of decoding video.
+        cache_dir: if set, ``visual`` reads cached tokens from here instead of
+            decoding video, and ``check_cache`` runs at construction so a
+            missing or incomplete cache fails before training starts.
         n_episodes: keep only the first N episodes (smoke tests and small caches).
     """
 
@@ -142,6 +144,8 @@ class PushTTrajectories:
         self.proprio = (proprio - s["proprio_mean"][: proprio.shape[-1]]) / s["proprio_std"][: proprio.shape[-1]]
         self.action_dim = self.actions.shape[-1]                         # 2
         self.proprio_dim = self.proprio.shape[-1]                        # 4
+        if self.cache_dir is not None:                                   # fail now, not hours into training
+            self.check_cache()
 
     def __len__(self) -> int:
         """Number of episodes."""
@@ -155,6 +159,44 @@ class PushTTrajectories:
         """Where kwm.data.cache writes this episode's tokens: <cache>/<split>/episode_00000.npy."""
         assert self.cache_dir is not None  # only meaningful when a cache folder is set
         return self.cache_dir / self.dir.name / f"episode_{idx:05d}.npy"
+
+    def check_cache(self) -> None:
+        """Check that every kept episode has a readable cached ``.npy`` with at least ``seq_lengths[i]`` frames.
+
+        Without this check a partial cache (an interrupted or ``--episodes N``
+        build) only fails when a batch first draws an uncached episode, which
+        can be hours into a run. Only each file's header is read
+        (``mmap_mode="r"``), so checking every pusht_noise episode takes
+        seconds. Only the first ``n_episodes`` episodes are checked, so a
+        small cache works with a matching ``data.n_episodes``.
+
+        Raises:
+            FileNotFoundError: listing how many episodes are missing,
+                unreadable or too short, the first few of each, and the
+                command that builds the rest (``kwm.data.cache`` skips
+                episodes it already wrote).
+        """
+        missing, unreadable, short = [], [], []                          # episode indices with each problem
+        for idx, length in enumerate(self.seq_lengths):                  # length: env steps = video frames
+            path = self.cache_path(idx)                                  # <cache>/<split>/episode_00000.npy
+            if not path.exists():
+                missing.append(idx)
+                continue
+            try:
+                n_frames = np.load(path, mmap_mode="r").shape[0]         # reads the header, not the tokens
+            except (OSError, ValueError):                                # truncated or not a .npy file
+                unreadable.append(idx)
+                continue
+            if n_frames < length:                                        # windows near the end would read past it
+                short.append(idx)
+        if missing or unreadable or short:
+            split_dir = self.cache_dir / self.dir.name
+            raise FileNotFoundError(
+                f"token cache {split_dir} is incomplete for {len(self)} episodes: {len(missing)} missing "
+                f"(first {missing[:5]}), {len(unreadable)} unreadable (first {unreadable[:5]}), {len(short)} with "
+                f"fewer frames than the episode (first {short[:5]}). Delete any unreadable or short files, then build "
+                f"the rest with `python -m kwm.data.cache --root {self.dir.parent} --out {self.cache_dir}`, or set "
+                f"data.n_episodes to the number of episodes cached")
 
     def visual(self, idx: int, frames: np.ndarray) -> torch.Tensor:
         """Visual input for the given env-step indices: tokens if cached, else preprocessed images."""

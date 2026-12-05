@@ -154,6 +154,52 @@ def test_cache_round_trip(fake_pusht, tmp_path):
     assert torch.allclose(from_cache["obs"]["visual"], enc(from_video["obs"]["visual"]), atol=1e-2)
 
 
+def test_incomplete_cache_fails_when_the_split_is_loaded(fake_pusht, tmp_path):
+    """A missing, unreadable or too-short cached episode raises at construction; data.n_episodes can cap the check."""
+    build_cache(fake_pusht, tmp_path, DinoV2Encoder(backbone=FakeDino()), episodes=2)  # first 2 of 3 train episodes
+    with pytest.raises(FileNotFoundError, match=r"1 missing \(first \[2\]\)"):
+        PushTTrajectories(fake_pusht / "train", cache_dir=tmp_path)           # episode 2 was never cached
+    assert len(PushTTrajectories(fake_pusht / "train", cache_dir=tmp_path, n_episodes=2)) == 2  # only the cached ones
+
+    (tmp_path / "train" / "episode_00001.npy").write_bytes(b"not a npy")      # e.g. a corrupted copy
+    with pytest.raises(FileNotFoundError, match=r"1 unreadable \(first \[1\]\)"):
+        PushTTrajectories(fake_pusht / "train", cache_dir=tmp_path, n_episodes=2)
+
+    np.save(tmp_path / "train" / "episode_00001.npy", np.zeros((39, 196, 8), np.float16))  # 39 of 40 frames
+    with pytest.raises(FileNotFoundError, match=r"1 with fewer frames than the episode \(first \[1\]\)"):
+        PushTTrajectories(fake_pusht / "train", cache_dir=tmp_path, n_episodes=2)
+
+
+def test_train_fails_before_the_first_step_on_a_partial_cache(fake_pusht, tmp_path, monkeypatch):
+    """train() with data.use_cache=true raises while building the datasets, so no run starts on a partial cache."""
+    from kwm.train import train
+
+    build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()), episodes=1)
+    monkeypatch.chdir(tmp_path)                                               # the run folder lands in tmp_path
+    cfg = compose_cfg("train", [f"data.root={fake_pusht}", "data.use_cache=true", f"data.cache={tmp_path / 'cache'}",
+                                "model.load_encoder=false", "train.steps=1", "train.batch_size=2",
+                                "train.num_workers=0", "train.device=cpu", *TINY_MODEL])
+    with pytest.raises(FileNotFoundError, match="kwm.data.cache"):            # the message says how to fix it
+        train(cfg)
+    assert not list(tmp_path.rglob("metrics.jsonl"))                          # not a single step was logged
+
+
+def test_val_subset_is_seeded_shuffled_and_capped(fake_pusht):
+    """fixed_val_subset: same seed -> same windows in the same order, new seed -> new ones, capped at n_batches x batch_size."""
+    from kwm.train import fixed_val_subset
+
+    windows = PushTWindows(PushTTrajectories(fake_pusht / "val"))             # 2 episodes x 21 offsets = 42 windows
+    a = fixed_val_subset(windows, seed=0, n_batches=2, batch_size=8)
+    assert a.indices == fixed_val_subset(windows, seed=0, n_batches=2, batch_size=8).indices  # repeatable
+    assert a.indices != fixed_val_subset(windows, seed=1, n_batches=2, batch_size=8).indices  # tied to the seed
+    assert len(a) == 16 and len(set(a.indices)) == 16                         # 2 batches of 8, no repeats
+    assert a.indices[:8] == fixed_val_subset(windows, seed=0, n_batches=1, batch_size=8).indices  # a prefix of the same shuffle
+    assert sorted(fixed_val_subset(windows, seed=0, n_batches=None, batch_size=8).indices) == list(range(42))  # null = all
+    assert len({windows.slices[k][0] for k in a.indices[:8]}) == 2            # the first batch mixes both episodes
+    with pytest.raises(ValueError, match="val_batches"):
+        fixed_val_subset(windows, seed=0, n_batches=-1, batch_size=8)
+
+
 # -------------------------------------------------------------- goals
 
 
@@ -749,7 +795,7 @@ def test_belief_eval_is_reproducible_across_viz_plan_and_mode_subsets(fake_pusht
 
 def test_training_is_reproducible_and_validation_is_rng_isolated(fake_pusht, tmp_path, monkeypatch):
     """Same seed yields identical KWMPatch weights and val metrics, and changing val_batches does not alter training."""
-    from kwm.train import derive_seed, evaluate as val_evaluate, train
+    from kwm.train import derive_seed, evaluate as val_evaluate, fixed_val_subset, train
 
     build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
     common = ["experiment=kwm_patch_pusht", "seed=42", f"data.root={fake_pusht}", "data.use_cache=true",
@@ -779,7 +825,7 @@ def test_training_is_reproducible_and_validation_is_rng_isolated(fake_pusht, tmp
 
     cfg1, model = load_run(run1)
     ds = build_datasets(OmegaConf.to_container(cfg1.data, resolve=True), *model.train_window())["val"]
-    loader = DataLoader(ds, batch_size=4, shuffle=False)
+    loader = DataLoader(fixed_val_subset(ds, 42, 1, 4), batch_size=4, shuffle=False)  # the windows train() scored
     v_seed = derive_seed(42, "val")
     v1 = val_evaluate(model, loader, torch.device("cpu"), {"device_type": "cpu", "enabled": False}, 1, seed=v_seed)
     v2 = val_evaluate(model, loader, torch.device("cpu"), {"device_type": "cpu", "enabled": False}, 1, seed=v_seed)
