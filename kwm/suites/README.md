@@ -8,6 +8,7 @@ Evaluation suites, plus compact episode saving and deterministic replay. Each su
 | --- | --- |
 | [plan.py](plan.py) | `suite=plan`: runs Push-T validation goal planning (`dino_wm_cem` or `belief_cem`) in `open_loop` and `mpc` modes, and writes an `.npz` episode plus `viz.py`'s `.mp4` and `.png` for every goal and mode |
 | [viz.py](viz.py) | `suite=viz`, which runs a single `goal_index` matching the `plan` suite (`dino_wm_cem` or `belief_cem`) and writes a side-by-side `.mp4` video, a start/final/goal `.png` summary, and an `.npz` episode; its `write_goal_media` writes one goal's video and summary for both suites |
+| [diagnostics.py](diagnostics.py) | `suite=diagnostics`: K-WM diagnostic suite measuring long-horizon closed-loop stability, open-loop error vs. horizon (against persistence and mean baselines), collapse/RankMe/attention-entropy signals, spatial patch error maps, and closed-form linear pose probes |
 | [common.py](common.py) | Helpers both suites share (not a suite itself): `sample_goal_segments`, `setup_goals`, `run_mode`, `cem_config`, `ReplayFromStart` (`execute` and `execute_steps`), `PlanReporter`, `save_episodes`, and the unit converters `model_obs`, `model_obs_seq`, and `denormalize_actions` |
 | [episodes.py](episodes.py) | `save_episode`, `load_episode`, `env_settings`, and `replay()` for storing compact `.npz` episodes (states, actions, CEM plans, env settings) and deterministically re-rendering them in `PushTEnv` |
 | [`__init__.py`](__init__.py) | Package marker |

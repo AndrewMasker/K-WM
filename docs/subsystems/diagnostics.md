@@ -1,6 +1,13 @@
 # Diagnostics
 
-What to measure to know whether K-WM works, and what each failure looks like. Every item here should be a logged metric or a script, not a one-off notebook. See [../method_overview.md](../method_overview.md#diagnostics).
+What to measure to know whether K-WM works, and what each failure looks like. Every item here is implemented as a logged metric, the `suite=diagnostics` evaluation suite ([`kwm/suites/diagnostics.py`](../../kwm/suites/diagnostics.py), configured by `DiagnosticsSuiteConfig` in [`kwm/config/schema.py`](../../kwm/config/schema.py)), or the training curve plotter ([`kwm/plot.py`](../../kwm/plot.py)) rather than a one-off notebook. See [../method_overview.md](../method_overview.md#diagnostics).
+
+```bash
+# Plot training curves (mean +/- std bands + validation) for one or more runs:
+uv run python -m kwm.plot runs/kwm_patch_pusht/<time>
+# Run closed-loop stability, open-loop horizon error, collapse/RankMe, patch error maps, and ridge pose probes:
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
+```
 
 ## Rollout error against horizon (first diagnostic)
 

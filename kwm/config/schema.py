@@ -66,7 +66,8 @@ class TrainSettings:
     batch_size: int = 32               # DINO-WM: 32
     num_workers: int = 4               # DataLoader worker processes; 0 = load in the main process
     device: str = "auto"               # auto = cuda if available
-    log_every: int = 50                # log training metrics every N optimizer steps
+    log_every: int = 50                # log window mean/std metrics every N optimizer steps
+    tensorboard: bool = True           # mirror logged scalars to <run_dir>/tb/ for TensorBoard
     val_batches: Optional[int] = 50    # validation batches per epoch; null = all
     save_every: int = 10               # write a weights-only epoch_N.pt every N epochs (0 = last.pt only)
     resume: Optional[str] = None       # path to a run checkpoint (e.g. runs/.../checkpoints/last.pt) to continue
@@ -176,20 +177,37 @@ class VizSuiteConfig(_BasePlanSuiteConfig):
     modes: list[str] = field(default_factory=lambda: ["open_loop"])
 
 
+@dataclass
+class DiagnosticsSuiteConfig:
+    """The ``suite=diagnostics`` group (configs/suite/diagnostics.yaml): K-WM belief, rollout, collapse and probe diagnostics."""
+
+    name: str = "diagnostics"
+    seed: int = 99                                                 # RNG seed for K_0 init and episode sampling
+    n_episodes: int = 16                                           # held-out validation episodes to evaluate (capped at split size)
+    max_steps: Optional[int] = None                                # cap closed-loop model steps per episode; null = full episode
+    open_loop_horizon: int = 15                                    # open-loop rollout horizon H in model steps
+    n_rollout_starts: int = 3                                      # evenly spaced rollout start points per validation episode
+    probe_episodes: int = 32                                       # train episodes used to fit linear pose probes (0 disables probes)
+    probe_ridge: float = 1.0                                       # L2 regularization strength for closed-form ridge pose probes
+    n_error_maps: int = 4                                          # validation frames drawn in the spatial patch error map PNG
+    visualize: bool = True                                         # write diagnostic PNG charts into the suite's output folder
+
+
 def register_schemas() -> None:
     """Put the schemas in Hydra's ConfigStore under the names the YAML defaults lists use."""
-    cs = ConfigStore.instance()                                               # Hydra's global registry of in-code configs
-    cs.store(name="train_schema", node=TrainSchema)                           # configs/train.yaml
-    cs.store(name="eval_schema", node=EvalSchema)                             # configs/eval.yaml
+    cs = ConfigStore.instance()                                                   # Hydra's global registry of in-code configs
+    cs.store(name="train_schema", node=TrainSchema)                               # configs/train.yaml
+    cs.store(name="eval_schema", node=EvalSchema)                                 # configs/eval.yaml
     # Group schemas: each YAML lists its schema first in `defaults`, so the
     # dataclass holds every key and default, and a typo fails at startup.
-    cs.store(group="data", name="pusht_dinowm_schema", node=PushTDataConfig)  # configs/data/pusht_dinowm.yaml
-    cs.store(group="suite", name="plan_schema", node=PlanSuiteConfig)         # configs/suite/plan.yaml
-    cs.store(group="suite", name="viz_schema", node=VizSuiteConfig)           # configs/suite/viz.yaml
-    from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig             # torch-free
-    cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)         # configs/model/dino_wm.yaml
-    cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)      # configs/planner/dino_wm_cem.yaml
-    from kwm.planning.config import BeliefCEMConfig                           # torch-free
-    cs.store(group="planner", name="belief_cem_schema", node=BeliefCEMConfig) # configs/planner/belief_cem.yaml
-    from kwm.models.kwm_patch.config import KWMPatchConfig                    # torch-free
-    cs.store(group="model", name="kwm_patch_schema", node=KWMPatchConfig)     # configs/model/kwm_patch.yaml
+    cs.store(group="data", name="pusht_dinowm_schema", node=PushTDataConfig)      # configs/data/pusht_dinowm.yaml
+    cs.store(group="suite", name="plan_schema", node=PlanSuiteConfig)             # configs/suite/plan.yaml
+    cs.store(group="suite", name="viz_schema", node=VizSuiteConfig)               # configs/suite/viz.yaml
+    cs.store(group="suite", name="diagnostics_schema", node=DiagnosticsSuiteConfig)  # configs/suite/diagnostics.yaml
+    from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig                 # torch-free
+    cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)             # configs/model/dino_wm.yaml
+    cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)          # configs/planner/dino_wm_cem.yaml
+    from kwm.planning.config import BeliefCEMConfig                               # torch-free
+    cs.store(group="planner", name="belief_cem_schema", node=BeliefCEMConfig)     # configs/planner/belief_cem.yaml
+    from kwm.models.kwm_patch.config import KWMPatchConfig                        # torch-free
+    cs.store(group="model", name="kwm_patch_schema", node=KWMPatchConfig)         # configs/model/kwm_patch.yaml

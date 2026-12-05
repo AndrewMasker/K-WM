@@ -1,0 +1,7 @@
+# K-WM diagnostic suite: closed-loop stability, open-loop horizon error, collapse signals, and pose probes (kwm/suites/diagnostics.py).
+#   python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
+#   python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics suite.n_episodes=32 suite.open_loop_horizon=20
+# Every setting, its type and its default is in DiagnosticsSuiteConfig (kwm/config/schema.py).
+defaults:
+  - diagnostics_schema
+  - _self_

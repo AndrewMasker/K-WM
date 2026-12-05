@@ -19,6 +19,10 @@ dependencies = [
     "opencv-python-headless>=4.6",
     # Decoding the dataset's mp4 episodes (kwm/data/datasets.py).
     "av>=12",
+    # Training curve plots (kwm/plot.py) and diagnostic figures (kwm/suites/diagnostics.py).
+    "matplotlib>=3.8",
+    # Live scalar logging during training (kwm/train.py -> <run_dir>/tb/).
+    "tensorboard>=2.16",
 ]
 
 # `uv sync` installs these too; `pip install -e . --group dev` with pip >= 25.1.
