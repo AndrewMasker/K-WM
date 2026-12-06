@@ -25,8 +25,10 @@ What happens when you run it::
 
 from __future__ import annotations
 
+from functools import partial
 import hashlib
 import math
+import multiprocessing as mp
 import random
 import time
 from typing import Any
@@ -99,14 +101,17 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)  # torch, on CPU and every GPU: weight init, dropout, shuffling
 
 
+def _init_dataloader_worker(base_seed: int, worker_id: int) -> None:
+    """Seed one DataLoader worker deterministically (top-level so ``spawn`` can pickle it)."""
+    wseed = derive_seed(base_seed, "dataloader_worker", worker_id)
+    random.seed(wseed)
+    np.random.seed(wseed % (2**32))                         # NumPy legacy RNG takes a 32-bit unsigned seed
+    torch.manual_seed(wseed)
+
+
 def _make_worker_init_fn(base_seed: int):
-    """Deterministic worker seeder for multi-process DataLoaders."""
-    def _init(worker_id: int) -> None:
-        wseed = derive_seed(base_seed, "dataloader_worker", worker_id)
-        random.seed(wseed)
-        np.random.seed(wseed % (2**32))                     # NumPy legacy RNG takes a 32-bit unsigned seed
-        torch.manual_seed(wseed)
-    return _init
+    """Picklable deterministic worker seeder for multi-process DataLoaders (safe under ``spawn``)."""
+    return partial(_init_dataloader_worker, base_seed)
 
 
 class _EpochShuffleSampler(Sampler[int]):
@@ -357,13 +362,21 @@ def train(cfg: DictConfig) -> dict[str, float]:
     val_windows = fixed_val_subset(data["val"], cfg.seed, t.val_batches, t.batch_size)
     train_sampler = _EpochShuffleSampler(len(data["train"]), cfg.seed, t.batch_size)
     worker_init = _make_worker_init_fn(cfg.seed) if t.num_workers > 0 else None
+    # Spawn avoids Linux fork()-after-threads deadlocks when workers start after CUDA,
+    # TensorBoard SummaryWriter, or the train loader's pin_memory_thread are already active
+    # (notably when mid-epoch validation opens loaders["val"] for the first time).
+    mp_ctx = mp.get_context("spawn") if t.num_workers > 0 else None
+    # Validation scores a small fixed subset periodically: cap workers and skip a second pin_memory_thread.
+    val_workers = min(t.num_workers, 2)
     loaders = {
         "train": DataLoader(data["train"], batch_size=t.batch_size, sampler=train_sampler,
                             num_workers=t.num_workers, drop_last=True, pin_memory=device.type == "cuda",
-                            persistent_workers=(t.num_workers > 0), worker_init_fn=worker_init),
+                            persistent_workers=(t.num_workers > 0), worker_init_fn=worker_init,
+                            multiprocessing_context=mp_ctx),
         "val": DataLoader(val_windows, batch_size=t.batch_size, shuffle=False,
-                          num_workers=t.num_workers, drop_last=False, pin_memory=device.type == "cuda",
-                          persistent_workers=(t.num_workers > 0), worker_init_fn=worker_init),
+                          num_workers=val_workers, drop_last=False, pin_memory=False,
+                          persistent_workers=(val_workers > 0), worker_init_fn=worker_init if val_workers > 0 else None,
+                          multiprocessing_context=mp_ctx if val_workers > 0 else None),
     }
     total_steps = t.steps if t.steps is not None else max(t.epochs * steps_per_epoch, 1)
     writer = None
