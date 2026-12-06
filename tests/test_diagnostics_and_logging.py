@@ -132,6 +132,36 @@ def test_train_console_output_groups_metrics_onto_readable_lines(fake_pusht, fak
         assert marker in out, f"missing {marker!r} in console output:\n{out}"
 
 
+def test_train_multi_worker_spawn_survives_mid_epoch_val_and_resume(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """Multi-worker spawn loaders pickle cleanly and complete mid-epoch validation + resume with TensorBoard active."""
+    import pickle
+
+    from kwm.train import _make_worker_init_fn, train
+
+    # worker_init_fn must be picklable so multiprocessing_context="spawn" works on Linux and Windows.
+    restored = pickle.loads(pickle.dumps(_make_worker_init_fn(0)))
+    assert callable(restored)
+
+    run_dir = tmp_path / "spawn_run"
+    run_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    common = ["experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "train.batch_size=2", "train.num_workers=2",
+              "train.val_batches=1", "train.log_every=2", "train.val_every_steps=2", "train.save_every_steps=2",
+              "train.tensorboard=true", "train.device=cpu", *TINY_KWM_PATCH]
+    train(compose_cfg("train", [*common, "train.steps=4"]))
+    records = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    val_steps = [r["step"] for r in records if "val_total_loss" in r]
+    assert val_steps == [2, 4]                                       # mid-epoch val at step 2 did not deadlock, then exit val at 4
+
+    # Resuming mid-epoch with num_workers=2 skips completed batches and runs another mid-epoch validation cleanly.
+    resume_dir = tmp_path / "spawn_resume"
+    resume_dir.mkdir()
+    monkeypatch.chdir(resume_dir)
+    train(compose_cfg("train", [*common, "train.steps=6", f"train.resume={run_dir / 'checkpoints' / 'last.pt'}"]))
+    res_records = [json.loads(line) for line in (resume_dir / "metrics.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in res_records if "val_total_loss" in r] == [6]
+
+
 # ----------------------------------------------------------- kwm/plot.py
 
 
