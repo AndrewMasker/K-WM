@@ -72,6 +72,7 @@ class TrainSettings:
     val_every_steps: int = 1000        # run mid-epoch validation every N optimizer steps (0 = end of epoch only)
     save_every: int = 10               # write a weights-only epoch_N.pt every N epochs (0 = last.pt only)
     save_every_steps: int = 1000       # atomically refresh checkpoints/last.pt every N optimizer steps (0 = end of epoch only)
+    keep_every_steps: int = 10000      # write a weights-only step_N.pt snapshot every N optimizer steps (0 = disabled)
     resume: Optional[str] = None       # path to a run checkpoint (e.g. runs/.../checkpoints/last.pt) to continue
 
     def __post_init__(self) -> None:
@@ -94,6 +95,8 @@ class TrainSettings:
             raise ValueError(f"train.save_every must be >= 0; got {self.save_every}")
         if self.save_every_steps < 0:                                  # 0 disables mid-epoch last.pt saves
             raise ValueError(f"train.save_every_steps must be >= 0; got {self.save_every_steps}")
+        if self.keep_every_steps < 0:                                  # 0 disables periodic step_N.pt snapshots
+            raise ValueError(f"train.keep_every_steps must be >= 0; got {self.keep_every_steps}")
 
 
 @dataclass

@@ -70,12 +70,13 @@ class Corrector(nn.Module):
     def __init__(self , * , d_obs: int , n_glob: int , d_K: int , n_heads_perception: int ,
                  n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int ,
                  depth: int , n_heads_corrector: int , norm: str ,
-                 hidden_ratio: float = 4.0 , dropout: float = 0.0 , noise_scale: float = 0.0):
+                 hidden_ratio: float = 4.0 , dropout: float = 0.0 , noise_scale: float = 0.0 ,
+                 qk_norm: bool = True):
         """Build the perception readout, pair/global projections, transformer, zero-init head and K norm."""
         super().__init__()
         self.d_K = d_K                                                        # kept for deriving noise sigma from noise_scale and norm
         self.norm_name = norm                                                 # kept for deriving noise sigma from noise_scale and norm
-        self.noise_scale = noise_scale                                        # train-time noise-to-signal ratio before K_norm (0 disables)
+        self.noise_scale = noise_scale                                        # train-time noise-to-signal ratio on normalized K_mean (0 disables)
         K_noise_sigma(noise_scale , norm , d_K)                               # validate noise_scale, norm and d_K eagerly at construction
         self.n_glob = n_glob                                                  # kept for splitting K back off after the transformer
 
@@ -90,14 +91,15 @@ class Corrector(nn.Module):
             d_viz     = d_viz ,
             n_proprio = n_proprio ,
             d_proprio = d_proprio ,
-            norm      = norm
+            norm      = norm ,
+            qk_norm   = qk_norm ,
         )
 
         # Stage 2 (Correct): fuse each (k̂^i , z_obs^i) pair, append global tokens, and mix via self-attention.
         self.pair_proj = nn.Linear(2 * d_K , d_K)                             # [k̂^i | z_obs^i] -> one token of width d_K; bias acts as the K-pair type offset
         self.glob_emb = nn.Parameter(torch.randn(1 , n_glob , d_K) * 0.02)    # per-slot type/identity offset for z_glob (PerceptionReadout adds no residual from x_q_glob)
         self.transformer = Transformer(dim=d_K , depth=depth , n_heads=n_heads_corrector ,
-                                       hidden_ratio=hidden_ratio , dropout=dropout)
+                                       hidden_ratio=hidden_ratio , dropout=dropout , qk_norm=qk_norm)
 
         # Zero-initialized output head so delta_K = 0 at init (C starts as identity on K̂).
         self.out_proj = nn.Linear(d_K , d_K)                                  # (B , n_K , d_K) -> (B , n_K , d_K)
@@ -144,11 +146,13 @@ class Corrector(nn.Module):
         delta_K , _ = x.split([K.shape[1] , self.n_glob] , dim=1)               # keep the n_K knowledge rows, discard the n_glob global rows
         delta_K = self.out_proj(delta_K)                                        # (B , n_K , d_K): starts at 0 before training
 
-        out = K + delta_K                                                       # pre-norm corrected mean
-        if self.training and self.sigma > 0:                                    # train-time noisy channel: turns L_rep into an information price
-            noise = torch.randn(out.shape , device=out.device , dtype=out.dtype , generator=generator)
-            out = out + self.sigma * noise
-        K = self.norm(out)                                                      # project back onto K's normalized manifold
+        # Normalize BEFORE adding noise so radial inflation of delta_K cannot shrink effective sigma.
+        K_mean = self.norm(K + delta_K)                                         # on-manifold noiseless corrected mean
+        if self.training and self.sigma > 0:                                    # train-time noisy channel: turns L_rep into a true information price
+            noise = torch.randn(K_mean.shape , device=K_mean.device , dtype=K_mean.dtype , generator=generator)
+            K = self.norm(K_mean + self.sigma * noise)                          # re-project back onto K's normalized manifold
+        else:
+            K = K_mean
 
         z = {"z_obs": z_obs , "z_glob": z_glob , "attn": attn}                  # exposed for L_var(Z) and readout entropy diagnostics
 

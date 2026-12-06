@@ -1038,3 +1038,65 @@ def test_kwm_patch_optimizer_splits_decay_and_validates_optimization_settings():
         with pytest.raises(ValueError, match="dropout"):
             cls(dropout=-0.1)
 
+
+def test_noise_after_norm_blocks_radial_inflation_and_qk_norm_bounds_attention():
+    """Normalizing K + delta_K before noise prevents radial delta_K inflation from shrinking sigma, and QK-Norm bounds attention scale."""
+    d_K = 16
+    pred = Predictor(d_K=d_K, n_A=2, d_a=10, depth=1, n_heads=4, norm="rmsnorm", noise_scale=0.1)
+    corr = Corrector(
+        d_obs=16, n_glob=2, d_K=d_K, n_heads_perception=4, n_patches=9, d_pos=8, d_viz=12,
+        n_proprio=2, d_proprio=4, depth=1, n_heads_corrector=4, norm="rmsnorm", noise_scale=0.1,
+    )
+    pred.train()
+    corr.train()
+
+    # Use a constant-direction K = [1, 1, ..., 1] (already on rmsnorm's manifold) so setting out_proj.bias = 10 * K
+    # injects a pure radial inflation delta_K = 10 * K. Effective noise perturbation must stay identical.
+    K = torch.ones(2, 4, d_K)
+    a = torch.randn(2, 10)
+    obs = _random_obs()
+
+    for mod, call in ((pred, lambda m: m(K, a, generator=torch.Generator().manual_seed(7))),
+                      (corr, lambda m: m(K, obs, generator=torch.Generator().manual_seed(7))[0])):
+        with torch.no_grad():
+            mod.out_proj.weight.zero_()
+            mod.out_proj.bias.zero_()
+            out_zero = call(mod)                                     # delta_K = 0 -> K_mean = K, then + sigma * eps
+            mod.out_proj.bias.fill_(10.0)                            # delta_K = 10 * K -> K_mean = norm(11 * K) == K
+            out_inflated = call(mod)                                 # identical noise draw on identical K_mean
+        assert torch.allclose(out_zero, out_inflated, atol=1e-5)     # radial inflation cannot shrink sigma
+
+    # QK-Norm: scaling Q/K projections by 100x leaves attention weights invariant when qk_norm=True (unlike False).
+    from kwm.models.kwm_core.blocks import MultiHeadAttention
+
+    x_q = torch.randn(2, 4, 16)
+    x_kv = torch.randn(2, 6, 16)
+    attn_on = MultiHeadAttention(d_x_q=16, d_x_kv=16, dim=16, n_heads=4, qk_norm=True)
+    attn_off = MultiHeadAttention(d_x_q=16, d_x_kv=16, dim=16, n_heads=4, qk_norm=False)
+    assert attn_on.q_norm is not None and attn_on.k_norm is not None
+    assert attn_off.q_norm is None and attn_off.k_norm is None
+
+    _, w_before = attn_on(x_q, x_kv, return_attn=True)
+    with torch.no_grad():
+        attn_on.to_q.weight.mul_(100.0)
+        attn_on.to_kv.weight.mul_(100.0)
+    _, w_after = attn_on(x_q, x_kv, return_attn=True)
+    assert torch.allclose(w_before, w_after, atol=1e-5)              # QK-Norm absorbs 100x Q/K weight growth
+
+    # KWMPatch wires qk_norm into every attention module (and disables all of them when qk_norm=False).
+    base_cfg = {
+        "load_encoder": False, "n_K": 4, "d_K": 16, "n_patches": 9, "visual_dim": 8, "proprio_dim": 4,
+        "perception": {"d_obs": 16, "n_glob": 2, "n_heads": 2, "d_pos": 8, "n_proprio": 2},
+        "predictor": {"n_A": 2, "depth": 1, "n_heads": 2},
+        "corrector": {"depth": 1, "n_heads": 2},
+        "proprio_readout": {"d_prop": 16, "depth": 1, "n_heads": 2},
+        "decoder": {"d_dec": 16, "depth": 1, "n_heads": 2, "d_pos": 8},
+        "loss": {"window_len": 5, "rollout_steps": 2, "n_rec_patches": 4},
+    }
+    m_on = KWMPatch.from_config({**base_cfg, "qk_norm": True})
+    m_off = KWMPatch.from_config({**base_cfg, "qk_norm": False})
+    on_attns = [mod for mod in m_on.modules() if isinstance(mod, MultiHeadAttention)]
+    off_attns = [mod for mod in m_off.modules() if isinstance(mod, MultiHeadAttention)]
+    assert len(on_attns) >= 5 and all(a.q_norm is not None and a.k_norm is not None for a in on_attns)
+    assert len(off_attns) == len(on_attns) and all(a.q_norm is None and a.k_norm is None for a in off_attns)
+

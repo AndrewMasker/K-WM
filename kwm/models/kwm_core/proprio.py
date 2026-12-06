@@ -48,12 +48,12 @@ class ProprioReadout(nn.Module):
     """
 
     def __init__(self , * , d_prop: int , depth: int , n_heads: int , d_K: int , d_proprio: int ,
-                 hidden_ratio: float = 4.0 , dropout: float = 0.0):
+                 hidden_ratio: float = 4.0 , dropout: float = 0.0 , qk_norm: bool = True):
         """Build the learned content query, cross-attention transformer and linear head."""
         super().__init__()
         self.query = nn.Parameter(torch.randn(1 , 1 , d_prop) * .02)              # (1 , 1 , d_prop): learned content query
         self.transformer = Transformer(dim=d_prop , depth=depth , n_heads=n_heads ,
-                                       d_x_kv=d_K , hidden_ratio=hidden_ratio , dropout=dropout)
+                                       d_x_kv=d_K , hidden_ratio=hidden_ratio , dropout=dropout , qk_norm=qk_norm)
         self.head = nn.Linear(d_prop , d_proprio)                                 # (B , d_prop) -> (B , d_proprio)
 
     def forward(self , K: torch.Tensor) -> torch.Tensor:

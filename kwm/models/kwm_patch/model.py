@@ -117,6 +117,7 @@ class KWMPatch(KWMBase):
             d_viz        = cfg.visual_dim ,
             hidden_ratio = cfg.decoder.hidden_ratio ,
             dropout      = cfg.decoder.dropout ,
+            qk_norm      = cfg.qk_norm ,
         )
 
     def configure_perf(self, perf: Any) -> None:

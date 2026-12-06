@@ -38,6 +38,8 @@ class MultiHeadAttention(nn.Module):
         d_x_kv: key/value token width.
         dim: inner attention width; must be divisible by ``n_heads``.
         n_heads: number of attention heads.
+        qk_norm: apply per-head ``RMSNorm`` to Q and K before dot products to
+            keep attention logits bounded during long recurrent BPTT (default True).
 
     Shapes:
         x_q:  (B , n_q , d_x_q)
@@ -45,8 +47,8 @@ class MultiHeadAttention(nn.Module):
         out:  ((B , n_q , d_x_q) , (B , n_heads , n_q , n_kv) | None)
     """
 
-    def __init__(self , d_x_q: int , d_x_kv: int , dim: int , n_heads: int):
-        """Build the pre-norms and Q/KV/output projections (see the class docstring for the arguments)."""
+    def __init__(self , d_x_q: int , d_x_kv: int , dim: int , n_heads: int , qk_norm: bool = True):
+        """Build the pre-norms, Q/KV/output projections, and optional QK-Norm (see the class docstring)."""
         super().__init__()
         if dim % n_heads != 0:                                         # heads split dim evenly
             raise ValueError(f"dim of {dim} must be divisible by the number of heads of {n_heads}")
@@ -56,6 +58,9 @@ class MultiHeadAttention(nn.Module):
         self.norm_x_kv = nn.LayerNorm(d_x_kv)                          # pre-norm on the key/value side
         self.to_q = nn.Linear(d_x_q , dim , bias=False)                # (B , n_q , d_x_q) -> (B , n_q , dim)
         self.to_kv = nn.Linear(d_x_kv , dim * 2 , bias=False)          # (B , n_kv , d_x_kv) -> (B , n_kv , 2 * dim)
+        # Explicit eps=1e-6 keeps bf16 from falling back to PyTorch's large dtype-dependent default.
+        self.q_norm = nn.RMSNorm(self.d_head , eps=1e-6) if qk_norm else None
+        self.k_norm = nn.RMSNorm(self.d_head , eps=1e-6) if qk_norm else None
         self.to_out = nn.Linear(dim , d_x_q)                           # (B , n_q , dim) -> (B , n_q , d_x_q)
 
     def forward(self , x_q: torch.Tensor , x_kv: torch.Tensor | None = None ,
@@ -78,6 +83,10 @@ class MultiHeadAttention(nn.Module):
         k , v = self.to_kv(self.norm_x_kv(x_kv)).chunk(2 , dim=-1)
         k = k.reshape(B , n_kv , self.n_heads , self.d_head).transpose(1 , 2)
         v = v.reshape(B , n_kv , self.n_heads , self.d_head).transpose(1 , 2)
+
+        if self.q_norm is not None:                                    # QK-Norm: bound attention logits across long BPTT
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         if return_attn:                                                # explicit attention for entropy diagnostics
             attn = (q @ k.transpose(-2 , -1) * (self.d_head ** -0.5)).softmax(dim=-1)  # (B , n_heads , n_q , n_kv)
@@ -132,6 +141,7 @@ class TransformerBlock(nn.Module):
         d_x_kv: key/value token width; defaults to ``dim``.
         hidden_ratio: MLP expansion factor.
         dropout: MLP dropout rate.
+        qk_norm: apply per-head QK-Norm inside ``MultiHeadAttention``.
 
     Shapes:
         x_q:  (B , n_q , dim)
@@ -140,12 +150,12 @@ class TransformerBlock(nn.Module):
     """
 
     def __init__(self , dim: int , n_heads: int , d_x_kv: int | None = None ,
-                 hidden_ratio: float = 4.0 , dropout: float = 0.0):
+                 hidden_ratio: float = 4.0 , dropout: float = 0.0 , qk_norm: bool = True):
         """Build the attention and MLP sublayers (see the class docstring for the arguments)."""
         super().__init__()
         if d_x_kv is None:                                             # self-attention or matched-width cross-attention
             d_x_kv = dim
-        self.attention = MultiHeadAttention(d_x_q=dim , d_x_kv=d_x_kv , dim=dim , n_heads=n_heads)
+        self.attention = MultiHeadAttention(d_x_q=dim , d_x_kv=d_x_kv , dim=dim , n_heads=n_heads , qk_norm=qk_norm)
         self.mlp = TransformerMLP(dim=dim , hidden_ratio=hidden_ratio , dropout=dropout)
 
     def forward(self , x_q: torch.Tensor , x_kv: torch.Tensor | None = None) -> torch.Tensor:
@@ -167,6 +177,7 @@ class Transformer(nn.Module):
         d_x_kv: key/value token width; defaults to ``dim``.
         hidden_ratio: MLP expansion factor per block.
         dropout: MLP dropout rate per block.
+        qk_norm: apply per-head QK-Norm inside each block's attention.
 
     Shapes:
         x_q:  (B , n_q , dim)
@@ -175,7 +186,7 @@ class Transformer(nn.Module):
     """
 
     def __init__(self , dim: int , depth: int , n_heads: int , d_x_kv: int | None = None ,
-                 hidden_ratio: float = 4.0 , dropout: float = 0.0):
+                 hidden_ratio: float = 4.0 , dropout: float = 0.0 , qk_norm: bool = True):
         """Build ``depth`` blocks and the trailing LayerNorm (see the class docstring for the arguments)."""
         super().__init__()
         if depth < 1:                                                  # a 0-layer stack cannot mix tokens
@@ -183,7 +194,8 @@ class Transformer(nn.Module):
         if d_x_kv is None:                                             # self-attention or matched-width cross-attention
             d_x_kv = dim
         self.blocks = nn.ModuleList([
-            TransformerBlock(dim=dim , n_heads=n_heads , d_x_kv=d_x_kv , hidden_ratio=hidden_ratio , dropout=dropout)
+            TransformerBlock(dim=dim , n_heads=n_heads , d_x_kv=d_x_kv , hidden_ratio=hidden_ratio ,
+                             dropout=dropout , qk_norm=qk_norm)
             for _ in range(depth)
         ])
         self.final_norm = nn.LayerNorm(dim)                            # pre-norm stacks end with one final norm

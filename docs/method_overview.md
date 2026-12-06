@@ -150,8 +150,8 @@ $$
 $$
 
 1. **Embed the action.** `Vec2TokensEmbedding` (`kwm_core/embeddings.py`) maps the flat chunked action vector aₜ ∈ ℝ^(frameskip · action_dim) through one bias-free linear layer into `predictor.n_A` action tokens of width d_K, adding a learned per-token embedding `mod_emb` to each.
-2. **Joint self-attention.** Concatenate `[Kₜ, Aₜ]` (`n_K + n_A` tokens, with no positional or index embeddings on **K**ₜ) and pass through a pre-norm self-attention `Transformer` (`predictor.depth` blocks + final LayerNorm).
-3. **Zero-initialized residual, train-time noise, and norm.** Split off the `n_K` knowledge rows (discarding the `n_A` action rows), project through `out_proj` (linear layer with weights and bias initialized to exact zero) to get `delta_K`, add in place to **K**ₜ, optionally add train-time Gaussian noise `sigma * eps` (active only in `train()` mode when `predictor.noise_scale > 0`, with `sigma = K_noise_sigma(noise_scale, K_norm, d_K)` from `norms.py`), and apply the idempotent `K_norm`: **K̂**ₜ₊₁ = norm(**K**ₜ + `delta_K` + `σ_P ε`).
+2. **Joint self-attention.** Concatenate `[Kₜ, Aₜ]` (`n_K + n_A` tokens, with no positional or index embeddings on **K**ₜ) and pass through a pre-norm self-attention `Transformer` (`predictor.depth` blocks with per-head QK-Norm controlled by `qk_norm`, plus final LayerNorm).
+3. **Zero-initialized residual, normalize, and train-time noise.** Split off the `n_K` knowledge rows (discarding the `n_A` action rows), project through `out_proj` (linear layer with weights and bias initialized to exact zero) to get `delta_K`, add in place to **K**ₜ, and apply the idempotent `K_norm` to get the on-manifold noiseless prediction **K̂**ₜ₊₁^mean = norm(**K**ₜ + `delta_K`). In `train()` mode when `predictor.noise_scale > 0`, add Gaussian noise `sigma * eps` (`sigma = K_noise_sigma(noise_scale, K_norm, d_K)` from `norms.py`) to **K̂**ₜ₊₁^mean and re-apply `K_norm`: **K̂**ₜ₊₁ = norm(**K̂**ₜ₊₁^mean + `σ_P ε`). Normalizing before adding noise guarantees radial inflation of `delta_K` cannot shrink the effective noise scale.
 
 Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as the exact identity on normalized **K** in `eval()` mode (or when `predictor.noise_scale = 0`) for any action ("nothing changes" is the default). On step 0 `out_proj` receives non-zero gradients while the transformer and action embedding receive zero; once `out_proj` steps away from zero, gradients flow through the whole stack. In a multi-step imagined rollout, **P** is applied to its own output.
 
@@ -162,14 +162,14 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as th
 **C** adds a correction to **P**'s prediction for the action actually taken, from the observation that followed it (`Corrector` in [`kwm/models/kwm_core/corrector.py`](../kwm/models/kwm_core/corrector.py), configured by `CorrectorConfig`):
 
 $$
-(\mathbf{Z}^{\mathrm{obs}}_{t+1}, \mathbf{Z}^{\mathrm{glob}}_{t+1}) = \mathcal{R}(\hat{\mathbf{K}}_{t+1}, \mathbf{O}_{t+1}), \qquad \boldsymbol{\Delta}_{t+1} = \mathrm{head}(\hat{\mathbf{K}}_{t+1}, \mathbf{Z}^{\mathrm{obs}}_{t+1}, \mathbf{Z}^{\mathrm{glob}}_{t+1}), \qquad \mathbf{K}_{t+1} = \mathrm{norm}(\hat{\mathbf{K}}_{t+1} + \boldsymbol{\Delta}_{t+1} + \sigma_C\,\boldsymbol{\epsilon})
+(\mathbf{Z}^{\mathrm{obs}}_{t+1}, \mathbf{Z}^{\mathrm{glob}}_{t+1}) = \mathcal{R}(\hat{\mathbf{K}}_{t+1}, \mathbf{O}_{t+1}), \qquad \boldsymbol{\Delta}_{t+1} = \mathrm{head}(\hat{\mathbf{K}}_{t+1}, \mathbf{Z}^{\mathrm{obs}}_{t+1}, \mathbf{Z}^{\mathrm{glob}}_{t+1}), \qquad \mathbf{K}^{\mathrm{mean}}_{t+1} = \mathrm{norm}(\hat{\mathbf{K}}_{t+1} + \boldsymbol{\Delta}_{t+1}), \qquad \mathbf{K}_{t+1} = \mathrm{norm}(\mathbf{K}^{\mathrm{mean}}_{t+1} + \sigma_C\,\boldsymbol{\epsilon})
 $$
 
 **C** works in three stages:
 
 1. **Look.** `PerceptionReadout` turns the observation tokens into `z_obs` (one perception token per knowledge token, queried from **K̂**ₜ₊₁ so each token looks where **P** expects its content to be) plus `z_glob` (`n_glob` global perception tokens from learned content-independent queries).
-2. **Correct.** Concatenate each `(k̂ⁱ, z_obsⁱ)` pair along the feature axis (`2 · d_K`) and project back to `d_K` with one shared linear layer `pair_proj` (its bias serves as the K-pair type offset, with no index embedding so **C** stays permutation-equivariant over **K**). Add a learned per-slot offset `glob_emb` to `z_glob`, concatenate `[K_tokens, glob_tokens]` (`n_K + n_glob` tokens), and run a pre-norm self-attention `Transformer` (`corrector.depth` blocks + final LayerNorm). Split off the `n_K` knowledge rows and project through a zero-initialized `out_proj` (weights and bias 0) to get `delta_K`.
-3. **Noise and normalize.** In `train()` mode when `corrector.noise_scale > 0`, add `sigma * eps` (`sigma = K_noise_sigma(noise_scale, K_norm, d_K)` from `norms.py`; deterministic in `eval()` mode), then apply the same idempotent `K_norm` to project back onto **K**'s manifold.
+2. **Correct.** Concatenate each `(k̂ⁱ, z_obsⁱ)` pair along the feature axis (`2 · d_K`) and project back to `d_K` with one shared linear layer `pair_proj` (its bias serves as the K-pair type offset, with no index embedding so **C** stays permutation-equivariant over **K**). Add a learned per-slot offset `glob_emb` to `z_glob`, concatenate `[K_tokens, glob_tokens]` (`n_K + n_glob` tokens), and run a pre-norm self-attention `Transformer` (`corrector.depth` blocks with per-head QK-Norm controlled by `qk_norm`, plus final LayerNorm). Split off the `n_K` knowledge rows and project through a zero-initialized `out_proj` (weights and bias 0) to get `delta_K`.
+3. **Normalize and noise.** Apply the idempotent `K_norm` to `K̂ + delta_K` to obtain the on-manifold noiseless mean **K**ₜ₊₁^mean. In `train()` mode when `corrector.noise_scale > 0`, add `sigma * eps` (`sigma = K_noise_sigma(noise_scale, K_norm, d_K)` from `norms.py`; deterministic in `eval()` mode) to **K**ₜ₊₁^mean and re-apply `K_norm` to project back onto **K**'s manifold.
 
 `Corrector.forward` returns `(K_next, delta_K, z)` where `delta_K` is the pre-norm residual (used for noiseless mean losses `L_dyn` / `L_rep` and logging ‖Δ‖) and `z = {"z_obs", "z_glob", "attn"}` is exposed for `L_var` and readout attention-entropy diagnostics.
 
@@ -180,13 +180,13 @@ $$
 
 #### Why C adds Gaussian noise (information price on K)
 
-**C** writes **K** directly, with no discrete bottleneck between it and the state. Without noise, a continuous vector can smuggle arbitrarily dense detail in tiny displacements Δ while paying nearly zero `L_rep`. Adding fixed Gaussian noise before normalizing during training,
+**C** writes **K** directly, with no discrete bottleneck between it and the state. Without noise, a continuous vector can smuggle arbitrarily dense detail in tiny displacements Δ while paying nearly zero `L_rep`. Normalizing the mean first and then adding fixed Gaussian noise on the normalized manifold during training,
 
 $$
-\mathbf{K}_{t+1} = \mathrm{norm}(\hat{\mathbf{K}}_{t+1} + \boldsymbol{\Delta}_{t+1} + \sigma\,\boldsymbol{\epsilon}), \qquad \boldsymbol{\epsilon} \sim \mathcal{N}(0, I),
+\mathbf{K}^{\mathrm{mean}}_{t+1} = \mathrm{norm}(\hat{\mathbf{K}}_{t+1} + \boldsymbol{\Delta}_{t+1}), \qquad \mathbf{K}_{t+1} = \mathrm{norm}(\mathbf{K}^{\mathrm{mean}}_{t+1} + \sigma\,\boldsymbol{\epsilon}), \qquad \boldsymbol{\epsilon} \sim \mathcal{N}(0, I),
 $$
 
-turns the squared mean distance into a Gaussian KL scaled by $2\sigma^2$ and bounds how many bits one step can bring in. Both `Predictor` and `Corrector` take separate dimensionless `noise_scale` settings (`PredictorConfig.noise_scale`, `CorrectorConfig.noise_scale` in `kwm_core/config.py`) and derive per-coordinate `sigma` via `K_noise_sigma` (`kwm_core/norms.py`), which scales by `1 / sqrt(d_K)` under `sphericalnorm` so the angular perturbation matches `rmsnorm` and `layernorm`. In `_run_filter_losses`, `L_dyn`, `L_rep`, and `L_roll_match` compare against **C**'s noiseless corrected mean `norm(K̂ + Δ)` while the noisy sample `K` flows forward into subsequent steps and readouts. Noise is active only in `train()` mode (`eval()` is deterministic).
+turns the squared mean distance into a Gaussian KL scaled by $2\sigma^2$ and bounds how many bits one step can bring in. Normalizing *before* adding noise is essential: because `RMSNorm`, `LayerNorm`, and `SphericalNorm` are scale-invariant, adding noise before normalizing would let **C** (or **P**) inflate `delta_K` radially along $+\hat{\mathbf{K}}$ at zero `L_rep` cost and shrink the effective noise by $1 / (1 + c)$. Both `Predictor` and `Corrector` take separate dimensionless `noise_scale` settings (`PredictorConfig.noise_scale`, `CorrectorConfig.noise_scale` in `kwm_core/config.py`) and derive per-coordinate `sigma` via `K_noise_sigma` (`kwm_core/norms.py`), which scales by `1 / sqrt(d_K)` under `sphericalnorm` so the angular perturbation matches `rmsnorm` and `layernorm`. In `_run_filter_losses`, `L_dyn`, `L_rep`, and `L_roll_match` compare against **C**'s noiseless corrected mean `norm(K̂ + Δ)` while the noisy sample `K` flows forward into subsequent steps and readouts. Noise is active only in `train()` mode (`eval()` is deterministic).
 
 ### Observations and perception readout R
 
@@ -202,7 +202,7 @@ Implemented in `PerceptionReadout` ([`kwm/models/kwm_core/perception.py`](../kwm
    - **Proprioception (`Vec2TokensEmbedding`):** one bias-free stacked linear layer splitting the vector into `perception.n_proprio` tokens of width `d_obs`, each with its own learned `mod_emb`.
    - Concatenate both into `(B, n_patches + n_proprio, d_obs)`.
 3. **Form queries.** Concatenate **K̂**ₜ₊₁ (`n_K` tokens of width `d_K`) with `perception.n_glob` learned global queries `x_q_glob` into `(B, n_K + n_glob, d_K)`.
-4. **One cross-attention layer.** Single pre-norm `MultiHeadAttention` (`d_x_q = d_K`, `d_x_kv = d_obs`, inner width `d_K`, `perception.n_heads` heads; fused SDPA by default, explicit softmax when `return_attn=True`), with **no self-attention among queries** and **no residual added to K̂**.
+4. **One cross-attention layer.** Single pre-norm `MultiHeadAttention` (`d_x_q = d_K`, `d_x_kv = d_obs`, inner width `d_K`, `perception.n_heads` heads, optional per-head QK-Norm controlled by `qk_norm`; fused SDPA by default, explicit softmax when `return_attn=True`), with **no self-attention among queries** and **no residual added to K̂**.
 5. **Split and normalize.** Split into `z_obs` `(B, n_K, d_K)` and `z_glob` `(B, n_glob, d_K)`, apply `K_norm` (`z_norm`) to both, and return `(z_obs, z_glob, attn)`.
 
 ### Standalone proprioception readout (`ProprioReadout`)

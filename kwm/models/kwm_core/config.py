@@ -139,6 +139,7 @@ class KWMCoreConfig:
     n_K: int = 32                       # number of knowledge tokens in K
     d_K: int = 256                      # width of each knowledge token (divisible by perception/predictor/corrector n_heads)
     K_norm: str = "rmsnorm"             # idempotent norm on updated K: layernorm | rmsnorm | sphericalnorm
+    qk_norm: bool = True                # per-head RMSNorm on Q and K inside attention (prevents logit explosion in long BPTT)
 
     init_belief_steps: int = 3          # number of times to refine the randomly generated starting K
 
@@ -158,7 +159,7 @@ class KWMCoreConfig:
     proprio_readout: ProprioReadoutConfig = field(default_factory=ProprioReadoutConfig)
 
     # Optimization (read by configure_optimizers and optimization_settings in base.py)
-    lr: float = 3e-4                    # peak AdamW learning rate (TD-MPC2 / pre-norm transformer BPTT)
+    lr: float = 1e-4                    # peak AdamW learning rate (LpWM / recurrent transformer BPTT stability)
     weight_decay: float = 1e-2          # AdamW weight decay on linear/conv weights only (biases, norms and embeddings get 0)
     grad_clip: Optional[float] = 1.0    # max global L2 gradient norm (LeWM / ViT; null disables)
     warmup_steps: int = 1000            # linear LR warmup steps (DreamerV3; 0 disables)

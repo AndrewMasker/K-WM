@@ -53,7 +53,7 @@ uv run python -m kwm.plot runs/kwm_patch_pusht/<time>      # static PNG with mea
 
 [`kwm/train.py`](../../kwm/train.py) accumulates `total_loss`, every loss/diagnostic term, and pre-clip `grad_norm` across each `train.log_every` window on-device and logs window mean (`<k>`), window std (`<k>_std`), and current `lr` to `<run_dir>/metrics.jsonl`, flushing any trailing steps at epoch end or when `train.steps` is reached. When `train.tensorboard` is enabled (`TrainSettings` in [`kwm/config/schema.py`](../../kwm/config/schema.py)), the same scalars are mirrored to `<run_dir>/tb/`.
 
-During long epochs, `train.val_every_steps` runs mid-epoch validation and `train.save_every_steps` atomically overwrites `<run_dir>/checkpoints/last.pt` (recording the batch offset so `train.resume` continues from the next batch in the same epoch without repeating earlier batches or accumulating extra checkpoint files). Set either to `0` to disable mid-epoch triggers; epoch-end validation and checkpointing always run.
+During long epochs, `train.val_every_steps` runs mid-epoch validation (automatically saving a weights-only `<run_dir>/checkpoints/best.pt` whenever `val_total_loss` sets a new best, tracked across resume), `train.save_every_steps` atomically overwrites `<run_dir>/checkpoints/last.pt` (recording the batch offset so `train.resume` continues from the next batch in the same epoch without repeating earlier batches), and `train.keep_every_steps` writes periodic weights-only `step_N.pt` snapshots. Set any of them to `0` to disable mid-epoch triggers; epoch-end validation and checkpointing always run.
 
 ## Data
 

@@ -6,6 +6,8 @@ see configs/train.yaml)::
     config.yaml            the fully resolved config, used to rebuild the model
     metrics.jsonl          one JSON line per log step and per epoch
     checkpoints/last.pt    {"model", "optimizers", "epoch", "step"} (resumable)
+    checkpoints/best.pt    {"model", "epoch", "step", "val_total_loss"} (weights-only best val checkpoint)
+    checkpoints/step_N.pt  {"model", "epoch", "step"} (weights-only snapshot every keep_every_steps)
     checkpoints/epoch_N.pt {"model", "epoch", "step"} (weights-only snapshot every save_every epochs)
     .hydra/                Hydra's own copy of the config and overrides
 
@@ -36,10 +38,11 @@ from omegaconf import DictConfig, OmegaConf
 class CheckpointState:
     """Progress metadata returned by ``load_checkpoint`` for resuming training."""
 
-    epoch: int               # 1-indexed epoch number of this checkpoint
-    step: int                # global optimizer step count completed so far
-    step_in_epoch: int = 0   # batches already completed inside ``epoch`` (0 when ``epoch_done``)
-    epoch_done: bool = True  # False for mid-epoch checkpoints; resume continues the same epoch
+    epoch: int                         # 1-indexed epoch number of this checkpoint
+    step: int                          # global optimizer step count completed so far
+    step_in_epoch: int = 0             # batches already completed inside ``epoch`` (0 when ``epoch_done``)
+    epoch_done: bool = True            # False for mid-epoch checkpoints; resume continues the same epoch
+    best_val_loss: float | None = None # lowest val_total_loss seen so far (for checkpoints/best.pt across resume)
 
 
 def output_dir() -> Path:
@@ -93,17 +96,29 @@ def load_model_state(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> 
 
 
 def save_checkpoint(run_dir: Path, model, optimizers, epoch: int, step: int, keep_epoch: bool = False,
-                    step_in_epoch: int = 0, epoch_done: bool = True) -> Path:
-    """Atomically save ``checkpoints/last.pt`` (with optimizers) and optionally a weights-only ``epoch_N.pt``."""
+                    step_in_epoch: int = 0, epoch_done: bool = True, keep_step: bool = False,
+                    best_val_loss: float | None = None) -> Path:
+    """Atomically save ``checkpoints/last.pt`` (with optimizers) and optional weights-only ``epoch_N.pt`` / ``step_N.pt``."""
     ckpt_dir = run_dir / "checkpoints"                                 # runs/<name>/<time>/checkpoints
     ckpt_dir.mkdir(parents=True, exist_ok=True)                        # create on the first save
     weights = model_state(model)                                       # trainable weights only (no frozen DINOv2)
     path = ckpt_dir / "last.pt"                                        # always the newest, resumable
     _atomic_save({"model": weights, "optimizers": [o.state_dict() for o in optimizers],
                   "epoch": epoch, "step": step, "step_in_epoch": int(step_in_epoch),
-                  "epoch_done": bool(epoch_done)}, path)
-    if keep_epoch:                                                     # periodic snapshot: weights only (3x smaller than with AdamW)
+                  "epoch_done": bool(epoch_done), "best_val_loss": best_val_loss}, path)
+    if keep_epoch:                                                     # periodic epoch snapshot: weights only (3x smaller than with AdamW)
         _atomic_save({"model": weights, "epoch": epoch, "step": step}, ckpt_dir / f"epoch_{epoch}.pt")
+    if keep_step:                                                      # periodic step snapshot: weights only (for mid-epoch / long-epoch runs)
+        _atomic_save({"model": weights, "epoch": epoch, "step": step}, ckpt_dir / f"step_{step}.pt")
+    return path
+
+
+def save_best_checkpoint(run_dir: Path, model, epoch: int, step: int, val_loss: float) -> Path:
+    """Atomically save weights-only ``checkpoints/best.pt`` when validation loss sets a new best."""
+    ckpt_dir = run_dir / "checkpoints"                                 # runs/<name>/<time>/checkpoints
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    path = ckpt_dir / "best.pt"                                        # lowest val_total_loss seen so far
+    _atomic_save({"model": model_state(model), "epoch": epoch, "step": step, "val_total_loss": float(val_loss)}, path)
     return path
 
 
@@ -125,11 +140,13 @@ def load_checkpoint(path: str | Path, model: torch.nn.Module, optimizers: Sequen
             for g, fused in zip(opt.param_groups, orig_fused, strict=True):
                 if fused is not None:
                     g["fused"] = fused
+    best_raw = payload.get("best_val_loss")
     return CheckpointState(
         epoch=int(payload["epoch"]),
         step=int(payload["step"]),
         step_in_epoch=int(payload.get("step_in_epoch", 0)),
         epoch_done=bool(payload.get("epoch_done", True)),
+        best_val_loss=(None if best_raw is None else float(best_raw)),
     )
 
 
