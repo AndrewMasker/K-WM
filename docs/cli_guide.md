@@ -173,7 +173,7 @@ uv run python -m kwm.eval suite=viz suite.seed=7 model.checkpoint=checkpoints/pu
 # Train DINO-WM from videos (default):
 uv run python -m kwm.train
 
-# Train K-WM-Patch from videos (default — runs frozen DINOv2 on the fly, no token cache needed):
+# Train K-WM-Patch from videos (runs frozen DINOv2 on the fly, no token cache needed):
 uv run python -m kwm.train experiment=kwm_patch_pusht
 
 # Quick smoke test (10 optimizer steps, writing to a temporary run directory):
@@ -194,9 +194,132 @@ uv run python -m kwm.data.cache --root data/pusht_noise --out data/cache/pusht_d
 uv run python -m kwm.train experiment=kwm_patch_pusht data.use_cache=true data.n_episodes=500 model.load_encoder=false
 ```
 
+### Targeting optimizer steps vs. epochs (`train.steps`)
+
+[`PushTWindows`](../kwm/data/datasets.py) slices every overlapping window (`T - num_frames * frameskip + 1` per episode), so models with different window lengths have different numbers of steps per epoch on `pusht_noise`. Passing `train.steps=150000` instead of tuning `train.epochs`:
+
+- Gives `dino_wm` and `kwm_patch` the **exact same** number of optimizer updates.
+- Aligns cosine learning-rate decay (`lr_schedule="cosine"` in [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py)) so the LR finishes decaying right at the step budget.
+- Stops cleanly mid-epoch (flushing metrics, running final validation, and saving `checkpoints/last.pt`).
+
+`kwm.train` prints the exact `steps/epoch` in its `[train] data:` startup line, or you can inspect your local dataset directly:
+
+```bash
+uv run python -c "import pickle; ls=pickle.load(open('data/pusht_noise/train/seq_lengths.pkl','rb')); print('kwm_patch:', sum(max(t-54,0) for t in ls)//32, 'steps/ep | dino_wm:', sum(max(t-19,0) for t in ls)//32, 'steps/ep')"
+```
+
+### Checkpoints and disk usage
+
+- **Run folders never overwrite each other:** every launch creates a new `runs/<name>/<YYYYMMDD_HHMMSS>/` directory.
+- **`checkpoints/last.pt` overwrites atomically:** written every `train.save_every_steps` steps and at each epoch / run exit. It holds trainable weights, optimizer states, and the mid-epoch resume cursor, so disk usage stays bounded.
+- **`checkpoints/epoch_N.pt` snapshots accumulate:** written as smaller weights-only files every `train.save_every` completed epochs (and on the final epoch of an epoch-budgeted run). Pass `train.save_every=0` to keep only `last.pt`, or `train.save_every=1` to also snapshot every completed epoch during a short `train.steps=` run.
+
+### Managing GPU memory (12 GB desktop GPUs and smaller)
+
+In `kwm_patch`, Stage 2 open-loop overshooting (`KWMBase._run_filter_losses` + `KWMPatch.decode_random_patches`) dominates activation VRAM because every chunk rolls `P` and decodes random visual patches inside the same autograd graph as Stage 1. On a 12 GB desktop GPU (such as an RTX 3060), pair `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` with one of:
+
+- **Keep `train.batch_size=32`, stride Stage 2 chunks:** add `model.loss.rollout_stride=2` (cuts Stage 2 open-loop chunks in half and speeds up training) or `model.loss.rollout_stride=5` (tiles non-overlapping chunks across the window).
+- **Keep `model.loss.rollout_stride=1`, halve batch size:** add `train.batch_size=16` (cuts activation memory roughly in half).
+- **Tighter VRAM (e.g. 6–8 GB GPUs):** combine both (`train.batch_size=16 model.loss.rollout_stride=2`).
+
+### Optional training tweaks
+
+Check [`TrainSettings`](../kwm/config/schema.py) for all loop defaults; common overrides for long raw-video runs:
+
+- **CPU video decoding bottleneck:** check `nvidia-smi` during a smoke test. If GPU utilization sits well below ~80%, increase DataLoader workers with `train.num_workers=8` (match your available CPU cores).
+- **Intermediate epoch snapshots:** add `train.save_every=1` on a ~2-epoch `train.steps=150000` run if you want an `epoch_1.pt` checkpoint alongside the final `last.pt`.
+- **Validation frequency:** raise `train.val_every_steps=2500` or `5000` to spend less wall time on periodic validation (keeping fewer, coarser validation points), or keep it smaller for denser curves.
+- **Live monitoring:** watch `train/*` and `val/*` curves in real time with `uv run tensorboard --logdir runs/`, or render a summary PNG at any time with `uv run python -m kwm.plot runs/<name>/<time>`.
+- **Resuming after an interruption:** pass `train.resume=runs/<name>/<time>/checkpoints/last.pt` alongside the same `experiment=`, `seed=`, `train.steps=`, and memory flags (`model.loss.rollout_stride=...` / `train.batch_size=...`).
+
 ---
 
-## 8. Performance and debugging flags (`perf.*`)
+## 8. End-to-end train, diagnose, evaluate, and compare workflow
+
+A complete Push-T comparison loop for `kwm_patch` vs. `dino_wm` on raw videos (no token cache required):
+
+### Step 1 — Pre-flight smoke test (verify VRAM, throughput, and GPU utilization)
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run python -m kwm.train \
+  experiment=kwm_patch_pusht seed=0 name=smoke_kwm \
+  train.steps=100 train.val_every_steps=50 train.save_every_steps=50 \
+  model.loss.rollout_stride=2
+```
+
+Expect a brief pause on step 1 for `torch.compile` warmup (and the first-time DINOv2 download); read steady-state `step/s` and `eta` from step 50 onward. If you prefer `model.loss.rollout_stride=1`, swap `model.loss.rollout_stride=2` for `train.batch_size=16`. Remove `runs/smoke_kwm` once verified.
+
+### Step 2 — Train K-WM-Patch and DINO-WM (matched step budget)
+
+```bash
+# K-WM-Patch (12 GB GPU memory-manageable command + optional tweaks):
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run python -m kwm.train \
+  experiment=kwm_patch_pusht seed=0 train.steps=150000 \
+  model.loss.rollout_stride=2 \
+  train.num_workers=8 train.save_every=1 train.val_every_steps=2500
+
+# DINO-WM baseline trained from scratch for the same 150k steps (or skip and evaluate checkpoints/pusht/model_latest.pth):
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run python -m kwm.train \
+  experiment=dino_wm_pusht seed=0 train.steps=150000 \
+  train.num_workers=8 train.save_every=1 train.val_every_steps=2500
+```
+
+*(If you want `model.loss.rollout_stride=1` on `kwm_patch`, replace `model.loss.rollout_stride=2` with `train.batch_size=16`.)*
+
+### Step 3 — Inspect training curves
+
+```bash
+uv run python -m kwm.plot runs/kwm_patch_pusht/<kwm_time>
+uv run python -m kwm.plot runs/dino_wm_pusht/<dino_time>
+uv run tensorboard --logdir runs/
+```
+
+### Step 4 — Run K-WM diagnostics (`suite=diagnostics`)
+
+Checks closed-loop belief stability, open-loop horizon error vs. persistence/step-0 baselines, RankMe / collapse metrics, spatial patch error maps, and pooled ridge + 1-layer cross-attention pose probes (`suite=diagnostics` is K-WM-only):
+
+```bash
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<kwm_time> suite=diagnostics
+```
+
+### Step 5 — Run matched planning benchmarks (`suite=plan`)
+
+Evaluate both models through the shared belief planner (`planner=belief_cem`) on the exact same goal set (`suite.seed`), and optionally run DINO-WM through its ported planner (`planner=dino_wm_cem`) for paper-parity checks:
+
+```bash
+# K-WM-Patch (shared belief planner):
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<kwm_time> suite=plan planner=belief_cem
+
+# Trained DINO-WM (matched shared belief planner):
+uv run python -m kwm.eval run=runs/dino_wm_pusht/<dino_time> suite=plan planner=belief_cem
+
+# Released DINO-WM checkpoint (matched shared belief planner, or omit planner= for dino_wm_cem):
+uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth suite=plan planner=belief_cem
+```
+
+Add `suite.visualize=false` to skip per-goal `.mp4`/`.png` rendering during large sweeps (`.npz` episodes and the summary JSON are still saved).
+
+### Step 6 — Inspect qualitative rollouts and compare JSON results
+
+```bash
+# Side-by-side summary table from every saved plan JSON under results/:
+uv run python -c 'import glob, json
+for p in sorted(glob.glob("results/*_plan_*.json")):
+    d = json.load(open(p))
+    ol, mpc = d.get("open_loop", {}), d.get("mpc", {})
+    nan = float("nan")
+    os_, od = ol.get("success_rate", nan), ol.get("mean_state_dist", nan)
+    ms, md = mpc.get("success_rate", nan), mpc.get("mean_state_dist", nan)
+    print(f"{p}: OL succ={os_:.2%} dist={od:.1f} | MPC succ={ms:.2%} dist={md:.1f}")'
+
+# Watch the same goal side by side across both models:
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<kwm_time> suite=viz suite.goal_index=7 suite.modes='[open_loop,mpc]' planner=belief_cem
+uv run python -m kwm.eval run=runs/dino_wm_pusht/<dino_time> suite=viz suite.goal_index=7 suite.modes='[open_loop,mpc]' planner=belief_cem
+```
+
+---
+
+## 9. Performance and debugging flags (`perf.*`)
 
 See [performance.md](performance.md) for how each flag works. Common eval overrides:
 

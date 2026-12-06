@@ -255,8 +255,8 @@ A comment block can also be a small primer on a mechanism the reader may not kno
 
 ## 9. Console output
 
-- Suites and evaluation print through `kwm/progress.py`: `log(msg)` for a line, `with stage(msg):` for a timed step, `Progress` for a status line with an ETA. Prefix lines with a bracketed tag: `[eval]`, `[plan]`, `[viz]`.
-- `kwm/train.py` prints its per-step metrics with `print`, and `kwm/download.py` uses `print` because it depends on the standard library only.
+- Training, suites, and evaluation print through `kwm/progress.py`: `log(msg)` for a line, `with stage(msg):` for a timed step, `Progress` for a status line with an ETA. Prefix lines with a bracketed tag: `[train]`, `[val]`, `[ckpt]`, `[eval]`, `[plan]`, `[viz]`.
+- `kwm/download.py` uses `print` because it depends on the standard library only.
 - Printing must not add GPU syncs: pass values that are already Python floats.
 - Number formats: `:.4f` for losses and costs, `:.1f` for distances, `:.1%` for rates, `:,` for large counts, and `fmt_time` for durations.
 

@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import time
 from typing import Any
 
 import hydra
@@ -39,6 +40,7 @@ from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 from kwm.config.schema import LR_SCHEDULES, TrainSettings, register_schemas
 from kwm.data.datasets import build_datasets
 from kwm.perf import apply_perf, format_perf, resolve_perf
+from kwm.progress import fmt_rate, fmt_time, log
 from kwm.registry import build_model
 from kwm.runs import CheckpointState, load_checkpoint, log_metrics, output_dir, save_checkpoint, save_config
 
@@ -230,6 +232,48 @@ def _total_grad_norm(params: list[torch.nn.Parameter], device: torch.device) -> 
     return torch.linalg.vector_norm(torch.stack(norms), ord=2)
 
 
+def _format_metric_lines(metrics: dict[str, float], *, strip_prefix: str = "",
+                         exclude: tuple[str, ...] = ("total_loss", "grad_norm"),
+                         max_per_line: int = 5, label_width: int = 8) -> list[str]:
+    """Group scalar metrics into short, scannable console lines (model-agnostic).
+
+    Separates keys into closed-loop losses (``L_*`` or ``*_loss`` without
+    ``roll``), open-loop rollout terms (containing ``roll``), and diagnostics
+    (everything else). Models with a single group get one ``losses:`` (or
+    ``metrics:``) block; multi-group models get one aligned line per category,
+    wrapping at ``max_per_line`` items so lines stay readable in a terminal.
+    """
+    items = [
+        (k.removeprefix(strip_prefix), v)
+        for k, v in metrics.items()
+        if k.removeprefix(strip_prefix) not in exclude
+    ]
+    if not items:
+        return []
+    closed, rollout, diag = [], [], []
+    for k, v in items:
+        if "roll" in k:                                         # open-loop rollout terms (e.g. L_roll_match, L_roll_rec_viz)
+            rollout.append((k, v))
+        elif k.startswith("L_") or k.endswith("_loss"):         # closed-loop / primary loss components
+            closed.append((k, v))
+        else:                                                   # logged-only diagnostics (e.g. d_dyn, d_rep, delta_K_norm)
+            diag.append((k, v))
+    groups = [(label, grp) for label, grp in (("closed", closed), ("rollout", rollout), ("diag", diag)) if grp]
+    # Single-group models (e.g. DINO-WM's z_* losses) use one generic label instead of "closed".
+    if len(groups) == 1:
+        only_label, only_grp = groups[0]
+        groups = [("losses" if only_label == "closed" else "metrics", only_grp)]
+    width = max(label_width, max(len(label) for label, _ in groups) + 1)  # room for "<label>:" aligned across blocks
+    lines: list[str] = []
+    for label, grp in groups:
+        prefix = f"  {label + ':':<{width}} "
+        cont = " " * len(prefix)                                # align wrapped continuation rows under the first metric
+        for i in range(0, len(grp), max_per_line):
+            chunk = " | ".join(f"{k} {v:.4f}" for k, v in grp[i : i + max_per_line])
+            lines.append((prefix if i == 0 else cont) + chunk)
+    return lines
+
+
 @torch.inference_mode()
 def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batches: int | None,
              seed: int | None = None) -> dict[str, float]:
@@ -327,19 +371,33 @@ def train(cfg: DictConfig) -> dict[str, float]:
         from torch.utils.tensorboard import SummaryWriter
 
         writer = SummaryWriter(log_dir=str(run_dir / "tb"))     # live curves: `uv run tensorboard --logdir runs/`
-    print(f"run dir {run_dir}; {len(data['train'])} train ({steps_per_epoch} steps/epoch) / "
-          f"{len(data['val'])} val windows ({len(val_windows)} scored per check); "
-          f"device {device}; perf: {format_perf(perf, include_train=True)}")
+    val_plan = f"{t.val_every_steps:,}" if t.val_every_steps > 0 else "epoch"
+    save_plan = f"{t.save_every_steps:,}" if t.save_every_steps > 0 else "epoch"
+    budget = f"{total_steps:,} steps" if t.steps is not None else f"{t.epochs:,} epochs ({total_steps:,} steps)"
+    log(f"[train] run:     {run_dir}")
+    if t.resume is not None:                                    # show the exact checkpoint and step being resumed
+        log(f"[train] resume:  {t.resume} (epoch {epoch}, step {step:,})")
+    log(f"[train] data:    {len(data['train']):,} train windows ({steps_per_epoch:,} steps/epoch) | "
+        f"{len(data['val']):,} val windows ({len(val_windows):,} scored/check)")
+    log(f"[train] plan:    {budget} (batch_size={t.batch_size}, log_every={t.log_every:,}, "
+        f"val_every={val_plan}, save_every={save_plan})")
+    log(f"[train] device:  {device} | {format_perf(perf, include_train=True)}")
 
     last: dict[str, float] = {}                                 # latest logged metrics
     window = _MetricWindow()                                    # accumulates per-step scalars between log_every flushes
     val_seed = derive_seed(cfg.seed, "val")                     # fixed across checks so val curves have no RNG jitter
-    # train.steps (smoke tests) overrides the epoch count: run until that many steps.
+    # train.steps (or a step-budgeted run) overrides the epoch count: run until that many steps.
     epochs = t.epochs if t.steps is None else math.inf
+    start_step = step                                           # used to skip the first post-startup compile step in ETA
+    run_t0 = time.monotonic()                                   # wall-clock start of the training loop
+    rate_t0: float | None = None                                # start of the current post-warmup rate window
+    rate_step = start_step                                      # step count at rate_t0
+    ema_sec_per_step: float | None = None                       # smoothed seconds per step (excluding compile/val/ckpt)
+    n_val_batches = min(len(loaders["val"]), t.val_batches) if t.val_batches is not None else len(loaders["val"])
 
     def _flush_train_window() -> None:
-        """Flush buffered training scalars to metrics.jsonl, TensorBoard, and stdout."""
-        nonlocal last
+        """Flush buffered training scalars to metrics.jsonl, TensorBoard, and readable console lines."""
+        nonlocal last, rate_t0, rate_step, ema_sec_per_step
         if not window:
             return
         means, stds = window.flush()                            # single GPU->CPU transfer for the whole window
@@ -352,18 +410,69 @@ def train(cfg: DictConfig) -> dict[str, float]:
             for k, v in stds.items():
                 writer.add_scalar(f"train_std/{k}", v, step)
             writer.add_scalar("train/lr", lr, step)
-        print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in means.items()) + f" lr {lr:.2e}")
+
+        now = time.monotonic()
+        if rate_t0 is not None and step > rate_step:            # update EMA step rate from post-warmup training steps
+            dt = now - rate_t0
+            if dt > 0:
+                inst = dt / (step - rate_step)
+                ema_sec_per_step = inst if ema_sec_per_step is None else 0.3 * inst + 0.7 * ema_sec_per_step
+            rate_t0, rate_step = now, step
+
+        pct = 100.0 * step / max(total_steps, 1)
+        header = [f"[train] epoch {epoch}", f"step {step:,}/{total_steps:,} ({pct:.1f}%)"]
+        if ema_sec_per_step is not None:
+            header.append(fmt_rate(ema_sec_per_step, unit="step"))
+        header.append(f"elapsed {fmt_time(now - run_t0)}")
+        if ema_sec_per_step is not None and step < total_steps:
+            header.append(f"eta {fmt_time(ema_sec_per_step * (total_steps - step))}")
+        log(" | ".join(header))
+
+        summary = []
+        if "total_loss" in means:
+            summary.append(f"loss {means['total_loss']:.4f}")
+        summary.append(f"lr {lr:.2e}")
+        if "grad_norm" in means:
+            summary.append(f"grad_norm {means['grad_norm']:.4f}")
+        log(f"  {'total:':<8} " + " | ".join(summary))
+        for line in _format_metric_lines(means):
+            log(line)
 
     def _run_validation() -> dict[str, float]:
-        """Score validation windows, log val_* scalars, and merge them into ``last``."""
+        """Score validation windows, log val_* scalars, and print a readable validation block."""
+        nonlocal rate_t0
+        val_t0 = time.monotonic()
         val = evaluate(model, loaders["val"], device, amp, t.val_batches, seed=val_seed)
+        val_dt = time.monotonic() - val_t0
+        if rate_t0 is not None:                                 # keep validation time out of the training step rate
+            rate_t0 += val_dt
         log_metrics(run_dir, {"epoch": epoch, "step": step, **val})
         if writer is not None:
             for k, v in val.items():
                 writer.add_scalar(f"val/{k.removeprefix('val_')}", v, step)
-        print(f"epoch {epoch} step {step} " + " ".join(f"{k} {v:.4f}" for k, v in val.items()))
+
+        pct = 100.0 * step / max(total_steps, 1)
+        header = [f"[val]   epoch {epoch}", f"step {step:,}/{total_steps:,} ({pct:.1f}%)"]
+        if "val_total_loss" in val:
+            header.append(f"loss {val['val_total_loss']:.4f}")
+        unit = "batch" if n_val_batches == 1 else "batches"
+        header.append(f"{n_val_batches} {unit} in {fmt_time(val_dt)}")
+        log(" | ".join(header))
+        for line in _format_metric_lines(val, strip_prefix="val_"):
+            log(line)
         last.update(val)
         return val
+
+    def _save_ckpt(*, keep_epoch: bool, step_in_epoch: int, epoch_done: bool) -> None:
+        """Write last.pt (and optionally epoch_N.pt) and print a one-line confirmation."""
+        nonlocal rate_t0
+        save_t0 = time.monotonic()
+        save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep_epoch,
+                        step_in_epoch=step_in_epoch, epoch_done=epoch_done)
+        if rate_t0 is not None:                                 # keep disk I/O out of the training step rate
+            rate_t0 += time.monotonic() - save_t0
+        saved = f"checkpoints/last.pt + epoch_{epoch}.pt" if keep_epoch else "checkpoints/last.pt"
+        log(f"[ckpt]  saved {saved} (epoch {epoch}, step {step:,})")
 
     try:
         # One pass (or resumed remainder) over the training windows per iteration.
@@ -403,6 +512,8 @@ def train(cfg: DictConfig) -> dict[str, float]:
                     o.step()                                    # AdamW update of its parameter group
                 step += 1                                       # one more optimizer step
                 batch_in_epoch += 1                             # batches completed in this epoch
+                if rate_t0 is None and step == start_step + 1:  # start timing after step 1 (skips torch.compile warmup)
+                    rate_t0, rate_step = time.monotonic(), step
                 window.update({"total_loss": loss, **parts, "grad_norm": grad_norm})  # on-device, no GPU sync
                 if step % t.log_every == 0 or step == 1:        # flush window mean and std on step 1 and every log_every-th
                     _flush_train_window()
@@ -413,16 +524,14 @@ def train(cfg: DictConfig) -> dict[str, float]:
                         _run_validation()
                         model.train()                           # restore train mode after evaluate()
                     if t.save_every_steps > 0 and step % t.save_every_steps == 0:
-                        save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=False,
-                                        step_in_epoch=batch_in_epoch, epoch_done=False)
+                        _save_ckpt(keep_epoch=False, step_in_epoch=batch_in_epoch, epoch_done=False)
                 if hit_step_limit:                              # step budget reached mid-epoch
                     break                                       # leave the epoch early; flush, val and checkpoint run below
             _flush_train_window()                               # flush any tail steps so metrics never drop or cross epochs
             _run_validation()                                   # average validation loss parts
             epoch_done = batch_in_epoch >= steps_per_epoch      # False when train.steps stopped mid-epoch
             keep = epoch_done and t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
-            save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep,
-                            step_in_epoch=(0 if epoch_done else batch_in_epoch), epoch_done=epoch_done)
+            _save_ckpt(keep_epoch=keep, step_in_epoch=(0 if epoch_done else batch_in_epoch), epoch_done=epoch_done)
     finally:
         if writer is not None:
             writer.close()                                      # flush pending TensorBoard events even on early exit

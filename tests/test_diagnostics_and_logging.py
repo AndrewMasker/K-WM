@@ -92,6 +92,46 @@ def test_train_tensorboard_disable_and_invalid_log_every(fake_pusht, fake_dino, 
         train(bad)
 
 
+def test_train_console_output_groups_metrics_onto_readable_lines(fake_pusht, fake_dino, tmp_path, monkeypatch, capsys):
+    """_format_metric_lines and train() print grouped multi-line [train], [val], and [ckpt] console blocks."""
+    from kwm.train import _format_metric_lines, train
+
+    # Multi-group K-WM metrics split into aligned closed / rollout / diag rows; val_ prefix is stripped.
+    kwm_lines = _format_metric_lines({
+        "val_total_loss": 1.5, "val_L_rec_viz": 0.9, "val_L_prop": 0.2, "val_L_dyn": 0.1,
+        "val_L_roll_match": 0.3, "val_L_roll_rec_viz": 0.8, "val_d_dyn": 0.1, "val_delta_K_norm": 0.4,
+    }, strip_prefix="val_")
+    assert len(kwm_lines) == 3
+    assert kwm_lines[0].startswith("  closed:") and "L_rec_viz 0.9000" in kwm_lines[0]
+    assert kwm_lines[1].startswith("  rollout:") and "L_roll_match 0.3000" in kwm_lines[1]
+    assert kwm_lines[2].startswith("  diag:") and "delta_K_norm 0.4000" in kwm_lines[2]
+    assert all("val_" not in line and "total_loss" not in line for line in kwm_lines)
+
+    # Single-group models (e.g. DINO-WM) use one "losses:" label and wrap when exceeding max_per_line.
+    dino_lines = _format_metric_lines(
+        {"total_loss": 0.4, "z_loss": 0.4, "z_visual_loss": 0.3, "z_proprio_loss": 0.1, "grad_norm": 1.2},
+        max_per_line=2,
+    )
+    assert len(dino_lines) == 2
+    assert dino_lines[0].startswith("  losses:") and "z_visual_loss 0.3000" in dino_lines[0]
+    assert dino_lines[1].startswith("           ") and "z_proprio_loss 0.1000" in dino_lines[1]
+
+    # End-to-end train() emits structured startup lines, multi-line train/val blocks, and checkpoint confirmation.
+    run_dir = tmp_path / "console_run"
+    run_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    capsys.readouterr()                                              # clear any prior captured output
+    cfg = compose_cfg("train", ["experiment=kwm_patch_pusht", f"data.root={fake_pusht}", "train.steps=3",
+                                "train.batch_size=2", "train.num_workers=0", "train.val_batches=1",
+                                "train.log_every=2", "train.tensorboard=false", "train.device=cpu", *TINY_KWM_PATCH])
+    train(cfg)
+    out = capsys.readouterr().out
+    for marker in ("[train] run:", "[train] data:", "[train] plan:", "[train] device:",
+                   "[train] epoch 1 | step 1/3", "  total:", "  closed:", "  rollout:", "  diag:",
+                   "[val]   epoch 1 | step 3/3", "[ckpt]  saved checkpoints/last.pt"):
+        assert marker in out, f"missing {marker!r} in console output:\n{out}"
+
+
 # ----------------------------------------------------------- kwm/plot.py
 
 
