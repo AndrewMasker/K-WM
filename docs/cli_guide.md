@@ -211,8 +211,10 @@ uv run python -c "import pickle; ls=pickle.load(open('data/pusht_noise/train/seq
 ### Checkpoints and disk usage
 
 - **Run folders never overwrite each other:** every launch creates a new `runs/<name>/<YYYYMMDD_HHMMSS>/` directory.
-- **`checkpoints/last.pt` overwrites atomically:** written every `train.save_every_steps` steps and at each epoch / run exit. It holds trainable weights, optimizer states, and the mid-epoch resume cursor, so disk usage stays bounded.
-- **`checkpoints/epoch_N.pt` snapshots accumulate:** written as smaller weights-only files every `train.save_every` completed epochs (and on the final epoch of an epoch-budgeted run). Pass `train.save_every=0` to keep only `last.pt`, or `train.save_every=1` to also snapshot every completed epoch during a short `train.steps=` run.
+- **`checkpoints/last.pt` overwrites atomically:** written every `train.save_every_steps` steps and at each epoch / run exit. It holds trainable weights, optimizer states, the mid-epoch resume cursor, and `best_val_loss`.
+- **`checkpoints/best.pt` keeps your lowest validation loss:** updated atomically (weights-only) whenever a validation check beats the lowest `val_total_loss` seen so far (preserved across `train.resume`), so late instability or a crash never loses your best weights. Evaluate it with `checkpoint=best.pt`.
+- **`checkpoints/step_N.pt` snapshots accumulate periodically:** written as weights-only files every `train.keep_every_steps` steps (`train.keep_every_steps=0` disables them), giving you clean checkpoints along long mid-epoch runs without storing optimizer states.
+- **`checkpoints/epoch_N.pt` snapshots accumulate per epoch:** written as weights-only files every `train.save_every` completed epochs (and on the final epoch of an epoch-budgeted run). Pass `train.save_every=0` to disable them, or `train.save_every=1` to also snapshot every completed epoch.
 
 ### Managing GPU memory (12 GB desktop GPUs and smaller)
 
@@ -226,11 +228,11 @@ In `kwm_patch`, Stage 2 open-loop overshooting (`KWMBase._run_filter_losses` + `
 
 Check [`TrainSettings`](../kwm/config/schema.py) for all loop defaults; common overrides for long raw-video runs:
 
-- **CPU video decoding bottleneck:** check `nvidia-smi` during a smoke test. If GPU utilization sits well below ~80%, increase DataLoader workers with `train.num_workers=8` (match your available CPU cores).
-- **Intermediate epoch snapshots:** add `train.save_every=1` on a ~2-epoch `train.steps=150000` run if you want an `epoch_1.pt` checkpoint alongside the final `last.pt`.
-- **Validation frequency:** raise `train.val_every_steps=2500` or `5000` to spend less wall time on periodic validation (keeping fewer, coarser validation points), or keep it smaller for denser curves.
+- **DataLoader workers vs. host RAM:** the default `train.num_workers` keeps spawned-worker host RAM comfortable on 16 GB desktops (with `prefetch_factor=1` on train and main-process validation so validation never adds a RAM hump). Only bump to `train.num_workers=8` if `nvidia-smi` shows low GPU utilization *and* you have ample host RAM (32 GB+).
+- **Step and epoch snapshots:** adjust `train.keep_every_steps=10000` (or `25000` for fewer files, `0` to disable) and `train.save_every=1` to control how many intermediate `step_N.pt` / `epoch_N.pt` files are kept alongside `best.pt` and `last.pt`.
+- **Validation frequency:** raise `train.val_every_steps=2500` or `5000` to spend less wall time on periodic validation (keeping fewer, coarser validation points), or keep it smaller for denser curves and more frequent `best.pt` checks.
 - **Live monitoring:** watch `train/*` and `val/*` curves in real time with `uv run tensorboard --logdir runs/`, or render a summary PNG at any time with `uv run python -m kwm.plot runs/<name>/<time>`.
-- **Resuming after an interruption:** pass `train.resume=runs/<name>/<time>/checkpoints/last.pt` alongside the same `experiment=`, `seed=`, `train.steps=`, and memory flags (`model.loss.rollout_stride=...` / `train.batch_size=...`).
+- **Resuming after an interruption:** pass `train.resume=runs/<name>/<time>/checkpoints/last.pt` alongside the same `experiment=`, `seed=`, `train.steps=`, and memory flags (`model.loss.rollout_stride=...` / `train.batch_size=...`). Add `hydra.run.dir=runs/<name>/<time>` if you want TensorBoard and `metrics.jsonl` to append into the same run folder.
 
 ---
 
@@ -256,15 +258,15 @@ Expect a brief pause on step 1 for `torch.compile` warmup (and the first-time DI
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run python -m kwm.train \
   experiment=kwm_patch_pusht seed=0 train.steps=150000 \
   model.loss.rollout_stride=2 \
-  train.num_workers=8 train.save_every=1 train.val_every_steps=2500
+  train.save_every=1 train.val_every_steps=2500
 
 # DINO-WM baseline trained from scratch for the same 150k steps (or skip and evaluate checkpoints/pusht/model_latest.pth):
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run python -m kwm.train \
   experiment=dino_wm_pusht seed=0 train.steps=150000 \
-  train.num_workers=8 train.save_every=1 train.val_every_steps=2500
+  train.save_every=1 train.val_every_steps=2500
 ```
 
-*(If you want `model.loss.rollout_stride=1` on `kwm_patch`, replace `model.loss.rollout_stride=2` with `train.batch_size=16`.)*
+*(If you want `model.loss.rollout_stride=1` on `kwm_patch`, replace `model.loss.rollout_stride=2` with `train.batch_size=16`. To evaluate the best validation checkpoint instead of `last.pt` in Steps 4–6, pass `checkpoint=best.pt`.)*
 
 ### Step 3 — Inspect training curves
 

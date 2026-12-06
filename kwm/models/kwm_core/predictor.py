@@ -63,18 +63,18 @@ class Predictor(nn.Module):
 
     def __init__(self , * , d_K: int , n_A: int , d_a: int , depth: int , n_heads: int ,
                  norm: str , hidden_ratio: float = 4.0 , dropout: float = 0.0 ,
-                 noise_scale: float = 0.0):
+                 noise_scale: float = 0.0 , qk_norm: bool = True):
         """Build the action embedding, transformer, zero-init projection and K norm (see the class docstring)."""
         super().__init__()
         self.d_K = d_K                                                                 # kept for deriving noise sigma from noise_scale and norm
         self.norm_name = norm                                                          # kept for deriving noise sigma from noise_scale and norm
-        self.noise_scale = noise_scale                                                 # train-time noise-to-signal ratio before K_norm (0 disables)
+        self.noise_scale = noise_scale                                                 # train-time noise-to-signal ratio on normalized K_mean (0 disables)
         K_noise_sigma(noise_scale , norm , d_K)                                        # validate noise_scale, norm and d_K eagerly at construction
         self.n_A = n_A                                                                 # kept for splitting K back off after the transformer
 
         self.action_emb = Vec2TokensEmbedding(d_token=d_K , n_tokens=n_A , d_vec=d_a)  # (B , d_a) -> (B , n_A , d_K)
         self.transformer = Transformer(dim=d_K , depth=depth , n_heads=n_heads ,       # self-attention over [K , A]
-                                       hidden_ratio=hidden_ratio , dropout=dropout)
+                                       hidden_ratio=hidden_ratio , dropout=dropout , qk_norm=qk_norm)
 
         # Zero-initialized output head so delta_K = 0 at init ("nothing changes" by default).
         self.out_proj = nn.Linear(d_K , d_K)                                           # (B , n_K , d_K) -> (B , n_K , d_K)
@@ -99,8 +99,9 @@ class Predictor(nn.Module):
         x = self.transformer(x)                                      # (B , n_K + n_A , d_K): every token attends to every other
         delta_K , _ = x.split([K.shape[1] , self.n_A] , dim=1)       # keep the n_K knowledge rows, discard the n_A action rows
         delta_K = self.out_proj(delta_K)                             # (B , n_K , d_K): starts at 0 before training
-        out = K + delta_K                                            # pre-norm residual update in place
-        if self.training and self.sigma > 0:                         # train-time noisy channel before projecting onto K's manifold
-            noise = torch.randn(out.shape , device=out.device , dtype=out.dtype , generator=generator)
-            out = out + self.sigma * noise
-        return self.norm(out)                                        # project back onto K's normalized manifold
+        # Normalize BEFORE adding noise so radial inflation of delta_K cannot shrink effective sigma.
+        K_mean = self.norm(K + delta_K)                              # on-manifold noiseless prediction
+        if self.training and self.sigma > 0:                         # train-time noisy channel on normalized K_mean
+            noise = torch.randn(K_mean.shape , device=K_mean.device , dtype=K_mean.dtype , generator=generator)
+            return self.norm(K_mean + self.sigma * noise)            # re-project back onto K's normalized manifold
+        return K_mean

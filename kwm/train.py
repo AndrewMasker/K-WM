@@ -44,7 +44,8 @@ from kwm.data.datasets import build_datasets
 from kwm.perf import apply_perf, format_perf, resolve_perf
 from kwm.progress import fmt_rate, fmt_time, log
 from kwm.registry import build_model
-from kwm.runs import CheckpointState, load_checkpoint, log_metrics, output_dir, save_checkpoint, save_config
+from kwm.runs import (CheckpointState, load_checkpoint, log_metrics, output_dir,
+                      save_best_checkpoint, save_checkpoint, save_config)
 
 register_schemas()          # must happen before @hydra.main composes the config
 
@@ -362,21 +363,18 @@ def train(cfg: DictConfig) -> dict[str, float]:
     val_windows = fixed_val_subset(data["val"], cfg.seed, t.val_batches, t.batch_size)
     train_sampler = _EpochShuffleSampler(len(data["train"]), cfg.seed, t.batch_size)
     worker_init = _make_worker_init_fn(cfg.seed) if t.num_workers > 0 else None
-    # Spawn avoids Linux fork()-after-threads deadlocks when workers start after CUDA,
-    # TensorBoard SummaryWriter, or the train loader's pin_memory_thread are already active
-    # (notably when mid-epoch validation opens loaders["val"] for the first time).
+    # Spawn avoids Linux fork()-after-threads deadlocks when workers start after CUDA or
+    # TensorBoard SummaryWriter threads are active; prefetch_factor=1 halves queued raw-video
+    # batches in host/pinned RAM. Validation runs in the main process (num_workers=0) so periodic
+    # checks never spawn extra PyTorch processes or create host-RAM humps mid-run.
     mp_ctx = mp.get_context("spawn") if t.num_workers > 0 else None
-    # Validation scores a small fixed subset periodically: cap workers and skip a second pin_memory_thread.
-    val_workers = min(t.num_workers, 2)
     loaders = {
         "train": DataLoader(data["train"], batch_size=t.batch_size, sampler=train_sampler,
                             num_workers=t.num_workers, drop_last=True, pin_memory=device.type == "cuda",
                             persistent_workers=(t.num_workers > 0), worker_init_fn=worker_init,
-                            multiprocessing_context=mp_ctx),
+                            multiprocessing_context=mp_ctx, prefetch_factor=(1 if t.num_workers > 0 else None)),
         "val": DataLoader(val_windows, batch_size=t.batch_size, shuffle=False,
-                          num_workers=val_workers, drop_last=False, pin_memory=False,
-                          persistent_workers=(val_workers > 0), worker_init_fn=worker_init if val_workers > 0 else None,
-                          multiprocessing_context=mp_ctx if val_workers > 0 else None),
+                          num_workers=0, drop_last=False, pin_memory=False),
     }
     total_steps = t.steps if t.steps is not None else max(t.epochs * steps_per_epoch, 1)
     writer = None
@@ -386,6 +384,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
         writer = SummaryWriter(log_dir=str(run_dir / "tb"))     # live curves: `uv run tensorboard --logdir runs/`
     val_plan = f"{t.val_every_steps:,}" if t.val_every_steps > 0 else "epoch"
     save_plan = f"{t.save_every_steps:,}" if t.save_every_steps > 0 else "epoch"
+    keep_plan = f", keep_every={t.keep_every_steps:,}" if t.keep_every_steps > 0 else ""
     budget = f"{total_steps:,} steps" if t.steps is not None else f"{t.epochs:,} epochs ({total_steps:,} steps)"
     log(f"[train] run:     {run_dir}")
     if t.resume is not None:                                    # show the exact checkpoint and step being resumed
@@ -393,7 +392,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
     log(f"[train] data:    {len(data['train']):,} train windows ({steps_per_epoch:,} steps/epoch) | "
         f"{len(data['val']):,} val windows ({len(val_windows):,} scored/check)")
     log(f"[train] plan:    {budget} (batch_size={t.batch_size}, log_every={t.log_every:,}, "
-        f"val_every={val_plan}, save_every={save_plan})")
+        f"val_every={val_plan}, save_every={save_plan}{keep_plan})")
     log(f"[train] device:  {device} | {format_perf(perf, include_train=True)}")
 
     last: dict[str, float] = {}                                 # latest logged metrics
@@ -402,6 +401,7 @@ def train(cfg: DictConfig) -> dict[str, float]:
     # train.steps (or a step-budgeted run) overrides the epoch count: run until that many steps.
     epochs = t.epochs if t.steps is None else math.inf
     start_step = step                                           # used to skip the first post-startup compile step in ETA
+    best_val_loss: float | None = ckpt.best_val_loss            # preserved across resume so best.pt is never clobbered by worse val
     run_t0 = time.monotonic()                                   # wall-clock start of the training loop
     rate_t0: float | None = None                                # start of the current post-warmup rate window
     rate_step = start_step                                      # step count at rate_t0
@@ -452,13 +452,11 @@ def train(cfg: DictConfig) -> dict[str, float]:
             log(line)
 
     def _run_validation() -> dict[str, float]:
-        """Score validation windows, log val_* scalars, and print a readable validation block."""
-        nonlocal rate_t0
+        """Score validation windows, log val_* scalars, save best.pt on improvement, and print a validation block."""
+        nonlocal rate_t0, best_val_loss
         val_t0 = time.monotonic()
         val = evaluate(model, loaders["val"], device, amp, t.val_batches, seed=val_seed)
         val_dt = time.monotonic() - val_t0
-        if rate_t0 is not None:                                 # keep validation time out of the training step rate
-            rate_t0 += val_dt
         log_metrics(run_dir, {"epoch": epoch, "step": step, **val})
         if writer is not None:
             for k, v in val.items():
@@ -473,19 +471,33 @@ def train(cfg: DictConfig) -> dict[str, float]:
         log(" | ".join(header))
         for line in _format_metric_lines(val, strip_prefix="val_"):
             log(line)
+
+        val_loss = val.get("val_total_loss")
+        if val_loss is not None and math.isfinite(val_loss) and (best_val_loss is None or val_loss < best_val_loss):
+            best_val_loss = float(val_loss)
+            save_best_checkpoint(run_dir, model, epoch, step, best_val_loss)
+            log(f"[ckpt]  saved checkpoints/best.pt (epoch {epoch}, step {step:,}, val_loss {best_val_loss:.4f})")
+
+        if rate_t0 is not None:                                 # keep validation + best.pt I/O out of the training step rate
+            rate_t0 += time.monotonic() - val_t0
         last.update(val)
         return val
 
-    def _save_ckpt(*, keep_epoch: bool, step_in_epoch: int, epoch_done: bool) -> None:
-        """Write last.pt (and optionally epoch_N.pt) and print a one-line confirmation."""
+    def _save_ckpt(*, keep_epoch: bool, keep_step: bool, step_in_epoch: int, epoch_done: bool) -> None:
+        """Write last.pt (and optional epoch_N.pt / step_N.pt) and print a one-line confirmation."""
         nonlocal rate_t0
         save_t0 = time.monotonic()
         save_checkpoint(run_dir, model, optimizers, epoch, step, keep_epoch=keep_epoch,
-                        step_in_epoch=step_in_epoch, epoch_done=epoch_done)
+                        step_in_epoch=step_in_epoch, epoch_done=epoch_done, keep_step=keep_step,
+                        best_val_loss=best_val_loss)
         if rate_t0 is not None:                                 # keep disk I/O out of the training step rate
             rate_t0 += time.monotonic() - save_t0
-        saved = f"checkpoints/last.pt + epoch_{epoch}.pt" if keep_epoch else "checkpoints/last.pt"
-        log(f"[ckpt]  saved {saved} (epoch {epoch}, step {step:,})")
+        saved = ["checkpoints/last.pt"]
+        if keep_epoch:
+            saved.append(f"epoch_{epoch}.pt")
+        if keep_step:
+            saved.append(f"step_{step}.pt")
+        log(f"[ckpt]  saved {' + '.join(saved)} (epoch {epoch}, step {step:,})")
 
     try:
         # One pass (or resumed remainder) over the training windows per iteration.
@@ -536,15 +548,19 @@ def train(cfg: DictConfig) -> dict[str, float]:
                     if t.val_every_steps > 0 and step % t.val_every_steps == 0:
                         _run_validation()
                         model.train()                           # restore train mode after evaluate()
-                    if t.save_every_steps > 0 and step % t.save_every_steps == 0:
-                        _save_ckpt(keep_epoch=False, step_in_epoch=batch_in_epoch, epoch_done=False)
+                    save_last = t.save_every_steps > 0 and step % t.save_every_steps == 0
+                    keep_step = t.keep_every_steps > 0 and step % t.keep_every_steps == 0
+                    if save_last or keep_step:
+                        _save_ckpt(keep_epoch=False, keep_step=keep_step, step_in_epoch=batch_in_epoch, epoch_done=False)
                 if hit_step_limit:                              # step budget reached mid-epoch
                     break                                       # leave the epoch early; flush, val and checkpoint run below
             _flush_train_window()                               # flush any tail steps so metrics never drop or cross epochs
             _run_validation()                                   # average validation loss parts
             epoch_done = batch_in_epoch >= steps_per_epoch      # False when train.steps stopped mid-epoch
-            keep = epoch_done and t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
-            _save_ckpt(keep_epoch=keep, step_in_epoch=(0 if epoch_done else batch_in_epoch), epoch_done=epoch_done)
+            keep_epoch = epoch_done and t.save_every > 0 and (epoch % t.save_every == 0 or epoch == epochs)
+            keep_step = t.keep_every_steps > 0 and step % t.keep_every_steps == 0
+            _save_ckpt(keep_epoch=keep_epoch, keep_step=keep_step,
+                       step_in_epoch=(0 if epoch_done else batch_in_epoch), epoch_done=epoch_done)
     finally:
         if writer is not None:
             writer.close()                                      # flush pending TensorBoard events even on early exit

@@ -909,7 +909,8 @@ def test_mid_epoch_checkpoint_val_and_resume(fake_pusht, tmp_path, monkeypatch):
     """Mid-epoch save/val fire during long epochs, resume continues from step_in_epoch, and fused flag is preserved."""
     import json
 
-    from kwm.runs import load_checkpoint, save_checkpoint
+    from kwm.config.schema import TrainSettings
+    from kwm.runs import load_checkpoint, load_run, save_checkpoint
     from kwm.train import _EpochShuffleSampler, train
 
     # Sampler yields distinct permutations per epoch and slices cleanly from start_batch on mid-epoch resume.
@@ -934,13 +935,13 @@ def test_mid_epoch_checkpoint_val_and_resume(fake_pusht, tmp_path, monkeypatch):
     assert opt2.param_groups[0]["fused"] is False                  # kept current machine's fused setting
     assert state.epoch == 1 and state.step == 3 and state.step_in_epoch == 3 and state.epoch_done is False
 
-    # Train a cached K-WM-Patch run with mid-epoch val (every 4) and save (every 3), stopping at step 5 of 12.
+    # Train a cached K-WM-Patch run with mid-epoch val (every 4), last.pt (every 3), and step snapshots (every 4), stopping at step 5 of 12.
     build_cache(fake_pusht, tmp_path / "cache", DinoV2Encoder(backbone=FakeDino()))
     shared = [
         "experiment=kwm_patch_pusht", "seed=5", f"data.root={fake_pusht}", "data.use_cache=true",
         f"data.cache={tmp_path / 'cache'}", "model.load_encoder=false", "train.epochs=2",
         "train.batch_size=4", "train.num_workers=0", "train.val_batches=1", "train.log_every=2",
-        "train.save_every=1", "train.save_every_steps=3", "train.val_every_steps=4",
+        "train.save_every=1", "train.save_every_steps=3", "train.keep_every_steps=4", "train.val_every_steps=4",
         "train.tensorboard=false", "train.device=cpu", *TINY_KWM_PATCH,
     ]
     run1, run2 = tmp_path / "mid1", tmp_path / "mid2"
@@ -949,17 +950,35 @@ def test_mid_epoch_checkpoint_val_and_resume(fake_pusht, tmp_path, monkeypatch):
     train(compose_cfg("train", [*shared, "train.steps=5"]))
     ckpt1 = torch.load(run1 / "checkpoints" / "last.pt", weights_only=True)
     assert ckpt1["epoch"] == 1 and ckpt1["step"] == 5 and ckpt1["step_in_epoch"] == 5 and ckpt1["epoch_done"] is False
+    assert ckpt1["best_val_loss"] is not None and ckpt1["best_val_loss"] > 0
     assert not (run1 / "checkpoints" / "epoch_1.pt").exists()      # periodic epoch snapshot waits for epoch completion
+    assert (run1 / "checkpoints" / "best.pt").exists()             # weights-only best validation checkpoint written
+    assert (run1 / "checkpoints" / "step_4.pt").exists()           # periodic step snapshot at step 4 (keep_every_steps=4)
+    best1 = torch.load(run1 / "checkpoints" / "best.pt", weights_only=True)
+    assert "optimizers" not in best1 and best1["val_total_loss"] == pytest.approx(ckpt1["best_val_loss"])
+    step4 = torch.load(run1 / "checkpoints" / "step_4.pt", weights_only=True)
+    assert "optimizers" not in step4 and step4["step"] == 4
     recs1 = [json.loads(line) for line in (run1 / "metrics.jsonl").read_text().splitlines()]
     val_steps1 = [r["step"] for r in recs1 if "val_total_loss" in r]
     assert 4 in val_steps1 and 5 in val_steps1                     # mid-epoch val at step 4 + exit val at step 5
 
-    # Resuming from mid-epoch last.pt finishes epoch 1 at step 12 (7 remaining batches, no duplicate epoch 1 start).
+    # Both best.pt and step_4.pt reload cleanly through load_run.
+    _, loaded_best = load_run(run1, checkpoint="best.pt")
+    _, loaded_step = load_run(run1, checkpoint="step_4.pt")
+    assert loaded_best is not None and loaded_step is not None
+
+    # Resuming from mid-epoch last.pt finishes epoch 1 at step 12 (7 remaining batches, no duplicate epoch 1 start),
+    # writes step_8.pt + step_12.pt + epoch_1.pt, and carries best_val_loss forward.
     monkeypatch.chdir(run2)
     train(compose_cfg("train", [*shared, "train.steps=12", f"train.resume={run1 / 'checkpoints' / 'last.pt'}"]))
     ckpt2 = torch.load(run2 / "checkpoints" / "last.pt", weights_only=True)
     assert ckpt2["epoch"] == 1 and ckpt2["step"] == 12 and ckpt2["epoch_done"] is True
+    assert ckpt2["best_val_loss"] <= ckpt1["best_val_loss"]        # best_val_loss never regresses across resume
     assert (run2 / "checkpoints" / "epoch_1.pt").exists()          # written once epoch 1 actually completes
+    assert (run2 / "checkpoints" / "step_8.pt").exists() and (run2 / "checkpoints" / "step_12.pt").exists()
+
+    with pytest.raises(ValueError, match="keep_every_steps"):
+        TrainSettings(keep_every_steps=-1)
 
 
 def test_eval_run_auto_encoder_inherited_name_and_cli_model_overrides(fake_pusht, fake_dino, tmp_path, monkeypatch):

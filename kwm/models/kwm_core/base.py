@@ -141,6 +141,7 @@ class KWMBase(nn.Module):
             hidden_ratio = cfg.predictor.hidden_ratio ,
             dropout      = cfg.predictor.dropout ,
             noise_scale  = cfg.predictor.noise_scale ,
+            qk_norm      = cfg.qk_norm ,
         )
         # Corrector C: reads the observation and adds a residual correction to P's prediction K_hat.
         self.corrector = Corrector(
@@ -159,6 +160,7 @@ class KWMBase(nn.Module):
             hidden_ratio       = cfg.corrector.hidden_ratio ,
             dropout            = cfg.corrector.dropout ,
             noise_scale        = cfg.corrector.noise_scale ,
+            qk_norm            = cfg.qk_norm ,
         )
         # Standalone proprioception readout: shared across grounding variants so proprio is never a confound.
         self.proprio_readout = ProprioReadout(
@@ -169,6 +171,7 @@ class KWMBase(nn.Module):
             d_proprio    = cfg.proprio_dim ,
             hidden_ratio = cfg.proprio_readout.hidden_ratio ,
             dropout      = cfg.proprio_readout.dropout ,
+            qk_norm      = cfg.qk_norm ,
         )
 
     def configure_perf(self, perf: Any) -> None:

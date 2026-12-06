@@ -60,7 +60,7 @@ class Decoder(nn.Module):
     """
 
     def __init__(self , * , d_dec: int , depth: int , n_heads: int , d_K: int , n_patches: int , d_pos: int ,
-                 d_viz: int , hidden_ratio: float = 4.0 , dropout: float = 0.0):
+                 d_viz: int , hidden_ratio: float = 4.0 , dropout: float = 0.0 , qk_norm: bool = True):
         """Build the patch query embeddings, cross-attention transformer and visual head."""
         super().__init__()
         self.n_patches = n_patches                                                                 # full visual grid size (used when patch_idx is None)
@@ -70,7 +70,7 @@ class Decoder(nn.Module):
 
         # Cross-attention stack: queries of width d_dec attend over K of width d_K (no self-attention among queries).
         self.transformer = Transformer(dim=d_dec , depth=depth , n_heads=n_heads ,
-                                       d_x_kv=d_K , hidden_ratio=hidden_ratio , dropout=dropout)
+                                       d_x_kv=d_K , hidden_ratio=hidden_ratio , dropout=dropout , qk_norm=qk_norm)
 
         # Linear projection into the frozen visual encoder's feature space.
         self.visual_head = nn.Linear(d_dec , d_viz)                                                # (B , n_vis , d_dec) -> (B , n_vis , d_viz)

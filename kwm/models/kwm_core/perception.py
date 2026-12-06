@@ -72,7 +72,8 @@ class PerceptionReadout(nn.Module):
     """
 
     def __init__(self , * , d_obs: int , n_glob: int , d_K: int , n_heads: int ,
-                 n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int , norm: str):
+                 n_patches: int , d_pos: int , d_viz: int , n_proprio: int , d_proprio: int , norm: str ,
+                 qk_norm: bool = True):
         """Build both embeddings, the cross-attention and the global queries (see the class docstring for the arguments)."""
         super().__init__()
         if n_glob < 0:                                                                                          # 0 is allowed (no global queries), negatives are not
@@ -84,7 +85,7 @@ class PerceptionReadout(nn.Module):
 
         # Queries of width d_K attend over keys and values of width d_obs, and
         # the output comes back at width d_K, one row per query.
-        self.attention = MultiHeadAttention(d_x_q=d_K , d_x_kv=d_obs , dim=d_K , n_heads=n_heads)
+        self.attention = MultiHeadAttention(d_x_q=d_K , d_x_kv=d_obs , dim=d_K , n_heads=n_heads , qk_norm=qk_norm)
         self.z_norm = make_K_norm(name=norm , d_K=d_K)
 
         self.x_q_glob = nn.Parameter(torch.randn(1 , n_glob , d_K) * .02)  # (1 , n_glob , d_K): small random start, learned
