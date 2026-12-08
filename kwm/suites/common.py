@@ -406,10 +406,10 @@ class PlanReporter:
 
 
 def out_stem(cfg) -> Path:
-    """results/<name>_<suite>_<time>: the results JSON is this plus .json, and suites put their other files in this folder.
+    """results/<name>_<suite>_<time>/: folder holding ``results.json``, ``config.yaml``, and any suite files.
 
     kwm/eval.py sets ``cfg.out_stem`` before running the suite so both agree;
-    a suite called some other way gets a fresh stem here.
+    a suite called some other way gets a fresh folder path here.
     """
     if cfg.get("out_stem"):
         return Path(cfg.out_stem)

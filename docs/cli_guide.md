@@ -49,7 +49,7 @@ uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> checkpoint=epoch_50.pt
 Three useful rules when `run=` is set:
 
 - **Encoder auto-enabled for simulator suites:** `suite=plan` and `suite=viz` encode live simulator frames, so `kwm.eval` automatically turns `model.load_encoder=true` on cache-trained runs (whose saved config had `model.load_encoder=false`) unless you explicitly pass `model.load_encoder=...`. `suite=diagnostics` keeps the saved setting so cached runs still skip loading DINOv2.
-- **Output naming:** `kwm.eval` inherits `name` from the run's saved `config.yaml` (so results land at `results/<run_name>_<suite>_<time>.json`) unless you pass `name=...` explicitly.
+- **Output naming:** `kwm.eval` inherits `name` from the run's saved `config.yaml` (so outputs land in `results/<run_name>_<suite>_<time>/` with `results.json` and the resolved `config.yaml` alongside any suite plots/videos/episodes) unless you pass `name=...` explicitly.
 - **Model overrides, no group swaps:** single `model.*` and `data.*` overrides (such as `model.decoder.n_plan_patches=64`) are validated against the run's saved model schema and applied on top of its config. Passing `model=kwm_patch` or `data=...` alongside `run=` raises an error because the run's `config.yaml` owns the group choice.
 
 ### Evaluate without `run=` (released checkpoint or random weights)
@@ -304,9 +304,9 @@ Add `suite.visualize=false` to skip per-goal `.mp4`/`.png` rendering during larg
 ### Step 6 — Inspect qualitative rollouts and compare JSON results
 
 ```bash
-# Side-by-side summary table from every saved plan JSON under results/:
+# Side-by-side summary table from every saved plan results.json under results/:
 uv run python -c 'import glob, json
-for p in sorted(glob.glob("results/*_plan_*.json")):
+for p in sorted(glob.glob("results/*_plan_*/results.json")):
     d = json.load(open(p))
     ol, mpc = d.get("open_loop", {}), d.get("mpc", {})
     nan = float("nan")

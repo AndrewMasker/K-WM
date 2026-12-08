@@ -446,7 +446,9 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
     assert 0.0 <= ca["pusher_pos"]["attn_entropy_normalized"] <= 1.0 + 1e-6
     assert 0.0 <= ca["pusher_block_attn_overlap"] <= 1.0 + 1e-6
 
-    # All four diagnostic PNGs must exist and decode as valid images.
+    # All four diagnostic PNGs must exist and decode as valid images, alongside results.json and config.yaml.
+    out_dir = Path(res["artifacts_dir"])
+    assert (out_dir / "results.json").is_file() and (out_dir / "config.yaml").is_file()
     for key in ("closed_loop", "open_loop", "collapse_and_probes", "patch_error_map"):
         p = Path(res["plots"][key])
         assert p.exists()

@@ -32,9 +32,9 @@ videos, matching how the model was configured):
    specialization.
 
 When ``suite.visualize=true``, four PNG figures are written into
-``results/<name>_diagnostics_<time>/`` beside the results JSON:
-``closed_loop.png``, ``open_loop.png``, ``collapse_and_probes.png``, and
-``patch_error_map.png``.
+``results/<name>_diagnostics_<time>/`` alongside ``results.json`` and
+``config.yaml``: ``closed_loop.png``, ``open_loop.png``,
+``collapse_and_probes.png``, and ``patch_error_map.png``.
 """
 
 from __future__ import annotations

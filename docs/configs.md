@@ -108,7 +108,7 @@ name: dino_wm_pusht
 
 Two things often surprise newcomers here:
 
-1. **`name: dino_wm_pusht` does not select the model or dataset.** It is just a label string used to name the output folder (`runs/dino_wm_pusht/<timestamp>/`) and eval results (`results/dino_wm_pusht_plan_<timestamp>.json`). The file is tiny because `train.yaml` and `eval.yaml` already pick `data: pusht_dinowm` and `model: dino_wm`, and every dataclass default already matches DINO-WM's Push-T settings.
+1. **`name: dino_wm_pusht` does not select the model or dataset.** It is just a label string used to name the output folder (`runs/dino_wm_pusht/<timestamp>/`) and eval results folder (`results/dino_wm_pusht_plan_<timestamp>/results.json`). The file is tiny because `train.yaml` and `eval.yaml` already pick `data: pusht_dinowm` and `model: dino_wm`, and every dataclass default already matches DINO-WM's Push-T settings.
 2. **`# @package _global_` targets the root of `cfg`.** Normally, a file inside `configs/experiment/` would be nested under `cfg.experiment`. The `# @package _global_` header tells Hydra to merge its keys into the **top level** of `cfg` instead—so `name: dino_wm_pusht` overwrites `cfg.name`.
 
 An experiment file is a **reusable preset**: a named set of overrides you can select with one flag (`experiment=...`) instead of typing them on every command line. It can swap whole groups, set any key in the composed config, and name the run. `dino_wm_pusht` needs none of that because DINO-WM is already the default everywhere, so it only sets the name. [`configs/experiment/kwm_patch_pusht.yaml`](../configs/experiment/kwm_patch_pusht.yaml) does the most important one, swapping the model group:

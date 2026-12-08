@@ -268,9 +268,11 @@ def test_train_then_eval_from_run_folder(fake_pusht, fake_dino, tmp_path, monkey
     assert tweaked.cfg.dropout == 0.2
     with pytest.raises(Exception, match="dpeth"):              # and are checked like any model setting
         load_run(tmp_path, overrides=["model.dpeth=4"])
-    (json_path,) = (tmp_path / "results").glob("*.json")      # a results file was written...
-    folder = Path(res["episodes_dir"])                        # ...beside a folder of the same name
-    assert folder == json_path.with_suffix("")
+    folder = Path(res["episodes_dir"])                        # results/<name>_plan_<time>/ holds JSON, config, episodes and media
+    (json_path,) = (tmp_path / "results").glob("*/results.json")
+    assert json_path == folder / "results.json"
+    saved_eval_cfg = OmegaConf.load(folder / "config.yaml")
+    assert saved_eval_cfg.model.name == "dino_wm" and saved_eval_cfg.suite.name == "plan"
     # One episode per goal and mode
     assert sorted(p.name for p in folder.glob("*.npz")) == [f"goal{i:02d}_{m}.npz" for i in (0, 1) for m in ("mpc", "open_loop")]
     check_saved_episode(folder / "goal01_mpc.npz", res["mpc"], 1, frameskip=5)
@@ -1008,8 +1010,10 @@ def test_eval_run_auto_encoder_inherited_name_and_cli_model_overrides(fake_pusht
     ])
     plan_res = evaluate(plan_cfg)
     assert plan_res["planner"]["name"] == "belief_cem"
-    jsons = list(plan_dir.glob("*.json"))
-    assert len(jsons) == 1 and jsons[0].name.startswith("kwm_patch_pusht_plan_")
+    jsons = list(plan_dir.glob("*/results.json"))
+    assert len(jsons) == 1 and jsons[0].parent.name.startswith("kwm_patch_pusht_plan_")
+    plan_saved = OmegaConf.load(jsons[0].with_name("config.yaml"))
+    assert plan_saved.model.name == "kwm_patch" and plan_saved.model.load_encoder is True
 
     # Explicit name= override is respected.
     custom_dir = tmp_path / "plan_custom"
@@ -1018,7 +1022,7 @@ def test_eval_run_auto_encoder_inherited_name_and_cli_model_overrides(fake_pusht
         "suite.modes=[open_loop]", "suite.visualize=false", f"results_dir={custom_dir}", "device=cpu", *TINY_CEM,
     ])
     evaluate(custom_cfg, name_overridden=True)
-    assert any(p.name.startswith("custom_label_plan_") for p in custom_dir.glob("*.json"))
+    assert any(p.parent.name.startswith("custom_label_plan_") for p in custom_dir.glob("*/results.json"))
 
     # 2. suite=diagnostics keeps load_encoder=false on the cached run and inherits the run name.
     diag_dir = tmp_path / "diag_auto"
@@ -1028,7 +1032,9 @@ def test_eval_run_auto_encoder_inherited_name_and_cli_model_overrides(fake_pusht
         f"results_dir={diag_dir}", "device=cpu",
     ])
     evaluate(diag_cfg)
-    assert any(p.name.startswith("kwm_patch_pusht_diagnostics_") for p in diag_dir.glob("*.json"))
+    (diag_json,) = diag_dir.glob("*/results.json")
+    assert diag_json.parent.name.startswith("kwm_patch_pusht_diagnostics_")
+    assert OmegaConf.load(diag_json.with_name("config.yaml")).model.load_encoder is False
 
     # 3. Subprocess CLI accepts kwm_patch-specific model.* overrides with run= (no KeyError against DinoWMConfig).
     cli_dir = tmp_path / "cli_diag"
@@ -1039,6 +1045,8 @@ def test_eval_run_auto_encoder_inherited_name_and_cli_model_overrides(fake_pusht
         "model.decoder.n_plan_patches=16", f"results_dir={cli_dir}", "device=cpu",
     ], cwd=ROOT, capture_output=True, text=True, check=False)
     assert ok.returncode == 0, ok.stderr
+    (cli_json,) = cli_dir.glob("*/results.json")
+    assert OmegaConf.load(cli_json.with_name("config.yaml")).model.decoder.n_plan_patches == 16
 
     # Subprocess CLI still rejects typos under model.* and still rejects explicit model= group swaps with run=.
     typo = subprocess.run([
