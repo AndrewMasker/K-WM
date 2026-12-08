@@ -1,8 +1,9 @@
 """Saved Push-T episodes: one small .npz per goal and planning mode, enough to rebuild the episode.
 
-The plan and viz suites write them into a folder next to the results JSON::
+The plan and viz suites write them into the eval run's results folder alongside ``results.json`` and ``config.yaml``::
 
-    results/dino_wm_pusht_plan_20261129_150000.json
+    results/dino_wm_pusht_plan_20261129_150000/results.json
+    results/dino_wm_pusht_plan_20261129_150000/config.yaml
     results/dino_wm_pusht_plan_20261129_150000/goal07_open_loop.npz
     results/dino_wm_pusht_plan_20261129_150000/goal07_mpc.npz
 

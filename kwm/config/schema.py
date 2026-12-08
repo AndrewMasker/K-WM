@@ -119,8 +119,8 @@ class EvalSchema:
     seed: int = 0                                                      # passed to seed_everything
     run: Optional[str] = None                                          # a run folder from kwm.train; its saved model and data configs are used
     checkpoint: str = "last.pt"                                        # which file in <run>/checkpoints/ to load
-    results_dir: str = "results"                                       # where the results JSON goes
-    out_stem: Optional[str] = None                                     # set by kwm.eval: results/<name>_<suite>_<time>, the JSON and the suite's folder
+    results_dir: str = "results"                                       # parent folder holding one subfolder per eval run
+    out_stem: Optional[str] = None                                     # set by kwm.eval: results/<name>_<suite>_<time>/ (results.json, config.yaml, suite files)
     device: str = "auto"                                               # cuda if available
     perf: EvalPerfSettings = field(default_factory=EvalPerfSettings)   # hardware, kernel and planning batching speedups
     data: Any = None                                                   # replaced by the run's data config when run= is given

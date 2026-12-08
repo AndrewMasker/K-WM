@@ -71,7 +71,7 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     g = setup_goals(cfg, model, device, n=i + 1, keep=[i])
     model.eval()                                             # no dropout while planning
     goal = g.obs["visual"][0, -1]                            # (224, 224, 3) uint8: the goal image
-    out_dir = out_stem(cfg)                                  # results/<name>_viz_<time>/, beside the JSON
+    out_dir = out_stem(cfg)                                  # results/<name>_viz_<time>/ (holds results.json, config.yaml, media)
     out_dir.mkdir(parents=True, exist_ok=True)
     results: dict[str, Any] = {"goal_index": i, "seed": s.seed,
                                "planner": OmegaConf.to_container(cfg.planner, resolve=True),

@@ -53,7 +53,7 @@ configs/eval.yaml + dataclass schemas + CLI overrides    (Hydra composes cfg)
              using planner=dino_wm_cem or planner=belief_cem
           d. Execute plans in PushTEnv and score success and state distance
           e. Save .npz episodes (plus .mp4 video and .png summary for viz) to results/<stem>/
-     4. Write summary JSON to results/<stem>.json
+     4. Write results.json and resolved config.yaml to results/<stem>/
 ```
 
 ---
