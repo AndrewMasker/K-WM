@@ -384,6 +384,16 @@ def test_cross_attn_pose_probe_slot_specialization_permutation_invariance_and_he
     assert np.allclose(scat_perm["pusher_pred"], attn_scat["pusher_pred"], atol=1e-3)
     assert ol_perm["attn_probe_pusher_rmse_px"] == pytest.approx(ol_attn["attn_probe_pusher_rmse_px"], abs=1e-4)
 
+    # Outer inference_mode + bf16 autocast (as in kwm/eval.py) must be disabled inside probe fitting and predict().
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
+        attn_amp, scat_amp, ol_amp = _evaluate_cross_attn_probes(
+            tr_ep, va_ep, ol_pairs, n_heads=4, steps=200, seed=0, device=torch.device("cpu"),
+        )
+    assert attn_amp["pusher_pos"]["rmse_px"] == pytest.approx(attn_res["pusher_pos"]["rmse_px"], abs=1e-5)
+    assert attn_amp["block_pos"]["rmse_px"] == pytest.approx(attn_res["block_pos"]["rmse_px"], abs=1e-5)
+    assert np.allclose(scat_amp["pusher_pred"], attn_scat["pusher_pred"], atol=1e-5)
+    assert ol_amp["attn_probe_pusher_rmse_px"] == pytest.approx(ol_attn["attn_probe_pusher_rmse_px"], abs=1e-5)
+
 
 def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_path, monkeypatch):
     """suite=diagnostics runs end to end on a trained K-WM-Patch run, producing metrics and all 4 diagnostic PNGs."""

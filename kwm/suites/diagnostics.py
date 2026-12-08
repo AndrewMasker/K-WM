@@ -690,12 +690,14 @@ class _CrossAttnPoseProbe(nn.Module):
         """Predict unnormalized targets ``(N, 3, 2)`` and attention weights ``(N, 3, H, n_K)`` as float64/float32 numpy."""
         preds, attns = [], []
         K_t = torch.from_numpy(np.ascontiguousarray(K, dtype=np.float32))
-        for start in range(0, K_t.shape[0], batch_size):
-            xb = K_t[start : start + batch_size].to(device)
-            pb, ab = self.forward(xb)
-            pb = pb * self.y_std + self.y_mu                      # invert target standardization
-            preds.append(pb.cpu().numpy())
-            attns.append(ab.cpu().numpy())
+        # Disable any outer bf16 autocast (kwm/eval.py) so probe outputs stay fp32 and numpy-convertible on all devices.
+        with torch.autocast(device_type=device.type, enabled=False):
+            for start in range(0, K_t.shape[0], batch_size):
+                xb = K_t[start : start + batch_size].to(device)
+                pb, ab = self.forward(xb)
+                pb = pb * self.y_std + self.y_mu                  # invert target standardization
+                preds.append(pb.float().cpu().numpy())
+                attns.append(ab.float().cpu().numpy())
         return np.concatenate(preds, axis=0).astype(np.float64), np.concatenate(attns, axis=0)
 
 
@@ -709,7 +711,7 @@ def _fit_cross_attn_probes(
     K_train: np.ndarray, states_train: np.ndarray, n_heads: int, steps: int,
     seed: int, device: torch.device,
 ) -> _CrossAttnPoseProbe:
-    """Fit the three 1-layer cross-attention pose probes with AdamW + cosine decay."""
+    """Fit the three 1-layer cross-attention pose probes in fp32 with AdamW + cosine decay."""
     K_tr = np.ascontiguousarray(K_train, dtype=np.float32)        # (N, n_K, d_K)
     Y_tr = _pack_pose_targets(states_train)                       # (N, 3, 2)
     k_scale = max(float(np.sqrt(np.mean(K_tr.astype(np.float64) ** 2))), 1e-6)
@@ -717,8 +719,9 @@ def _fit_cross_attn_probes(
     y_std = np.maximum(Y_tr.std(axis=0), 1e-6)                    # (3, 2): never divide by zero on constant targets
     Y_norm = (Y_tr - y_mu) / y_std                                # standardized targets (N, 3, 2)
 
-    # Explicitly exit inference_mode before creating parameters/tensors so autograd works even if a caller entered inference_mode.
-    with torch.inference_mode(False), torch.enable_grad():
+    # Exit inference_mode and disable any outer bf16 autocast (kwm/eval.py) before creating parameters or running
+    # backward(): running probe autograd and AdamW inside CUDA bf16 autocast can destabilize the linear readout.
+    with torch.inference_mode(False), torch.enable_grad(), torch.autocast(device_type=device.type, enabled=False):
         gen = torch.Generator().manual_seed(derive_seed(seed, "probe_attn"))
         probe = _CrossAttnPoseProbe(K_tr.shape[-1], n_heads, k_scale, y_mu, y_std, gen).to(device)
         K_dev = torch.from_numpy(K_tr).to(device)
@@ -750,6 +753,7 @@ def _fit_cross_attn_probes(
             # Sum across the 3 independent targets (mean over batch and 2 coords) so each target gets full gradient scale.
             loss = ((pred - yb) ** 2).mean(dim=(0, 2)).sum()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(probe.parameters(), 1.0)
             opt.step()
     probe.eval()
     return probe
