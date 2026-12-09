@@ -10,13 +10,13 @@ The shared belief planner lives in [`kwm/planning/belief_cem.py`](../../kwm/plan
 4. **Refit** the Gaussian to the top elites (`topk`, unbiased `torch.std`); repeat for `opt_steps` iterations.
 5. **Act and filter (`plan_belief_mpc`).** Execute the first `n_taken_actions` chunks via `env.execute_steps(taken)` and step `predict` then `correct` across every executed chunk and its resulting observation before the next replan.
 
-## Cost per visual grounding variant
+## Cost per grounding variant
 
 Having the planner call `encode_goal(obs)` and `goal_cost(belief, goal, alpha)` lets one shared belief-based CEM planner evaluate every K-WM variant (and `DinoWM`) without branching on `model.name`:
 
 - **`kwm_patch`:** `encode_goal` encodes the goal frame with `DinoV2Encoder` + `visual_target` (plus normalized goal proprio) into `PatchGoal`. When `decoder.n_plan_patches` is `None` (default), all `n_patches` are kept for DINO-WM parity; setting `decoder.n_plan_patches` samples one shared 1D `patch_idx` subset. `goal_cost` decodes the terminal belief with `D(K_final, goal.patch_idx)` and computes visual MSE + `alpha` × `ProprioReadout(K_final)` MSE (skipping `ProprioReadout` when `alpha == 0`).
 - **`dino_wm`:** `encode_goal` returns `DinoWMGoal` (visual tokens + proprio embedding) and `goal_cost` computes the same terminal MSE as `objective_last`.
-- **`kwm_lp` (planned):** `encode_goal` runs the stateless target encoder **E** once to produce `e_g = E(O_g)` (plus optional goal proprio). `goal_cost` scores `||H(K_final) - e_g||_2` (plus optional `ProprioReadout` MSE), with no patch decoder call inside CEM.
+- **`kwm_lp` (planned):** `encode_goal` runs the stateless multimodal target encoder **E** once over the full goal observation (image + proprio) to produce `e_g = E(O_g)`. `goal_cost` scores `||H(K_final) - e_g||_2`, with no patch decoder or separate `ProprioReadout` call inside CEM.
 
 Known limits: a goal image also fixes the pusher's final position, and a terminal-only cost is myopic when Push-T requires going around the T first. Short horizons with replanning cover much of the second; a learned distance-to-goal head is the real fix.
 

@@ -13,8 +13,8 @@ uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
 
 From the real-loop belief on held-out episodes, roll **P** open-loop for H steps with the real actions and measure prediction error as a function of horizon `1..H`:
 
-- **Visual error:** `D(K_hat)` vs. `visual_target(O)` for `kwm_patch`, or `H(K_hat)` vs. `E(O)` for planned `kwm_lp`.
-- **Proprioception error:** `ProprioReadout(K_hat)` vs. real agent state (directly comparable across `kwm_patch` and `kwm_lp`).
+- **Observation grounding error:** `D(K_hat)` vs. `visual_target(O)` for `kwm_patch`, or `H(K_hat)` vs. `E(O)` for planned `kwm_lp`.
+- **Proprioception error (`kwm_patch`):** `ProprioReadout(K_hat)` vs. real agent state (for `kwm_lp`, which omits `ProprioReadout`, agent-state accuracy is compared via the stop-gradient pose probes below).
 - **Baselines on the same plot:** predicting the mean observation target, and predicting "nothing changes" (the last real observation).
 
 ## Collapse signals
