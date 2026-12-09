@@ -1,7 +1,7 @@
 # K-WM
 Latent belief world model.
 
-The agent's belief is a set of continuous knowledge tokens **K**. A prediction model **P** moves it forward from an action, and a correction model **C** (with perception readout **R**) writes what the observation changes as a priced residual into **P**'s prediction. On top of that shared filter core (`kwm_core`), we compare two observation grounding approaches: semi-generative **observation reconstruction** (frozen spatial patches + proprioception, `kwm_patch`, implemented) versus decoder-free learned **$L_p$** distribution-matched target embeddings over the full multimodal observation (`kwm_lp`, planned next).
+The agent's belief is a set of continuous knowledge tokens **K**. A prediction model **P** moves it forward from an action, and a correction model **C** (with perception readout **R**) writes what the observation changes as a priced residual into **P**'s prediction. On top of that shared filter core (`kwm_core`), we compare two JEPA grounding approaches: **frozen-target** grounding (predicting frozen spatial DINOv2 patches + proprioception, `kwm_patch`, implemented) versus **learned-target** grounding (jointly learning a stateless **$L_p$** distribution-matched target encoder over the full multimodal observation, `kwm_lp`, planned next).
 
 - Architecture: [docs/general_architecture.md](docs/general_architecture.md)
 - CLI guide: [docs/cli_guide.md](docs/cli_guide.md)
