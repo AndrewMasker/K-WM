@@ -104,9 +104,9 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 196
 | --- | --- | --- |
 | DINO-WM, released Push-T checkpoint | Their model, their planner config, our capped protocol | Does our harness reproduce 0.86 open-loop and about 0.90 MPC? |
 | DINO-WM, retrained by us | Same data, 3 seeds | Spread of the baseline (the paper itself shows 0.90 and 0.92) |
-| **K-WM-Patch (`kwm_patch`)** | Shared `kwm_core` filter + vision-only decoder D, matched search and cost | Main patch-grounded K-WM result |
-| **K-WM-Lp (`kwm_lp`)** | Exact same `kwm_core` filter, cached DINOv2 tokens, `ProprioReadout`, and optimizer + stateless RDMReg target encoder E and head H | How does $L_p$ distribution-matched grounding compare like-for-like against frozen patch decoding? |
-| `kwm_patch` vs. `kwm_lp`, `l_prop = 0` | Turn off shared `ProprioReadout` in both models | Pure vision-only grounding comparison without proprioception |
+| **K-WM-Patch (`kwm_patch`)** | Shared `kwm_core` filter + observation reconstruction (decoder D + `ProprioReadout`), matched search and cost | Main observation-reconstruction K-WM result |
+| **K-WM-Lp (`kwm_lp`)** | Exact same `kwm_core` filter, cached DINOv2 tokens + proprio inputs, and optimizer + stateless multimodal RDMReg target encoder E(**O**) and head H (no `ProprioReadout`, `l_prop = l_roll_prop = 0`) | How does decoder-free $L_p$ distribution-matched grounding compare against semi-generative observation reconstruction? |
+| `kwm_patch` (`l_prop = 0`) & `kwm_lp` (`l_prop > 0`) | Disable `ProprioReadout` in `kwm_patch`; add auxiliary `ProprioReadout` in `kwm_lp` | Isolates the effect of explicit proprioception reconstruction in both variants |
 | `kwm_patch`, no open-loop rollout loss | `loss.rollout_steps = 0` | Is Stage 2 open-loop supervision needed for planning? |
 | `kwm_patch`, 64-patch image-only cost | Subset visual cost without proprio | How much does the cheaper planning cost lose? |
 | `kwm_patch` / `kwm_lp`, `n_K = 16, 32, 64, 196` | State size; 196 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops? |

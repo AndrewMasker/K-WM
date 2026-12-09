@@ -4,40 +4,40 @@ Training runs on windows of `loss.window_len` frames (`train_window()`) through 
 
 ## Objective
 
-All K-WM variants share the core filter objective computed in `KWMBase._run_filter_losses` ([`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py), configured by `CoreLossConfig` in [`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)), and add their own visual grounding loss on top of the returned `FilterRollout`:
+All K-WM variants share the core filter objective computed in `KWMBase._run_filter_losses` ([`kwm/models/kwm_core/base.py`](../../kwm/models/kwm_core/base.py), configured by `CoreLossConfig` in [`kwm/models/kwm_core/config.py`](../../kwm/models/kwm_core/config.py)), and add their own observation grounding loss on top of the returned `FilterRollout`:
 
 $$
-\mathcal{L} = \mathcal{L}_{\mathrm{core}} + \mathcal{L}_{\mathrm{viz}}
+\mathcal{L} = \mathcal{L}_{\mathrm{core}} + \mathcal{L}_{\mathrm{ground}}
 $$
 
 ### Shared filter terms (`kwm_core`, `CoreLossConfig`)
 
 | Logged term | Weight key | Computed as | Trains |
 | --- | --- | --- | --- |
-| `L_prop` | `loss.l_prop` | MSE(`ProprioReadout(K_closed)`, `obs["proprio"]`) over K₀ .. K_{T-1} | `ProprioReadout`, **C**, **P** |
 | `L_dyn` | `loss.l_dyn` | `mean(max(tau, d(K_hat_closed, sg(K_rep))))` | **P** (against **C**'s noiseless corrected mean) |
 | `L_rep` | `loss.l_rep` | `mean(max(tau, d(sg(K_hat_closed), norm(sg(K_hat_closed) + delta_K))))` | **C** (skip detached from **P**) |
 | `L_var` | `loss.l_var` | `var_floor(K_closed) + var_floor(z_obs)` against `gamma_var` (0 if B < 2) | **P**, **C**, **R** |
 | `L_roll_match` | `loss.l_roll_match` | `mean(max(tau, d(K_open, sg(K_rep[target_index - 1]))))` | **P** only (starts detached) |
-| `L_roll_prop` | `loss.l_roll_prop` | MSE(`ProprioReadout(K_open)`, `obs_open["proprio"]`) | `ProprioReadout`, **P** |
 
 Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance before the `tau` floor), and `delta_K_norm` (mean per-token size of **C**'s pre-norm correction).
 
-### Visual grounding terms (`kwm_patch` vs. planned `kwm_lp`)
+### Observation grounding terms (`kwm_patch` vs. planned `kwm_lp`)
 
-- **Patch decoding (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig`):**
+- **Observation reconstruction (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig` + `ProprioReadout` in `kwm_core`):**
   - `L_rec_viz` (`loss.l_rec_viz`): MSE between vision-only **D**(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state.
   - `L_roll_rec_viz` (`loss.l_roll_rec_viz`): the same on `K_open` against `obs_open["visual"]` (0 when `rollout_steps == 0`).
+  - `L_prop` (`loss.l_prop`) & `L_roll_prop` (`loss.l_roll_prop`): MSE between `ProprioReadout(K_closed)` / `ProprioReadout(K_open)` and measured `obs["proprio"]` (currently computed inside `KWMBase._run_filter_losses` whenever `l_prop > 0` / `l_roll_prop > 0`).
 - **$L_p$ grounding (`kwm_lp`, planned next; see [lp_grounding.md](lp_grounding.md)):**
-  - `L_obs`: prediction distance between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs["visual"][:, 1:]`).
+  - Runs with `l_prop = l_roll_prop = 0` (no `ProprioReadout` reconstruction loss).
+  - `L_obs`: prediction distance between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs[:, 1:]`), where **E** consumes the full multimodal observation (both `obs["visual"]` and `obs["proprio"]`).
   - `L_roll_obs`: prediction distance between **H**(`K_open`) and matching **e** at each open-loop step.
   - `L_rdmreg`: RDMReg (sliced 2-Wasserstein matching to Rectified Laplace) per timestep across the batch on stateless **e**.
 
 ## Two-stage loop
 
-1. **Stage 1 (closed loop):** Encode the window, initialize **K**₀ via `init_belief_steps` applications of **C** on **O**₀, then alternate **P** and **C** for `T - 1` steps to produce `K_closed`, `K_hat_closed`, `z_obs`, and `delta_K`. Compute `L_prop`, `L_dyn`, `L_rep`, and `L_var`.
-2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, detach `K_closed[:, start_index]`, roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match` and `L_roll_prop`.
-3. **Visual grounding:** Subclass computes its visual terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached).
+1. **Stage 1 (closed loop):** Encode the window, initialize **K**₀ via `init_belief_steps` applications of **C** on **O**₀, then alternate **P** and **C** for `T - 1` steps to produce `K_closed`, `K_hat_closed`, `z_obs`, and `delta_K`. Compute `L_dyn`, `L_rep`, and `L_var` (plus `L_prop` when `l_prop > 0` in `kwm_patch`).
+2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, detach `K_closed[:, start_index]`, roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match` (plus `L_roll_prop` when `l_roll_prop > 0` in `kwm_patch`).
+3. **Observation grounding:** Subclass computes its grounding terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached).
 
 ## Optimization
 

@@ -1,6 +1,6 @@
 # `kwm/models/kwm_patch`
 
-Patch-decoding Knowledge-State World Model (**K-WM-Patch**): inherits the shared predict-correct filter (**P**, **C**, **R**, and standalone `ProprioReadout`) from [`kwm/models/kwm_core/`](../kwm_core/README.md) and grounds **K** visually with the vision-only patch decoder **D** against frozen encoder tokens **O**. See [`docs/method_overview.md`](../../../docs/method_overview.md).
+Patch-decoding Knowledge-State World Model (**K-WM-Patch**): inherits the shared predict-correct filter (**P**, **C**, **R**) and `ProprioReadout` from [`kwm/models/kwm_core/`](../kwm_core/README.md), and grounds **K** via observation reconstruction—decoding frozen visual encoder patch tokens with **D** alongside proprioception reconstruction from `ProprioReadout`. See [`docs/method_overview.md`](../../../docs/method_overview.md).
 
 ## Contents
 

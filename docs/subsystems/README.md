@@ -8,9 +8,9 @@ One doc per subsystem of the K world model. The [method overview](../method_over
 | [prediction_model.md](prediction_model.md) | **P** | Predicts **K̂**ₜ₊₁ from **K**ₜ and an action chunk (`kwm_core/predictor.py`); what planning searches over |
 | [correction_model.md](correction_model.md) | **C** | Writes a priced residual correction into **K̂**ₜ₊₁ from the observation (`kwm_core/corrector.py`) |
 | [perception.md](perception.md) | Encoders and **R** | Frozen encoder gives **O**; `PerceptionReadout` (**R**) turns **O** into per-token and global perception tokens |
-| [decoder.md](decoder.md) | **D** and readout heads | Shared `ProprioReadout` (`kwm_core/proprio.py`), vision-only patch decoder **D** (`kwm_patch/decoder.py`), and planned $L_p$ grounding (**E**, **H**) |
-| [lp_grounding.md](lp_grounding.md) | $L_p$ / RDMReg (`kwm_lp`) | How $L_p$ maximum-entropy priors, Rectified Laplace targets, Cramér-Wold slicing, 1D 2-Wasserstein RDMReg, and stateless **E** work |
-| [training.md](training.md) | Losses and loop | Shared filter objective (`KWMBase._run_filter_losses`), visual grounding losses (`kwm_patch` vs. planned `kwm_lp`), and training loop |
+| [decoder.md](decoder.md) | **D** and readout heads | `ProprioReadout` (`kwm_core/proprio.py`, used by `kwm_patch`), vision-only patch decoder **D** (`kwm_patch/decoder.py`), and planned decoder-free $L_p$ grounding (**E**, **H**) |
+| [lp_grounding.md](lp_grounding.md) | $L_p$ / RDMReg (`kwm_lp`) | How $L_p$ maximum-entropy priors, Rectified Laplace targets, Cramér-Wold slicing, 1D 2-Wasserstein RDMReg, and stateless multimodal **E** work |
+| [training.md](training.md) | Losses and loop | Shared filter objective (`KWMBase._run_filter_losses`), observation grounding losses (`kwm_patch` vs. planned `kwm_lp`), and training loop |
 | [planning.md](planning.md) | Planner | CEM over action chunks, run as receding-horizon MPC |
 | [diagnostics.md](diagnostics.md) | Diagnostics | Rollout error against horizon, collapse signals, correction health, and pose probes |
 | [dino_wm_baseline.md](dino_wm_baseline.md) | DINO-WM baseline | The port of DINO-WM behind the same interface: its state, predictor, loss, planner and released checkpoint |
@@ -23,10 +23,9 @@ The DINO-WM comparison is proposed in [../experiments/dino_wm_comparison.md](../
 Kₜ ──┐
 aₜ ──┼─► P ──► K̂ₜ₊₁ ──► R(K̂, Oₜ₊₁) ──► Zₜ₊₁ ──► C head ──► Kₜ₊₁ = norm(K̂ₜ₊₁ + Δₜ₊₁)
 Oₜ₊₁ ──────────┘                                             │
-                                                             ├─► ProprioReadout ──► L_prop (shared)
-                                                             └─► Visual grounding:
-                                                                 kwm_patch: D(Kₜ₊₁) vs Oₜ₊₁ (L_rec_viz)
-                                                                 kwm_lp:    H(K̂ₜ₊₁) vs E(Oₜ₊₁) + RDMReg
+                                                             └─► Observation grounding:
+                                                                 kwm_patch: D(Kₜ₊₁) + ProprioReadout(Kₜ₊₁) vs Oₜ₊₁ (L_rec_viz, L_prop)
+                                                                 kwm_lp:    H(K̂ₜ₊₁) vs E(Oₜ₊₁) + RDMReg (no ProprioReadout)
 Distance d(K̂ₜ₊₁, Kₜ₊₁) with opposite stop-gradients: L_dyn trains P, L_rep prices C
 ```
 
