@@ -23,13 +23,13 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 
 ### Observation grounding terms (`kwm_patch` vs. planned `kwm_lp`)
 
-- **Observation reconstruction (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig` + `ProprioReadout` in `kwm_core`):**
-  - `L_rec_viz` (`loss.l_rec_viz`): MSE between vision-only **D**(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state.
+- **Frozen-target grounding via multimodal decoder D (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig` + `ProprioReadout` in `kwm_core`):**
+  - `L_rec_viz` (`loss.l_rec_viz`): MSE between the visual head **D**\_vis(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state.
   - `L_roll_rec_viz` (`loss.l_roll_rec_viz`): the same on `K_open` against `obs_open["visual"]` (0 when `rollout_steps == 0`).
-  - `L_prop` (`loss.l_prop`) & `L_roll_prop` (`loss.l_roll_prop`): MSE between `ProprioReadout(K_closed)` / `ProprioReadout(K_open)` and measured `obs["proprio"]` (currently computed inside `KWMBase._run_filter_losses` whenever `l_prop > 0` / `l_roll_prop > 0`).
-- **$L_p$ grounding (`kwm_lp`, planned next; see [lp_grounding.md](lp_grounding.md)):**
-  - Runs with `l_prop = l_roll_prop = 0` (no `ProprioReadout` reconstruction loss).
-  - `L_obs`: prediction distance between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs[:, 1:]`), where **E** consumes the full multimodal observation (both `obs["visual"]` and `obs["proprio"]`).
+  - `L_prop` (`loss.l_prop`) & `L_roll_prop` (`loss.l_roll_prop`): MSE between the proprioception head **D**\_prop(`K_closed`) / **D**\_prop(`K_open`) (`ProprioReadout`) and measured `obs["proprio"]` (currently computed inside `KWMBase._run_filter_losses` whenever `l_prop > 0` / `l_roll_prop > 0`).
+- **Learned-target $L_p$ grounding (`kwm_lp`, planned next; see [lp_grounding.md](lp_grounding.md)):**
+  - Drops the multimodal decoder **D** (both **D**\_vis and **D**\_prop, setting `l_prop = l_roll_prop = 0`).
+  - `L_obs`: prediction distance between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs[:, 1:]`), where **E** consumes all modalities of **O** (both `obs["visual"]` and `obs["proprio"]`).
   - `L_roll_obs`: prediction distance between **H**(`K_open`) and matching **e** at each open-loop step.
   - `L_rdmreg`: RDMReg (sliced 2-Wasserstein matching to Rectified Laplace) per timestep across the batch on stateless **e**.
 

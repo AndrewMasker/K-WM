@@ -95,7 +95,7 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 196
   - **30 iterations**, DINO-WM's Push-T setting (`conf/plan_pusht.yaml:53`) and K-WM's default. This is the main result.
   - **4 iterations**, K-WM's earlier default, kept as an ablation of a small search budget.
 - **Worlds:** K-WM at N = 1, which has the same number of rollouts as DINO-WM (300 × 30 × 5 = 45,000 model steps per plan at 30 iterations, 6,000 at 4), and at N = 4 (4× those).
-- **Cost:** DINO-WM's cost uses all patches of the final frame plus α = 1 times proprio. For parity, the main K-WM row decodes all 196 patches with D and adds the proprio head's prediction against the goal's agent position at α = 1. The overview's 64-patch, image-only cost becomes an ablation.
+- **Cost:** DINO-WM's cost uses all patches of the final frame plus α = 1 times proprio. For parity, the main K-WM row decodes all 196 patches with **D**\_vis and adds **D**\_prop's prediction against the goal's agent position at α = 1. The overview's 64-patch, visual-only cost becomes an ablation.
 - **Speed is a side note.** Model forward passes and wall-clock per plan are logged for both. Mention them only if K-WM turns out to be faster; they are not part of the comparison.
 
 ### 4. Baselines and ablations
@@ -104,9 +104,9 @@ DINO-WM and K-WM differ in what one model call costs. One is a ViT over 3 × 196
 | --- | --- | --- |
 | DINO-WM, released Push-T checkpoint | Their model, their planner config, our capped protocol | Does our harness reproduce 0.86 open-loop and about 0.90 MPC? |
 | DINO-WM, retrained by us | Same data, 3 seeds | Spread of the baseline (the paper itself shows 0.90 and 0.92) |
-| **K-WM-Patch (`kwm_patch`)** | Shared `kwm_core` filter + frozen-target grounding (patch decoder D + `ProprioReadout`), matched search and cost | Main frozen-target K-WM result |
-| **K-WM-Lp (`kwm_lp`)** | Exact same `kwm_core` filter, cached DINOv2 tokens + proprio inputs, and optimizer + stateless multimodal RDMReg target encoder E(**O**) and head H (no `ProprioReadout`, `l_prop = l_roll_prop = 0`) | How does learned-target $L_p$ distribution-matched grounding compare against frozen-target patch prediction? |
-| `kwm_patch` (`l_prop = 0`) & `kwm_lp` (`l_prop > 0`) | Disable `ProprioReadout` in `kwm_patch`; add auxiliary `ProprioReadout` in `kwm_lp` | Isolates the effect of explicit proprioception prediction in both variants |
+| **K-WM-Patch (`kwm_patch`)** | Shared `kwm_core` filter + frozen-target grounding via multimodal decoder **D** (**D**\_vis + **D**\_prop), matched search and cost | Main frozen-target K-WM result |
+| **K-WM-Lp (`kwm_lp`)** | Exact same `kwm_core` filter, cached DINOv2 tokens + proprio inputs, and optimizer + stateless multimodal RDMReg target encoder **E**(**O**) and head **H** (no **D**, `l_prop = l_roll_prop = 0`) | How does learned-target $L_p$ distribution-matched grounding compare against frozen-target decoding via **D**? |
+| `kwm_patch` (`l_prop = 0`) & `kwm_lp` (`l_prop > 0`) | Disable **D**\_prop in `kwm_patch`; add auxiliary **D**\_prop in `kwm_lp` | Isolates the effect of explicit proprioception decoding in both variants |
 | `kwm_patch`, no open-loop rollout loss | `loss.rollout_steps = 0` | Is Stage 2 open-loop supervision needed for planning? |
 | `kwm_patch`, 64-patch image-only cost | Subset visual cost without proprio | How much does the cheaper planning cost lose? |
 | `kwm_patch` / `kwm_lp`, `n_K = 16, 32, 64, 196` | State size; 196 matches one frame of DINO-WM's patch grid | How small can K be before pose accuracy drops? |
