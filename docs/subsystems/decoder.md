@@ -43,7 +43,7 @@ Loss is MSE per element. In training, `KWMPatch.decode_random_patches` decodes `
 
 ## Planned Lp observation grounding (`kwm_lp`)
 
-See [lp_grounding.md](lp_grounding.md) for the full intuition and derivation, and [../method_overview.md](../method_overview.md#variant-2-lp-grounding-kwm_lp-planned-next) for the summary:
+See [lp_grounding.md](lp_grounding.md) for the full intuition and derivation, and [../method_overview.md](../method_overview.md#variant-2-learned-target-lp-grounding-kwm_lp-planned-next) for the summary:
 
 - **Stateless multimodal target encoder E** (`O_{t+1} → e_{t+1}`): embeds both cached DINOv2 visual patches and normalized proprioception tokens (the full observation **O**ₜ₊₁), pools via learned attention + MLP + `RepReLU`, and is regularized per timestep across the batch with **RDMReg** (sliced 2-Wasserstein matching to Rectified Laplace). Because **E** never sees **K** or `a`, **P** and **C** cannot cheat by ignoring observations.
 - **Observation-embedding predictor head H** (`K → e_hat`): content-query cross-attention head over **K** (matching `ProprioReadout`'s pattern, ending with `RepReLU`), supervised on `K_hat_closed` (`L_obs`) and `K_open` (`L_roll_obs`).
