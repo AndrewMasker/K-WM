@@ -1,6 +1,6 @@
 # Knowledge state K
 
-**K** is the agent's whole belief about itself and the world, held as an unordered set of continuous tokens. Every other subsystem either writes it (**P** predicts **K̂**, **C** corrects **K̂** into **K**), reads it (`ProprioReadout`, visual grounding heads **D** / **H**, the planner), or is queried by it (**R**). See [../method_overview.md](../method_overview.md) for the full design (and [../stochastic_extension.md](../stochastic_extension.md) for the future stochastic extension).
+**K** is the agent's whole belief about itself and the world, held as an unordered set of continuous tokens. Every other subsystem either writes it (**P** predicts **K̂**, **C** corrects **K̂** into **K**), reads it (the multimodal observation decoder **D** = **D**\_vis + **D**\_prop, planned $L_p$ head **H**, the planner), or is queried by it (**R**). See [../method_overview.md](../method_overview.md) for the full design (and [../stochastic_extension.md](../stochastic_extension.md) for the future stochastic extension).
 
 ## Structure
 
@@ -29,7 +29,7 @@ Omitting learned affine parameters guarantees `norm(K + 0) = K` for zero-initial
 
 These hold in code and are asserted in [`tests/test_kwm_patch.py`](../../tests/test_kwm_patch.py):
 
-1. **No positional embeddings on token index.** **P** and **C** are permutation-equivariant over **K**, while `ProprioReadout` and visual grounding heads (**D**, planned **H**) are permutation-invariant over **K**.
+1. **No positional embeddings on token index.** **P** and **C** are permutation-equivariant over **K**, while the multimodal observation decoder **D** (**D**\_vis and **D**\_prop) and planned **H** are permutation-invariant over **K**.
 2. **Token identity is kept by in-place update.** Token *i* at *t* is token *i* at *t*+1 through both **P** and **C**; no re-sorting or matching is needed when computing paired distances `d(K̂, K)`.
 3. **Every token is normalized** after **P**'s update and after **C**'s update using the same idempotent `K_norm`.
 
@@ -39,7 +39,7 @@ In `KWMBase._init_K` / `init_belief` ([`kwm/models/kwm_core/base.py`](../../kwm/
 
 ## Reading values out
 
-Because **K** is an unordered set, any readout (`ProprioReadout` in `kwm_core/proprio.py`, **D** in `kwm_patch/decoder.py`, or planned **H** in `kwm_lp`) finds its values via learned content queries that cross-attend over **K** (see [decoder.md](decoder.md)).
+Because **K** is an unordered set, any readout (**D**\_vis in `kwm_patch/decoder.py`, **D**\_prop / `ProprioReadout` in `kwm_core/proprio.py`, or planned **H** in `kwm_lp`) finds its values via learned content queries that cross-attend over **K** (see [decoder.md](decoder.md)).
 
 ## Interface
 

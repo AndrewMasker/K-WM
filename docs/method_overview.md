@@ -4,12 +4,12 @@ The agent's whole belief lives in one set of continuous knowledge tokens **K**. 
 
 On top of this shared predict-correct filter (`kwm/models/kwm_core/`), our primary research comparison is **how K is grounded in observations O** to prevent collapse and score plans—comparing two JEPA grounding strategies:
 
-1. **Frozen-target grounding (`kwm_patch`, implemented):** Predicts fixed latent observation targets—a vision-only patch decoder **D** predicts frozen DINOv2 visual patch tokens (`L_rec_viz`, `L_roll_rec_viz`), and `ProprioReadout` predicts the robot's measured state (`L_prop`, `L_roll_prop`).
-2. **Learned-target $L_p$ grounding (`kwm_lp`, planned next):** Replaces fixed patch targets and `ProprioReadout` (`l_prop = l_roll_prop = 0`) with a jointly learned, stateless target encoder **E** over the full multimodal observation **O**ₜ₊₁ (frozen visual patches + proprioception) producing sparse, non-negative target embeddings regularized with RDMReg (following LpWM), while a lightweight head **H** predicts those embeddings from **K** (`L_obs`, `L_roll_obs`, `L_rdmreg`) (see [subsystems/lp_grounding.md](subsystems/lp_grounding.md) for the full intuition and derivation).
+1. **Frozen-target grounding (`kwm_patch`, implemented):** A multimodal observation decoder **D** predicts fixed targets for every modality in **O**—mirroring how **R** reads every modality in **O**—with visual patch head **D**\_vis (`L_rec_viz`, `L_roll_rec_viz`) and proprioception head **D**\_prop (`L_prop`, `L_roll_prop`).
+2. **Learned-target $L_p$ grounding (`kwm_lp`, planned next):** Drops the multimodal observation decoder **D** (both **D**\_vis and **D**\_prop, setting `l_prop = l_roll_prop = 0`) and replaces it with a jointly learned, stateless target encoder **E** over the full multimodal observation **O**ₜ₊₁ (frozen visual patches + proprioception) producing sparse, non-negative target embeddings regularized with RDMReg (following LpWM), while a lightweight head **H** predicts those embeddings from **K** (`L_obs`, `L_roll_obs`, `L_rdmreg`) (see [subsystems/lp_grounding.md](subsystems/lp_grounding.md) for the full intuition and derivation).
 
 Both variants share the exact same filter (**P**, **C**, **R**), filter dynamics losses (`L_dyn`, `L_rep`, `L_var`, `L_roll_match`), observation inputs (frozen DINOv2 patches + proprioception), and optimizer so observation grounding can be compared cleanly. A future stochastic extension (adding sample slots **Q**, categorical samples **S**, fold model **F**, and KL balancing for branching under uncertainty) is documented separately in [stochastic_extension.md](stochastic_extension.md).
 
-The shared filter lives in [`kwm/models/kwm_core/`](../kwm/models/kwm_core/README.md) (`KWMCoreConfig`, `CoreLossConfig`, `KWMBase`, `KWMBelief`, `FilterRollout`; `ProprioReadout` also currently lives here and is enabled by `kwm_patch` and disabled by default in `kwm_lp`), the implemented patch-grounded model lives in [`kwm/models/kwm_patch/`](../kwm/models/kwm_patch/README.md) (`KWMPatchConfig`, `DecoderConfig`, `PatchLossConfig`, `KWMPatch`, `PatchGoal`), and the shared belief CEM/MPC planner lives in [`kwm/planning/`](../kwm/planning/README.md) (`BeliefCEMConfig`, `plan_belief_cem`, `plan_belief_mpc`), training with `python -m kwm.train experiment=kwm_patch_pusht` and evaluating with `python -m kwm.eval run=<dir> planner=belief_cem`.
+The shared filter lives in [`kwm/models/kwm_core/`](../kwm/models/kwm_core/README.md) (`KWMCoreConfig`, `CoreLossConfig`, `KWMBase`, `KWMBelief`, `FilterRollout`; `ProprioReadout`, which implements **D**\_prop, also currently lives here and is enabled by `kwm_patch` and disabled by default in `kwm_lp`), the implemented patch-grounded model lives in [`kwm/models/kwm_patch/`](../kwm/models/kwm_patch/README.md) (`KWMPatchConfig`, `DecoderConfig`, `PatchLossConfig`, `KWMPatch`, `PatchGoal`, with `Decoder` implementing **D**\_vis and `KWMPatch.decode` exposing multimodal **D**), and the shared belief CEM/MPC planner lives in [`kwm/planning/`](../kwm/planning/README.md) (`BeliefCEMConfig`, `plan_belief_cem`, `plan_belief_mpc`), training with `python -m kwm.train experiment=kwm_patch_pusht` and evaluating with `python -m kwm.eval run=<dir> planner=belief_cem`.
 
 ## At a glance
 
@@ -18,9 +18,9 @@ flowchart LR
     Kt["K_t<br/>current belief"] --> P["P · predict<br/>K̂"]
     a["a_t<br/>candidate action"] --> P
     P --> C["C · correct<br/>K = norm(K̂ + Δ)"]
-    O["O_t+1<br/>frozen visual + proprio"] --> C
+    O["O_t+1<br/>all modalities (visual + proprio + ...)"] --> C
     C --> Kn["K_t+1<br/>updated belief"]
-    Kn --> Ground["Observation grounding<br/>kwm_patch: D(K) + ProprioReadout(K) vs O_t+1<br/>kwm_lp: H(K̂) vs E(O_t+1) + RDMReg"]
+    Kn --> Ground["Observation grounding<br/>kwm_patch: D(K) vs O_t+1 (D_vis, D_prop)<br/>kwm_lp: H(K̂) vs E(O_t+1) + RDMReg"]
     Kn -. next step .-> Kt
     P -. "distance between K̂ and K: trains P, prices C" .- C
 ```
@@ -31,7 +31,7 @@ When planning, **P** runs alone over many candidate actions. In the real loop, *
 
 - **Predict, then correct.** **P** imagines the next **K** from **K** and a candidate action, with no observation, and is what planning searches over. **C** takes **P**'s prediction for the action actually taken and adds a correction from the observation that followed, rather than rebuilding **K** from scratch. These are the predict and update steps of a filter.
 - **The correction is a residual, priced by its size.** **C** outputs a change Δ to each predicted knowledge token. The distance between the corrected state and **P**'s prediction trains **P** to anticipate **C**, and limits how far **C** moves **K** away from what **P** expected. When **P** is right, Δ is zero.
-- **Shared filter, swappable JEPA grounding.** The filter modules (**P**, **C**, **R**) and belief-dynamics losses (`L_dyn`, `L_rep`, `L_var`, `L_roll_match`) live in `kwm_core`. Grounding differs cleanly between `kwm_patch` (frozen-target JEPA: patch decoder **D** + `ProprioReadout` predicting fixed targets in **O**) and `kwm_lp` (learned-target JEPA: readout **H** against a jointly trained, RDMReg-regularized stateless encoder **E** over the full multimodal observation **O**, with no proprioception loss).
+- **Shared filter, swappable JEPA grounding.** The filter modules (**P**, **C**, **R**) and belief-dynamics losses (`L_dyn`, `L_rep`, `L_var`, `L_roll_match`) live in `kwm_core`. Grounding differs cleanly between `kwm_patch` (frozen-target JEPA: multimodal observation decoder **D**, composed of **D**\_vis and **D**\_prop, predicting fixed targets for every modality in **O**) and `kwm_lp` (learned-target JEPA: readout **H** against a jointly trained, RDMReg-regularized stateless encoder **E** over all modalities of **O**, dropping **D** completely).
 - **A set of tokens.** **K** is an unordered set. Each knowledge token reads the observation by querying the observation tokens where it expects its content to be, through the perception readout **R** (alongside a small set of learned global queries that can pick up anything no knowledge token asked for), and **C** corrects each token in place, so token *i* of the prediction and token *i* of the corrected state are the same token.
 
 Slow properties of the world such as friction have two homes: the network weights, when they are fixed across the dataset, or **K**, re-inferred from scratch each episode when they vary. Nothing stops **P** from changing them mid-rollout.
@@ -48,9 +48,9 @@ Bold capitals are sets of tokens. A hat marks what **P** produces before the obs
 | **K̂**ₜ₊₁ | Predicted knowledge state | **P**'s prediction of the next knowledge tokens from **K**ₜ and aₜ |
 | **Δ**ₜ₊₁ | Correction | One pre-norm residual δⁱ ∈ ℝ^d per knowledge token, output by **C** from the observation |
 | aₜ | Action | A plain vector in ℝ^(d_a), such as a chunk of end-effector deltas, so it stays lowercase |
-| **O**ₜ | Observation tokens | Frozen encoder outputs (visual patches on Push-T) plus normalized agent state (`proprio`). Input to **R**, reconstruction target for `kwm_patch`, and input to **E** for `kwm_lp` |
+| **O**ₜ | Multimodal observation | All sensor observations at step *t* across every modality—e.g. frozen visual patch tokens (**O**ₜ^vis) plus normalized agent state (**o**ₜ^prop) on Push-T. Input to **R**, decoded by **D** in `kwm_patch`, and encoded by **E** in `kwm_lp` |
 | **Z**ᵒᵇˢₜ₊₁, **Z**ᵍˡᵒᵇₜ₊₁ | Perception tokens | Read out of **O**ₜ₊₁ by **R**: one per knowledge token (**Z**ᵒᵇˢ, queried from **K̂**ₜ₊₁) plus `n_glob` global tokens (**Z**ᵍˡᵒᵇ, queried from learned global queries). Learned, and only ever an input to **C** |
-| **e**ₜ₊₁ | $L_p$ observation target (`kwm_lp`) | Stateless sparse non-negative vector output by **E**(**O**ₜ₊₁) over the full observation (visual patches + proprioception), regularized by RDMReg |
+| **e**ₜ₊₁ | $L_p$ observation target (`kwm_lp`) | Stateless sparse non-negative vector output by **E**(**O**ₜ₊₁) over all modalities of **O**ₜ₊₁, regularized by RDMReg |
 
 ### Models
 
@@ -58,12 +58,11 @@ Bold capitals are sets of tokens. A hat marks what **P** produces before the obs
 | --- | --- | --- | --- |
 | **P** | Prediction model | **K̂**ₜ₊₁ = P(**K**ₜ, aₜ) | Predict step (`kwm_core/predictor.py`). Searched over candidate actions when planning |
 | **C** | Correction model | (**K**ₜ₊₁, **Δ**ₜ₊₁, **Z**ₜ₊₁) = C(**K̂**ₜ₊₁, **O**ₜ₊₁) | Correction step (`kwm_core/corrector.py`): runs **R**, adds a residual from the observation and normalizes. Returns pre-norm `delta_K` and perception dict `z` for logging and `L_var` |
-| **R** | Perception readout | (**Z**ᵒᵇˢₜ₊₁, **Z**ᵍˡᵒᵇₜ₊₁, attn) = R(**K̂**ₜ₊₁, **O**ₜ₊₁) | Lets each predicted knowledge token—plus `n_glob` learned global queries—query the observation tokens (`kwm_core/perception.py`). Optional `attn` weights for entropy diagnostics |
-| `ProprioReadout` | Proprioception readout (`kwm_patch` grounding) | `proprio_hat = ProprioReadout(K)` | Content-query cross-attention head on **K** (currently in `kwm_core/proprio.py`), used as part of `kwm_patch`'s observation-reconstruction grounding and disabled by default in `kwm_lp` |
-| **D** | Visual observation decoder (`kwm_patch`) | D(**K**, patch_idx) → `(B, n_vis, visual_dim)` | Vision-only decoder (`kwm_patch/decoder.py`) predicting frozen visual patch tokens from **K** |
-| **E**, **H** | Target encoder & obs head (`kwm_lp`, planned) | **e**ₜ₊₁ = E(**O**ₜ₊₁), **ê**ₜ₊₁ = H(**K̂**ₜ₊₁) | Stateless sparse target encoder **E** over multimodal **O**ₜ₊₁ (visual patches + proprioception, regularized by RDMReg) and content-query prediction head **H** on **K** |
+| **R** | Perception readout | (**Z**ᵒᵇˢₜ₊₁, **Z**ᵍˡᵒᵇₜ₊₁, attn) = R(**K̂**ₜ₊₁, **O**ₜ₊₁) | Reads all modalities of **O**ₜ₊₁ by letting each predicted knowledge token—plus `n_glob` learned global queries—query the embedded observation tokens (`kwm_core/perception.py`). Optional `attn` weights for entropy diagnostics |
+| **D** (**D**\_vis, **D**\_prop) | Multimodal observation decoder (`kwm_patch`) | **D**(**K**) → `{"visual": D_vis(K, patch_idx), "proprio": D_prop(K)}` | Mirrors **R** by decoding all modalities of **O** from **K** (`KWMPatch.decode`): **D**\_vis (`kwm_patch/decoder.py`, `Decoder`) predicts frozen visual patches and **D**\_prop (currently `kwm_core/proprio.py`, `ProprioReadout`) predicts agent proprioception; disabled in `kwm_lp` |
+| **E**, **H** | Target encoder & obs head (`kwm_lp`, planned) | **e**ₜ₊₁ = E(**O**ₜ₊₁), **ê**ₜ₊₁ = H(**K̂**ₜ₊₁) | Stateless sparse target encoder **E** over all modalities of **O**ₜ₊₁ (regularized by RDMReg) and content-query prediction head **H** on **K**, replacing **D** |
 
-**Sizes.** N_k (`n_K`) knowledge tokens in ℝ^d (`d_K`), together with the shared submodule widths, depths, head counts and token counts, are defined once in `KWMCoreConfig` (`kwm/models/kwm_core/config.py`), with decoder settings in `KWMPatchConfig` (`kwm/models/kwm_patch/config.py`).
+**Sizes.** N_k (`n_K`) knowledge tokens in ℝ^d (`d_K`), together with the shared submodule widths, depths, head counts and token counts, are defined once in `KWMCoreConfig` (`kwm/models/kwm_core/config.py`), with visual decoder settings in `KWMPatchConfig` (`kwm/models/kwm_patch/config.py`).
 
 ### Time convention
 
@@ -111,19 +110,19 @@ Each token passes through an **idempotent, parameter-free normalization** after 
 
 | Component | What it holds | Where it lives |
 | --- | --- | --- |
-| Agent state | The currently known state of the agent, e.g. pusher position and velocity | **K** (decoded by `ProprioReadout` in `kwm_patch`; encoded inside **E**(**O**) and checked via pose probes in `kwm_lp`) |
+| Agent state | The currently known state of the agent, e.g. pusher position and velocity | **K** (decoded by **D**\_prop / `ProprioReadout` in `kwm_patch`; encoded inside **E**(**O**) and checked via pose probes in `kwm_lp`) |
 | Known world state | What the agent knows about the world, including slow properties such as friction when they vary between episodes | **K** |
-| Expected observation | What the agent should be seeing | **D**(**K**) + `ProprioReadout`(**K**) in `kwm_patch`, or **H**(**K**) in `kwm_lp` |
+| Expected observation | What the agent should be seeing across all modalities | **D**(**K**) (**D**\_vis + **D**\_prop) in `kwm_patch`, or **H**(**K**) in `kwm_lp` |
 
 **K** is one deterministic state, not a distribution. Where the future could go more than one way, **P** predicts a single state for it; see [Future stochastic extension](#future-stochastic-extension).
 
 ### K is a set, with a fixed number of tokens
 
-A token's index carries no meaning; its content says what it holds. Attention without positional embeddings is permutation-equivariant, so **P** and **C** are permutation-equivariant over **K**, while `ProprioReadout`, **D**, and **H** are permutation-invariant over **K**. Each token keeps its identity over time because **P** and **C** update it in place: token *i* at *t* is the same token at *t*+1, and token *i* of **K̂** is paired with token *i* of **K**. Distances between the two need no matching.
+A token's index carries no meaning; its content says what it holds. Attention without positional embeddings is permutation-equivariant, so **P** and **C** are permutation-equivariant over **K**, while **D** (**D**\_vis and **D**\_prop) and **H** are permutation-invariant over **K**. Each token keeps its identity over time because **P** and **C** update it in place: token *i* at *t* is the same token at *t*+1, and token *i* of **K̂** is paired with token *i* of **K**. Distances between the two need no matching.
 
 The number of tokens (`KWMCoreConfig.n_K`) is fixed and all tokens are always active. Two practical costs remain:
 
-- **Reading values out needs a content query.** A readout—such as `ProprioReadout` for the pusher's position and velocity in `kwm_patch`, or **H** for an $L_p$ observation embedding in `kwm_lp`—holds a learned query that attends over **K** to find the right tokens, as in Perceiver IO's output queries. Diagnostic pose probes stay separate, stop-gradient heads.
+- **Reading values out needs a content query.** A readout—such as **D**\_prop (`ProprioReadout`) for the pusher's position and velocity in `kwm_patch`, or **H** for an $L_p$ observation embedding in `kwm_lp`—holds a learned query that attends over **K** to find the right tokens, as in Perceiver IO's output queries. Diagnostic pose probes stay separate, stop-gradient heads.
 - **Symmetry must be broken.** Identical tokens under an equivariant update stay identical forever. In `KWMBase.init_belief` (`kwm_core/base.py`), **K** starts an episode as unlearned standard-normal draws (`torch.randn`) projected onto `K_norm`'s manifold and refined by `init_belief_steps` applications of **C** on **O**₀, so the tokens start distinct and N_k can change without retraining. **Variants:** starting from a learned Gaussian, giving each token its own learned initial value (breaks symmetry more reliably at the cost of tying N_k to an index), using a single correction on **O**₀ (`init_belief_steps = 1`), or starting from a short multi-frame burn-in.
 
 ## Shared filter: P, C, and R
@@ -204,13 +203,13 @@ Implemented in `PerceptionReadout` ([`kwm/models/kwm_core/perception.py`](../kwm
 4. **One cross-attention layer.** Single pre-norm `MultiHeadAttention` (`d_x_q = d_K`, `d_x_kv = d_obs`, inner width `d_K`, `perception.n_heads` heads, optional per-head QK-Norm controlled by `qk_norm`; fused SDPA by default, explicit softmax when `return_attn=True`), with **no self-attention among queries** and **no residual added to K̂**.
 5. **Split and normalize.** Split into `z_obs` `(B, n_K, d_K)` and `z_glob` `(B, n_glob, d_K)`, apply `K_norm` (`z_norm`) to both, and return `(z_obs, z_glob, attn)`.
 
-### Proprioception readout (`ProprioReadout`, used by `kwm_patch`)
+### Proprioception head **D**\_prop (`ProprioReadout`, part of **D** in `kwm_patch`)
 
 Implemented in [`kwm/models/kwm_core/proprio.py`](../kwm/models/kwm_core/proprio.py) (configured by `ProprioReadoutConfig` in `kwm_core/config.py`):
 
 - Holds one learned content query `(1, 1, d_prop)`, cross-attends into **K** through a `Transformer` (`proprio_readout.depth` pre-norm blocks + final LayerNorm), and projects via a linear head to `(B, proprio_dim)`.
 - Permutation-invariant over **K**.
-- Conceptually part of observation-reconstruction grounding (`kwm_patch`), reconstructing the proprioception slice of **O**ₜ alongside **D**'s visual patch reconstruction. It currently lives in `kwm_core` (evaluated in `KWMBase._run_filter_losses` when `l_prop > 0` / `l_roll_prop > 0`) and is disabled by default in `kwm_lp` (`l_prop = l_roll_prop = 0`, where proprioception enters **E**(**O**ₜ₊₁) instead—and may be moved into `kwm_patch` when `kwm_lp` is implemented).
+- Conceptually the proprioceptive sub-head **D**\_prop of the multimodal observation decoder **D** (`kwm_patch`), decoding the proprioception slice of **O**ₜ alongside **D**\_vis's visual patch head. It currently lives in `kwm_core` (evaluated in `KWMBase._run_filter_losses` when `l_prop > 0` / `l_roll_prop > 0`) and is disabled by default in `kwm_lp` (`l_prop = l_roll_prop = 0`, where proprioception enters **E**(**O**ₜ₊₁) instead—and may be moved under `kwm_patch` alongside `Decoder` when `kwm_lp` is implemented).
 
 ## Shared filter objective (`KWMBase._run_filter_losses`)
 
@@ -244,32 +243,32 @@ In `L_rep`, detaching **K̂** inside **C**'s residual skip (`norm(sg(K̂) + Δ)`
 | Representation | `L_rep` | Same distance with `sg(K_hat)` (including inside **C**'s skip), floored at τ | Keeps **C**'s corrections small (raw distance logged as `d_rep`) |
 | Variance floor | `L_var` | Across-batch std of `K_closed` and `z_obs` against `loss.gamma_var` (0 when B < 2) | Backstop against constant perception or knowledge tokens |
 | Latent overshooting | `L_roll_match` | Open-loop `K_open` (from detached starts) vs. `sg(K_closed)` at matching steps, floored at τ | Grounds multi-step open-loop **P** rollouts |
-| Proprioception (`kwm_patch` grounding) | `L_prop`, `L_roll_prop` | `ProprioReadout(K_closed)` / `ProprioReadout(K_open)` vs. measured `obs["proprio"]` | Reconstructs the proprioception part of **O** in `kwm_patch` (disabled in `kwm_lp`: `l_prop = l_roll_prop = 0`) |
+| Proprioception (**D**\_prop in `kwm_patch`) | `L_prop`, `L_roll_prop` | `D_prop(K_closed)` / `D_prop(K_open)` (`ProprioReadout`) vs. measured `obs["proprio"]` | Decodes the proprioceptive modality of **O** in `kwm_patch` (disabled in `kwm_lp`: `l_prop = l_roll_prop = 0`) |
 
 `delta_K_norm` (mean per-token norm of **C**'s pre-norm residual) is logged alongside these terms. `_run_filter_losses` returns a `FilterRollout` with live autograd graphs on `K_closed`, `K_hat_closed`, and `K_open` (only the starting states of `K_open` are detached) so each concrete model attaches its observation grounding loss directly.
 
 ## JEPA grounding variants: Frozen-target (`kwm_patch`) vs. Learned-target (`kwm_lp`)
 
-Without observation grounding, **R** can map every observation to a constant, leaving **C** blind and letting **P** and **C** agree on a constant **K**. Both variants are latent-space JEPAs (neither predicts raw pixels), so the real contrast is **frozen spatial targets vs. jointly learned targets** on top of the exact same `kwm_core` filter:
+Without observation grounding, **R** can map every observation to a constant, leaving **C** blind and letting **P** and **C** agree on a constant **K**. Both variants are latent-space JEPAs (neither predicts raw pixels), so the real contrast is **frozen multimodal targets decoded by D vs. jointly learned targets encoded by E** on top of the exact same `kwm_core` filter:
 
 |  | `kwm_patch` (implemented) | `kwm_lp` (planned next) |
 | --- | --- | --- |
 | Package | `kwm/models/kwm_patch/` | `kwm/models/kwm_lp/` |
-| Observation grounding heads | Visual patch decoder **D** + `ProprioReadout` | Stateless multimodal target encoder **E**(**O**) + content-query head **H** (no `ProprioReadout`) |
-| What prevents collapse | Fixed observation targets: frozen spatial patches + sensor proprioception | RDMReg distribution matching to a fixed $L_p$ prior on stateless **e**ₜ₊₁ = **E**(**O**ₜ₊₁) |
-| Closed-loop grounding loss | `L_rec_viz`: MSE(**D**(**K**ₜ), `visual_target`(**O**ₜ)) on `n_rec_patches` + `L_prop` | `L_obs`: ‖**H**(**K̂**ₜ₊₁) − **e**ₜ₊₁‖₂ + `L_rdmreg`: RDMReg(**e**ₜ₊₁) (`l_prop = 0`) |
+| Observation grounding heads | Multimodal observation decoder **D** (**D**\_vis + **D**\_prop) | Stateless multimodal target encoder **E**(**O**) + content-query head **H** (no **D**) |
+| What prevents collapse | Fixed targets across all modalities of **O**: frozen spatial patches + sensor proprioception | RDMReg distribution matching to a fixed $L_p$ prior on stateless **e**ₜ₊₁ = **E**(**O**ₜ₊₁) |
+| Closed-loop grounding loss | `L_rec_viz`: MSE(**D**\_vis(**K**ₜ), `visual_target`(**O**ₜ^vis)) on `n_rec_patches` + `L_prop` (**D**\_prop) | `L_obs`: ‖**H**(**K̂**ₜ₊₁) − **e**ₜ₊₁‖₂ + `L_rdmreg`: RDMReg(**e**ₜ₊₁) (`l_prop = 0`) |
 | Open-loop grounding loss | `L_roll_rec_viz` + `L_roll_prop` | `L_roll_obs`: ‖**H**(**K**_open) − **e**_open‖₂ (`l_roll_prop = 0`) |
-| Planning cost | MSE(**D**(**K̂**_T, patch_idx), `visual_target`(**O**_g)) + `alpha` × `ProprioReadout` MSE | ‖**H**(**K̂**_T) − **E**(**O**_g)‖₂ (single unified multimodal goal cost) |
-| Trade-off | Stationary targets; easy to debug; proven Push-T geometry; must predict every spatial patch, including unpredictable clutter | Learned compact targets; drops spatial patch decoding and `ProprioReadout`; discards unpredictable clutter; sparse codes can simplify dynamics; adds a co-trained target **E** |
+| Planning cost | MSE(**D**\_vis(**K̂**_T, patch_idx), `visual_target`(**O**_g^vis)) + `alpha` × MSE(**D**\_prop(**K̂**_T), **o**_g^prop) | ‖**H**(**K̂**_T) − **E**(**O**_g)‖₂ (single unified multimodal goal cost) |
+| Trade-off | Stationary targets; easy to debug; proven Push-T geometry; must predict every spatial patch, including unpredictable clutter | Learned compact targets; drops the multimodal decoder **D**; discards unpredictable clutter; sparse codes can simplify dynamics; adds a co-trained target **E** |
 
-### Variant 1: Frozen-target patch grounding (`kwm_patch`, implemented)
+### Variant 1: Frozen-target grounding via multimodal decoder **D** (`kwm_patch`, implemented)
 
-Implemented in [`kwm/models/kwm_patch/decoder.py`](../kwm/models/kwm_patch/decoder.py) (`Decoder`) and [`kwm/models/kwm_patch/model.py`](../kwm/models/kwm_patch/model.py) (`KWMPatch`), configured by `KWMPatchConfig`, `DecoderConfig`, and `PatchLossConfig` in [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py) (alongside `ProprioReadout` in `kwm/models/kwm_core/proprio.py`):
+Conceptually, **D** mirrors **R** by decoding every modality in **O** from **K** through per-modality sub-heads. Implemented across [`kwm/models/kwm_patch/decoder.py`](../kwm/models/kwm_patch/decoder.py) (`Decoder`, visual head **D**\_vis), [`kwm/models/kwm_core/proprio.py`](../kwm/models/kwm_core/proprio.py) (`ProprioReadout`, proprio head **D**\_prop), and [`kwm/models/kwm_patch/model.py`](../kwm/models/kwm_patch/model.py) (`KWMPatch`), configured by `KWMPatchConfig`, `DecoderConfig`, and `PatchLossConfig` in [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py):
 
-1. **Vision-only decoder D.** Patch queries come from **D**'s own `PatchPositionEmbedding` (width `decoder.d_dec`), optionally subsampled via `patch_idx`: `None` for all `n_patches`, 1D `(M,)` for one shared subset across the batch (e.g. planning), or 2D `(B, M)` for a per-example subset (training). A pre-norm cross-attention `Transformer` (`decoder.depth` blocks into `x_kv = K` + final LayerNorm, **no self-attention among queries**) and `visual_head` project to `(B, n_vis, visual_dim)`.
-2. **Target shaping.** `KWMPatch.visual_target` applies optional parameter-free per-token LayerNorm (`decoder.viz_target_layernorm`, on by default so an untrained MSE starts near 1 per element). Everything that compares **D**'s output with real visual tokens must pass them through `visual_target`.
-3. **Random patch subsampling + proprioception readout.** `KWMPatch.decode_random_patches` samples `loss.n_rec_patches` (M) distinct random patches per state for `L_rec_viz` (on `K_closed`, K₀ included) and `L_roll_rec_viz` (on `K_open`), paired with `L_prop` and `L_roll_prop` from `ProprioReadout`.
-4. **Combined `decode`.** `KWMPatch.decode(belief, patch_idx)` returns `{"visual": self.decoder(belief.K, patch_idx), "proprio": self.proprio_readout(belief.K)}` so the belief planner gets both modalities cleanly.
+1. **Visual patch head D\_vis (`Decoder`).** Patch queries come from **D**\_vis's own `PatchPositionEmbedding` (width `decoder.d_dec`), optionally subsampled via `patch_idx`: `None` for all `n_patches`, 1D `(M,)` for one shared subset across the batch (e.g. planning), or 2D `(B, M)` for a per-example subset (training). A pre-norm cross-attention `Transformer` (`decoder.depth` blocks into `x_kv = K` + final LayerNorm, **no self-attention among queries**) and `visual_head` project to `(B, n_vis, visual_dim)`.
+2. **Visual target shaping.** `KWMPatch.visual_target` applies optional parameter-free per-token LayerNorm (`decoder.viz_target_layernorm`, on by default so an untrained MSE starts near 1 per element). Everything that compares **D**\_vis's output with real visual tokens must pass them through `visual_target`.
+3. **Random patch subsampling + proprioception head D\_prop.** `KWMPatch.decode_random_patches` samples `loss.n_rec_patches` (M) distinct random patches per state for `L_rec_viz` (on `K_closed`, K₀ included) and `L_roll_rec_viz` (on `K_open`), paired with `L_prop` and `L_roll_prop` from **D**\_prop (`ProprioReadout`).
+4. **Unified multimodal `decode` (D).** `KWMPatch.decode(belief, patch_idx)` returns `{"visual": self.decoder(belief.K, patch_idx), "proprio": self.proprio_readout(belief.K)}` so the belief planner and diagnostics interact with one multimodal decoder **D**.
 
 **Variants / potential changes for `kwm_patch`:** change-weighted patch sampling (half of the M patches sampled in proportion to frame-to-frame L2 change), fixed training-split PCA target reduction (64–128 dims), or 2×2 spatial patch pooling (196 → 49).
 
@@ -277,20 +276,20 @@ Implemented in [`kwm/models/kwm_patch/decoder.py`](../kwm/models/kwm_patch/decod
 
 Inspired by AMI Labs' **LpWM** (*LpWM: A Case for Sparse Representations in World Models*, Kuang et al., 2026) and **LeWorldModel (LeWM)** (Maes et al., 2026), adapted to a stateful predict-correct filter. See [subsystems/lp_grounding.md](subsystems/lp_grounding.md) for the full intuition behind $L_p$ maximum-entropy priors, Rectified Generalized Gaussians, Cramér-Wold slicing, and exact 1D 2-Wasserstein RDMReg.
 
-- **No patch decoder or `ProprioReadout` loss.** `kwm_lp` replaces fixed spatial patch targets (**D**) and `ProprioReadout` (`l_prop = l_roll_prop = 0`, with no `ProprioReadout` in training or planning; moving `ProprioReadout` out of `kwm_core` into `kwm_patch` is a clean refactor when implementing `kwm_lp`) with a jointly learned target encoder **E**. Proprioception enters **E** as part of the multimodal observation **O**ₜ₊₁, just as it enters **R**, so RDMReg is the sole anti-collapse mechanism.
+- **Drops the multimodal decoder D (both D\_vis and D\_prop).** `kwm_lp` replaces the entire multimodal decoder **D** (`l_prop = l_roll_prop = 0`, with no **D**\_vis or **D**\_prop in training or planning; moving `ProprioReadout` out of `kwm_core` into `kwm_patch` alongside `Decoder` is a clean refactor when implementing `kwm_lp`) with a jointly learned target encoder **E**. Proprioception enters **E** as part of the multimodal observation **O**ₜ₊₁, just as it enters **R**, so RDMReg is the sole anti-collapse mechanism.
 - **Why a stateless target encoder E is required.** You cannot drop **D** and simply put RDMReg on **K**ₜ₊₁ directly: because **K**ₜ₊₁ = **C**(**P**(**K**ₜ, aₜ), **O**ₜ₊₁) has a path from **K**ₜ and aₜ, **P** could evolve an arbitrary action- or noise-driven RGG trajectory while **C** sets Δ = 0 and ignores **O**ₜ₊₁, achieving zero dynamics loss and zero RDMReg loss. Computing **e**ₜ₊₁ = **E**(**O**ₜ₊₁) from frame *t*+1 alone (no access to **K** or a) closes that loophole.
-- **No need to encode O₀ for P.** Unlike LpWM (which feeds `E(o_t)` into the predictor), **P** takes **K**ₜ and **C** reads spatial + proprioception tokens through **R**(**K̂**, **O**). During training, **E** runs only on target frames **O**₁ .. **O**_{T-1}; at inference time, **E** runs only once to encode the goal observation **O**_g (image + proprioception).
-- **Target encoder E and RDMReg.** Embeds the full observation **O**ₜ₊₁ (frozen DINOv2 visual patches + normalized proprioception tokens) through learned attention pooling + MLP + terminal `RepReLU(x) = sg(ReLU(x)) + GeLU(x) - sg(GeLU(x))` to a non-negative sparse vector **e**ₜ₊₁ ∈ $\mathbb{R}_{\ge 0}^{d_{\mathrm{target}}}$. **RDMReg** matches per-timestep batch distributions of **e**ₜ₊₁ to a fixed Rectified Generalized Gaussian (default: Rectified Laplace, $p=1, \mu=0, \sigma=\sqrt{1/2}$) using the exact 1D 2-Wasserstein distance over random unit projections $c \sim \operatorname{Unif}(\mathbb{S}^{d-1})$ (setting $p=2$ without rectification recovers LeWM's dense isotropic Gaussian).
-- **Prediction head H.** Content-query readout over **K** (matching `ProprioReadout`'s pattern, ending with `RepReLU`) predicting **ê**ₜ₊₁ = **H**(**K̂**ₜ₊₁) on closed-loop predictions (`L_obs`) and **H**(**K**_open) on open-loop rollouts (`L_roll_obs`). Both `K_hat_closed` and `K_open` retain their autograd graphs in `FilterRollout`, so `L_obs` trains **E**, **H**, **P**, and earlier **C** steps via BPTT without letting **C** copy **e**ₜ₊₁ directly into **K**ₜ₊₁.
-- **Controlled comparison rules (primary benchmark).** To isolate observation grounding cleanly against `kwm_patch`, the primary `kwm_lp` comparison locks the shared filter and inputs: **E** consumes the exact same multimodal observations **O** (cached frozen DINOv2 14×14 patch tokens + normalized proprioception) as `kwm_patch`, with identical **P**, **C**, **R**, filter dynamics weights (`l_dyn`, `l_rep`, `l_var`, `l_roll_match`), and AdamW optimizer—while disabling `ProprioReadout` (`l_prop = l_roll_prop = 0`). Deeper $L_p$-specific changes—dropping frozen DINOv2 for an end-to-end pixel ViT, making **K** itself sparse, adding within-episode / temporally centered RDMReg against static background distractors, or adding temporal-Jaccard / inverse-dynamics losses—are run strictly as separate follow-up experiments.
+- **No need to encode O₀ for P.** Unlike LpWM (which feeds `E(o_t)` into the predictor), **P** takes **K**ₜ and **C** reads spatial + proprioception tokens through **R**(**K̂**, **O**). During training, **E** runs only on target frames **O**₁ .. **O**_{T-1}; at inference time, **E** runs only once to encode the goal observation **O**_g (all modalities: image + proprioception).
+- **Target encoder E and RDMReg.** Embeds all modalities of **O**ₜ₊₁ (frozen DINOv2 visual patches + normalized proprioception tokens) through learned attention pooling + MLP + terminal `RepReLU(x) = sg(ReLU(x)) + GeLU(x) - sg(GeLU(x))` to a non-negative sparse vector **e**ₜ₊₁ ∈ $\mathbb{R}_{\ge 0}^{d_{\mathrm{target}}}$. **RDMReg** matches per-timestep batch distributions of **e**ₜ₊₁ to a fixed Rectified Generalized Gaussian (default: Rectified Laplace, $p=1, \mu=0, \sigma=\sqrt{1/2}$) using the exact 1D 2-Wasserstein distance over random unit projections $c \sim \operatorname{Unif}(\mathbb{S}^{d-1})$ (setting $p=2$ without rectification recovers LeWM's dense isotropic Gaussian).
+- **Prediction head H.** Content-query readout over **K** (matching **D**\_prop's pattern, ending with `RepReLU`) predicting **ê**ₜ₊₁ = **H**(**K̂**ₜ₊₁) on closed-loop predictions (`L_obs`) and **H**(**K**_open) on open-loop rollouts (`L_roll_obs`). Both `K_hat_closed` and `K_open` retain their autograd graphs in `FilterRollout`, so `L_obs` trains **E**, **H**, **P**, and earlier **C** steps via BPTT without letting **C** copy **e**ₜ₊₁ directly into **K**ₜ₊₁.
+- **Controlled comparison rules (primary benchmark).** To isolate observation grounding cleanly against `kwm_patch`, the primary `kwm_lp` comparison locks the shared filter and inputs: **E** consumes the exact same multimodal observations **O** (cached frozen DINOv2 14×14 patch tokens + normalized proprioception) as `kwm_patch`, with identical **P**, **C**, **R**, filter dynamics weights (`l_dyn`, `l_rep`, `l_var`, `l_roll_match`), and AdamW optimizer—while disabling **D**\_prop (`l_prop = l_roll_prop = 0`). Deeper $L_p$-specific changes—dropping frozen DINOv2 for an end-to-end pixel ViT, making **K** itself sparse, adding within-episode / temporally centered RDMReg against static background distractors, or adding temporal-Jaccard / inverse-dynamics losses—are run strictly as separate follow-up experiments.
 
 ## Training loop
 
 `KWMBase._run_filter_losses` (`kwm_core/base.py`) runs on windows of `loss.window_len` frames (`train_window()`), backpropagating through the whole window. Every window starts from a fresh **K**₀; **K** is not carried from one window to the next. One window runs in two stages:
 
-1. **Closed loop.** From **K**₀, **P** predicts **K̂** from **K** and the executed action chunk, and **C** corrects it with the next observation, returning `(K_next, delta_K, z)`. Across all steps: the paired token distances produce `L_dyn` and `L_rep`, and `L_var` floors `K_closed` and `z_obs` (plus `L_prop` when `l_prop > 0` in `kwm_patch`).
-2. **Open loop.** From detached closed-loop states every `loss.rollout_stride` frames, **P** rolls `loss.rollout_steps` steps with the executed actions and no corrections (skipped when `loss.rollout_steps = 0`). All chunks are folded into the batch and rolled together, producing `L_roll_match` (plus `L_roll_prop` when `l_roll_prop > 0` in `kwm_patch`).
-3. **Observation grounding (subclass).** `KWMPatch.loss` attaches `L_rec_viz` (on `K_closed`) and `L_roll_rec_viz` (on `K_open`) alongside `L_prop` / `L_roll_prop`. Planned `KWMLp.loss` runs with `l_prop = l_roll_prop = 0` and attaches `L_obs` (on `K_hat_closed`), `L_roll_obs` (on `K_open`), and `L_rdmreg` (on `E(O[1:])`).
+1. **Closed loop.** From **K**₀, **P** predicts **K̂** from **K** and the executed action chunk, and **C** corrects it with the next observation, returning `(K_next, delta_K, z)`. Across all steps: the paired token distances produce `L_dyn` and `L_rep`, and `L_var` floors `K_closed` and `z_obs` (plus `L_prop` via **D**\_prop when `l_prop > 0` in `kwm_patch`).
+2. **Open loop.** From detached closed-loop states every `loss.rollout_stride` frames, **P** rolls `loss.rollout_steps` steps with the executed actions and no corrections (skipped when `loss.rollout_steps = 0`). All chunks are folded into the batch and rolled together, producing `L_roll_match` (plus `L_roll_prop` via **D**\_prop when `l_roll_prop > 0` in `kwm_patch`).
+3. **Observation grounding (subclass).** `KWMPatch.loss` attaches **D**\_vis terms `L_rec_viz` (on `K_closed`) and `L_roll_rec_viz` (on `K_open`) alongside **D**\_prop's `L_prop` / `L_roll_prop`. Planned `KWMLp.loss` runs with `l_prop = l_roll_prop = 0` and attaches `L_obs` (on `K_hat_closed`), `L_roll_obs` (on `K_open`), and `L_rdmreg` (on `E(O[1:])`).
 
 ```python
 # Shared filter pass (KWMBase._run_filter_losses)
@@ -307,13 +306,13 @@ for s in range(0, T - h, stride):                     # open loop: in the code, 
     K_roll = [P^1(sg(K[s])), ..., P^h(sg(K[s]))]      # with a[s], ..., a[s + h - 1]
     L_roll_match += mean(max(tau, d(K_roll, sg(K[s + 1 : s + h + 1]))))
 
-# Observation grounding — kwm_patch (visual patches + proprioception)
-L_rec_viz      = mse(D(K[0:T], patch_idx), visual_target(O[0:T]["visual"] at patch_idx))
-L_roll_rec_viz = mse(D(K_roll, patch_idx), visual_target(O_roll["visual"] at patch_idx))
-L_prop         = mse(ProprioReadout(K[0:T]), O[0:T]["proprio"])
-L_roll_prop    = mse(ProprioReadout(K_roll), O_roll["proprio"])
+# Observation grounding — kwm_patch (multimodal decoder D: D_vis + D_prop)
+L_rec_viz      = mse(D_vis(K[0:T], patch_idx), visual_target(O[0:T]["visual"] at patch_idx))
+L_roll_rec_viz = mse(D_vis(K_roll, patch_idx), visual_target(O_roll["visual"] at patch_idx))
+L_prop         = mse(D_prop(K[0:T]), O[0:T]["proprio"])
+L_roll_prop    = mse(D_prop(K_roll), O_roll["proprio"])
 
-# Observation grounding — kwm_lp (planned; no ProprioReadout, E sees visual + proprio)
+# Observation grounding — kwm_lp (planned; no D, E sees all modalities of O)
 # e = E(O[1:T])
 # L_obs, L_roll_obs = dist(H(K_hat), e), dist(H(K_roll), e_roll)
 # L_rdmreg = rdmreg(e)
@@ -331,8 +330,8 @@ Planning (`kwm/planning/belief_cem.py`, `planner=belief_cem`) searches over cand
 
 To let one shared belief-based CEM planner evaluate every K-WM variant (and `DinoWM`) without branching on model type, each model maps the goal observation (goal image + goal proprioception) via `encode_goal(obs_g)` and scores terminal imagined beliefs via `goal_cost(belief, goal, alpha)`:
 
-- **`kwm_patch`**: encodes the goal frame with `DinoV2Encoder` + `visual_target` (plus normalized goal proprio) into `PatchGoal`, decodes the final imagined state with `D(K_final, goal.patch_idx)` (all `n_patches` by default, or a shared 1D subset when `decoder.n_plan_patches` is set) plus `alpha` × `ProprioReadout(K_final)` MSE (skipped when `alpha == 0`).
-- **`kwm_lp` (planned)**: encodes the full goal observation (image + proprioception) once to `e_g = E(O_g)` and scores `||H(K_final) - e_g||_2`, with no patch decoder or separate `ProprioReadout` cost inside CEM.
+- **`kwm_patch`**: encodes the goal observation (visual frame via `DinoV2Encoder` + `visual_target`, plus normalized goal proprio) into `PatchGoal`, decodes the final imagined state with the multimodal decoder **D**—visual patches via `D_vis(K_final, goal.patch_idx)` (all `n_patches` by default, or a shared 1D subset when `decoder.n_plan_patches` is set) plus `alpha` × `D_prop(K_final)` MSE (skipped when `alpha == 0`).
+- **`kwm_lp` (planned)**: encodes the full goal observation (all modalities: image + proprioception) once to `e_g = E(O_g)` and scores `||H(K_final) - e_g||_2`, with no decoder **D** inside CEM.
 
 Two known limitations of feature-space image goals: a goal image also fixes the pusher's final position, and a cost measured only at the end of the horizon is myopic when Push-T needs the pusher to go around the T first. Short horizons with replanning handle much of the second; a learned distance-to-goal head is the real fix.
 
@@ -348,9 +347,9 @@ CEM settings and defaults live once in `BeliefCEMConfig` (`kwm/planning/config.p
 
 | Risk | What goes wrong | Mitigations |
 | --- | --- | --- |
-| Compounding error | **P** is trained on corrected states but rolled out on its own predictions | `L_roll_match` and open-loop grounding (`L_roll_rec_viz` + `L_roll_prop` in `kwm_patch`; `L_roll_obs` in `kwm_lp`). Input noise on **P** (variant). Zero-init residual update |
+| Compounding error | **P** is trained on corrected states but rolled out on its own predictions | `L_roll_match` and open-loop grounding (`L_roll_rec_viz` + `L_roll_prop` via **D** in `kwm_patch`; `L_roll_obs` in `kwm_lp`). Input noise on **P** (variant). Zero-init residual update |
 | Moving target | There is no ground-truth **K**; **P**'s target is whatever **C** produces (and in `kwm_lp`, **E** also trains) | Stop-gradients on opposite sides with different weights (`L_dyn`, `L_rep`); RDMReg on stateless **E** |
-| Collapse | A constant **K** is perfectly predictable, so **P** and **C** agree on nothing | `kwm_patch`: `L_rec_viz` + `L_prop` against fixed **O**. `kwm_lp`: `L_obs` + RDMReg on stateless **E**(**O**ₜ₊₁). Both: `L_var` on **K** and `z_obs` |
+| Collapse | A constant **K** is perfectly predictable, so **P** and **C** agree on nothing | `kwm_patch`: **D** (**D**\_vis + **D**\_prop) against fixed targets in **O**. `kwm_lp`: `L_obs` + RDMReg on stateless **E**(**O**ₜ₊₁). Both: `L_var` on **K** and `z_obs` |
 | Correction shrinkage | `L_rep` pushes Δ to zero and **C** stops using the observation | Free-distance floor τ (`loss.tau`). Lower `l_rep` |
 | Hidden detail | **C** encodes detail **P** cannot predict in small displacements | Raise `l_rep` or `corrector.noise_scale` (train-time noise before `K_norm`) |
 | Scale drift | Iterating a learned map can explode or shrink **K** | Idempotent per-token norm (`K_norm`) after **P** and after **C** |
@@ -360,7 +359,7 @@ CEM settings and defaults live once in `BeliefCEMConfig` (`kwm/planning/config.p
 
 ## Diagnostics
 
-- **Rollout error against horizon:** roll **P** open-loop from a real-loop state and measure grounding prediction error (`D(K)` vs. `O["visual"]` and `ProprioReadout(K)` vs. real proprio for `kwm_patch`; `H(K)` vs. `E(O)` for `kwm_lp`) as a function of horizon, plus stop-gradient pose probes for both variants.
+- **Rollout error against horizon:** roll **P** open-loop from a real-loop state and measure grounding prediction error (`D_vis(K)` vs. `O["visual"]` and `D_prop(K)` vs. `O["proprio"]` for `kwm_patch`; `H(K)` vs. `E(O)` for `kwm_lp`) as a function of horizon, plus stop-gradient pose probes for both variants.
 - **Collapse signals:** readout attention entropy (`return_attn=True`) near `log(n_patches + n_proprio)`; per-dimension std of `z_obs`, `z_glob`, or **K** falling toward zero; effective rank of **K** (RankMe) shrinking; `L_rec_viz` stuck near predicting the mean patch; or (for `kwm_lp`) active-coordinate fraction (`l0`) collapsing or saturating.
 - **Correction health:** `delta_K_norm` should be large on step 0, small during smooth motion, and spike at contacts. `d_dyn` stuck at or below `tau` while visual loss stays high means **C** is ignoring observations (lower `l_rep` or raise `tau`).
 - **Capacity and pose probes:** train a stop-gradient linear readout from **K** to T-block pose and pusher pose (plus patch error maps in `kwm_patch`). If training loss falls without improving pose probes, **K** is spending capacity on irrelevant variation.
@@ -373,11 +372,11 @@ The core method above is deterministic: **K** is a single state, **P** predicts 
 
 Shared filter defaults (`n_K`, `d_K`, `K_norm`, `init_belief_steps`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, `ProprioReadoutConfig`, `CoreLossConfig`) live in [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py), and patch-decoding defaults (`DecoderConfig`, `PatchLossConfig`) live in [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py). Open items:
 
-- **JEPA grounding (`kwm_patch` vs. `kwm_lp`):** how does frozen-target grounding (frozen spatial patches + `ProprioReadout`) compare to learned-target RDMReg-regularized $L_p$ embeddings over multimodal **O** on Push-T planning success, open-loop rollout horizon, pose probe accuracy, and robustness to added background distractors?
+- **JEPA grounding (`kwm_patch` vs. `kwm_lp`):** how does frozen-target grounding via multimodal **D** (**D**\_vis + **D**\_prop) compare to learned-target RDMReg-regularized $L_p$ embeddings over multimodal **O** on Push-T planning success, open-loop rollout horizon, pose probe accuracy, and robustness to added background distractors?
 - **$L_p$ target geometry (`kwm_lp`):** Rectified Laplace (`p = 1`, sparse) vs. isotropic Gaussian (`p = 2`, dense), target dimension `d_target`, `λ_RDMReg`, and whether matching **H**(**K̂**ₜ₊₁) alone vs. adding a detached posterior check on **H**(**K**ₜ₊₁) works better.
-- **Proprioception ablations (`l_prop`, `l_roll_prop`):** test `kwm_patch` with `l_prop = l_roll_prop = 0` (vision-only frozen-target grounding), and test whether adding an auxiliary `ProprioReadout` head to `kwm_lp` helps or hurts relative to folding proprioception into **E**(**O**) alone.
+- **Proprioception ablations (`l_prop`, `l_roll_prop`):** test `kwm_patch` with `l_prop = l_roll_prop = 0` (visual-only **D**\_vis), and test whether adding an auxiliary **D**\_prop head to `kwm_lp` helps or hurts relative to folding proprioception into **E**(**O**) alone.
 - **Distance & floor τ:** squared token distance vs. cosine or Huber; how to scale τ with `n_K` (scaling with `K_norm` is now automatic via `K_dist_tau` in `norms.py`).
 - **State noise (`predictor.noise_scale`, `corrector.noise_scale`):** sweep separate train-time noise scales (including `0.0` on **P** and/or **C**) for long open-loop rollouts and static-property retention.
 - **Action input to C & global queries in R:** whether passing `aₜ` into **C** helps infer static properties like friction, and `perception.n_glob > 0` vs. `0`.
 - **Episode initialization:** `torch.randn` + `init_belief_steps` applications of **C** vs. learned Gaussian start, per-token learned initial values, `init_belief_steps = 1`, or multi-frame burn-in.
-- **Decoder target shaping (`kwm_patch`):** full `visual_dim` vs. fixed PCA (64–128), random vs. change-weighted patch subsampling, and 2×2 spatial pooling.
+- **Decoder target shaping (`kwm_patch`):** full `visual_dim` vs. fixed PCA (64–128), random vs. change-weighted patch subsampling, and 2×2 spatial pooling in **D**\_vis.

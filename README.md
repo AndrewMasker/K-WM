@@ -1,7 +1,7 @@
 # K-WM
 Latent belief world model.
 
-The agent's belief is a set of continuous knowledge tokens **K**. A prediction model **P** moves it forward from an action, and a correction model **C** (with perception readout **R**) writes what the observation changes as a priced residual into **P**'s prediction. On top of that shared filter core (`kwm_core`), we compare two JEPA grounding approaches: **frozen-target** grounding (predicting frozen spatial DINOv2 patches + proprioception, `kwm_patch`, implemented) versus **learned-target** grounding (jointly learning a stateless **$L_p$** distribution-matched target encoder over the full multimodal observation, `kwm_lp`, planned next).
+The agent's belief is a set of continuous knowledge tokens **K**. A prediction model **P** moves it forward from an action, and a correction model **C** (with perception readout **R**) writes what the observation changes as a priced residual into **P**'s prediction. On top of that shared filter core (`kwm_core`), we compare two JEPA grounding approaches: **frozen-target** grounding via a multimodal observation decoder **D** (decoding frozen spatial DINOv2 patches **D**\_vis + proprioception **D**\_prop, `kwm_patch`, implemented) versus **learned-target** grounding (jointly learning a stateless **$L_p$** distribution-matched target encoder **E** over the full multimodal observation, `kwm_lp`, planned next).
 
 - Architecture: [docs/general_architecture.md](docs/general_architecture.md)
 - CLI guide: [docs/cli_guide.md](docs/cli_guide.md)
@@ -53,9 +53,9 @@ kwm/
                          model.py, predictor.py, embeddings.py, encoder.py, planning.py
   models/kwm_core/       Shared K-WM filter library (no build()): config.py (KWMCoreConfig, CoreLossConfig),
                          norms.py, blocks.py, embeddings.py, encoder.py, perception.py, predictor.py,
-                         corrector.py, proprio.py, base.py
+                         corrector.py, proprio.py (D_prop), base.py
   models/kwm_patch/      Patch-grounded K-WM: config.py (KWMPatchConfig, DecoderConfig, PatchLossConfig),
-                         decoder.py (vision-only D), model.py (KWMPatch, PatchGoal)
+                         decoder.py (visual head D_vis), model.py (KWMPatch, PatchGoal; decode = D)
   suites/                plan.py, viz.py (one goal as a video), diagnostics.py (K-WM health/rollout/probe suite),
                          common.py (shared helpers), episodes.py (saved episodes)
 configs/                 train.yaml, eval.yaml, and groups data/ model/ planner/ suite/ experiment/
