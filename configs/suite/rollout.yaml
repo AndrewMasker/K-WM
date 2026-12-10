@@ -1,6 +1,6 @@
 # Model-agnostic open-loop visual-patch rollout suite (kwm/suites/rollout.py).
 # Evaluates any patch-predicting world model (DINO-WM, K-WM-Patch) in one shared
-# DINOv2 patch space with a single frozen spatial pose probe for pusher and T-block pose:
+# DINOv2 patch space with a single frozen PatchPoseTransformer for pusher and T-block pose:
 #   python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth suite=rollout name=dino_wm
 #   python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=rollout name=kwm_patch
 # Compare saved runs side by side with:

@@ -17,12 +17,12 @@ What lives here
    (wrapped degrees).
 3. **Closed-form ridge regression:** ``RidgeModel`` and ``fit_ridge`` (used by
    K-WM's pooled ridge probe in ``suite=diagnostics``).
-4. **Shared visual-patch pose probe:** ``SpatialPatchPoseProbe`` and
-   ``fit_spatial_patch_pose_probe``. A translation-equivariant, 1-layer
-   multi-head cross-attention probe trained solely on *real* DINOv2 visual
-   patch grids ``(N, P, D_v)`` so multiple world models can be scored for
-   pusher position (px), T-block position (px), and T-block orientation (deg)
-   with the exact same frozen estimator.
+4. **Shared visual-patch pose probe:** ``PatchPoseTransformer`` and
+   ``fit_patch_pose_transformer``. A compact pre-norm cross-attention
+   transformer decoder with 3 learned pose queries (pusher xy, T-block xy,
+   T-block cos/sin) attending over 2D sin-cos positioned DINOv2 patch grids
+   ``(N, P, D_v)``. Fit purely on *real* training-split DINOv2 patches so
+   multiple world models are scored with the exact same frozen estimator.
 """
 
 from __future__ import annotations
@@ -193,80 +193,128 @@ def fit_ridge(X: np.ndarray, Y: np.ndarray, ridge: float) -> RidgeModel:
     return RidgeModel(mu=mu, scale=scale, W=W, y_mu=y_mu)
 
 
-# --------------------------------------- spatial visual-patch pose probe
+# --------------------------------------- transformer visual-patch probe
 
 
-def _patch_grid_uv(n_patches: int) -> torch.Tensor:
-    """Normalized 2D patch-center coordinates ``(P, 2)`` in ``[-1, 1]^2`` for a square ``G x G`` grid.
+def _make_2d_sincos(n_patches: int, dim: int = 64) -> torch.Tensor:
+    """Fixed 2D sin-cos position codes ``(P, dim)`` for a square ``G x G`` patch grid in row-major order.
 
-    Patches are ordered row-major (top-to-bottom ``v``, left-to-right ``u``),
-    matching DINOv2's patchify order. Raises ``ValueError`` if ``n_patches`` is
-    not a positive perfect square.
+    Frequencies span ``pi / 2`` (monotonic across ``[-1, 1]``) to ``4 * pi``
+    (below Nyquist on 14 x 14 grids), matching ``kwm/models/kwm_core/blocks.py``.
+    Raises ``ValueError`` if ``n_patches`` is not a positive square number or
+    ``dim`` is not positive and divisible by 4.
     """
     side = math.isqrt(n_patches)
     if n_patches < 1 or side * side != n_patches:
         raise ValueError(f"visual patch count must be a positive square grid (G * G); got {n_patches}")
-    centers = ((torch.arange(side, dtype=torch.float32) + 0.5) / side) * 2.0 - 1.0  # [-1, 1] patch centers
-    # meshgrid(indexing="ij"): row index -> v (y), col index -> u (x).
-    gv, gu = torch.meshgrid(centers, centers, indexing="ij")
-    return torch.stack([gu.reshape(-1), gv.reshape(-1)], dim=-1)  # (P, 2): [u, v] per patch
+    if dim <= 0 or dim % 4 != 0:
+        raise ValueError(f"positional code dim must be positive and divisible by 4; got {dim}")
+    coords = torch.linspace(-1.0, 1.0, side)                                        # [-1, 1] along each grid axis
+    gy, gx = torch.meshgrid(coords, coords, indexing="ij")                          # row -> y, col -> x
+    gx = gx.reshape(-1, 1)                                                          # (P, 1)
+    gy = gy.reshape(-1, 1)                                                          # (P, 1)
+    freqs = (math.pi / 2.0) * (2.0 ** torch.linspace(0.0, 3.0, dim // 4))           # (dim // 4,)
+    x_emb = torch.cat([torch.sin(gx * freqs), torch.cos(gx * freqs)], dim=-1)       # (P, dim // 2)
+    y_emb = torch.cat([torch.sin(gy * freqs), torch.cos(gy * freqs)], dim=-1)       # (P, dim // 2)
+    return torch.cat([x_emb, y_emb], dim=-1)                                        # (P, dim)
 
 
-class SpatialPatchPoseProbe(nn.Module):
-    """Translation-equivariant 1-layer multi-head spatial-softmax probe over visual patch grids.
+class _PoseDecoderBlock(nn.Module):
+    """One pre-norm transformer decoder layer: query self-attention -> patch cross-attention -> GELU MLP."""
 
-    Predicts three independent 2D targets from a frozen DINOv2 patch grid
-    ``(B, P, D_v)`` in one vectorized pass: ``0 = pusher (x, y)``,
-    ``1 = T-block (x, y)``, and ``2 = T-block (cos, sin)``.
+    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.05) -> None:
+        """Build the attention projections, norms, and feed-forward MLP."""
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.dropout = dropout
+        self.norm_sa = nn.LayerNorm(d_model)
+        self.norm_ca = nn.LayerNorm(d_model)
+        self.norm_kv = nn.LayerNorm(d_model)
+        self.norm_mlp = nn.LayerNorm(d_model)
+        self.sa_qkv = nn.Linear(d_model, 3 * d_model, bias=False)                   # (B, 3, d) -> Q, K, V
+        self.sa_out = nn.Linear(d_model, d_model, bias=False)
+        self.ca_q = nn.Linear(d_model, d_model, bias=False)                         # (B, 3, d) -> Q
+        self.ca_kv = nn.Linear(d_model, 2 * d_model, bias=False)                    # (B, P, d) -> K, V
+        self.ca_out = nn.Linear(d_model, d_model, bias=False)
+        self.mlp = nn.Sequential(
+            nn.Linear(d_model, 2 * d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(2 * d_model, d_model),
+            nn.Dropout(dropout),
+        )
 
-    Attention keys use visual features only (strictly translation-equivariant:
-    a query trained to find the blue pusher or a part of the T-block works at
-    any board location). Each head computes the spatial center of mass
-    ``(u_bar, v_bar)`` of its attention map over the 2D patch grid (spatial
-    softmax), and a tiny linear readout ``W_coord`` maps the ``H`` heads'
-    2D coordinates to each target (capturing object centroids directly and
-    T-block orientation from relative part coordinates without overfitting
-    high-dimensional visual features).
+    def forward(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        """Update pose queries ``q (B, 3, D)`` using query self-attention and cross-attention into ``kv (B, P, D)``."""
+        b, t, d = q.shape
+        drop_p = self.dropout if self.training else 0.0
+
+        # 1. Query self-attention (3 x 3): lets q_angle communicate with q_block and q_pusher.
+        qkv = self.sa_qkv(self.norm_sa(q)).reshape(b, t, 3, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        sa = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2], dropout_p=drop_p)
+        q = q + self.sa_out(sa.transpose(1, 2).reshape(b, t, d))
+
+        # 2. Patch cross-attention (3 x P): each pose query reads positioned visual patches.
+        cq = self.ca_q(self.norm_ca(q)).reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        ckv = self.ca_kv(self.norm_kv(kv)).reshape(b, kv.shape[1], 2, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        ca = F.scaled_dot_product_attention(cq, ckv[0], ckv[1], dropout_p=drop_p)
+        q = q + self.ca_out(ca.transpose(1, 2).reshape(b, t, d))
+
+        # 3. Pointwise GELU MLP.
+        return q + self.mlp(self.norm_mlp(q))
+
+
+class PatchPoseTransformer(nn.Module):
+    """Small pre-norm cross-attention transformer probe over DINOv2 visual patch grids ``(B, P, D_v)``.
+
+    Projects each visual patch token to ``d_model`` and adds a fixed 2D sin-cos
+    patch position code, then runs ``depth`` transformer decoder layers on 3
+    learned pose query tokens (``0 = pusher (x, y)``, ``1 = T-block (x, y)``,
+    ``2 = T-block (cos, sin)``). Because query cross-attention is ``O(3 * P)``
+    with nonlinear GELU MLPs and query self-attention between layers, it
+    captures nonlinear spatial and 360-degree orientation cues from DINOv2
+    patches while remaining compact and fast to train on CPU or GPU.
     """
 
     def __init__(
-        self, n_patches: int, visual_dim: int, n_heads: int, x_scale: float,
-        y_mu: np.ndarray, y_std: np.ndarray, generator: torch.Generator,
+        self, n_patches: int, visual_dim: int, d_model: int, depth: int, n_heads: int,
+        x_scale: float, y_mu: np.ndarray, y_std: np.ndarray, dropout: float = 0.05,
     ) -> None:
-        """Build the spatial grid coordinates, content queries, and coordinate readout."""
+        """Build the patch projection, 2D sin-cos grid, decoder stack, and per-target linear heads."""
         super().__init__()
+        if d_model < 4 or d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be >= 4 and divisible by n_heads ({n_heads})")
+        if depth < 1:
+            raise ValueError(f"depth must be >= 1; got {depth}")
         self.n_patches = n_patches
         self.visual_dim = visual_dim
+        self.d_model = d_model
+        self.depth = depth
         self.n_heads = n_heads
-        self.inv_sqrt_d = 1.0 / math.sqrt(visual_dim)
-        self.register_buffer("grid_uv", _patch_grid_uv(n_patches))                  # (P, 2) in [-1, 1]^2
         self.register_buffer("x_scale", torch.tensor(float(x_scale), dtype=torch.float32))
         self.register_buffer("y_mu", torch.as_tensor(y_mu, dtype=torch.float32))    # (3, 2)
         self.register_buffer("y_std", torch.as_tensor(y_std, dtype=torch.float32))  # (3, 2)
-        # Small random queries break head symmetry; alternating +/- I/H coordinate init aligns heads with (u, v) axes
-        # from step 0 so both object centroids and relative part vectors (for orientation) converge reliably across seeds.
-        self.queries = nn.Parameter(torch.randn(3, n_heads, visual_dim, generator=generator) * 0.02)
-        w_init = torch.zeros(3, n_heads, 2, 2)
-        for h in range(n_heads):
-            sign = 1.0 if h % 2 == 0 else -1.0
-            w_init[:, h, 0, 0] = sign / n_heads
-            w_init[:, h, 1, 1] = sign / n_heads
-        self.W_coord = nn.Parameter(
-            w_init.reshape(3, n_heads * 2, 2) + torch.randn(3, n_heads * 2, 2, generator=generator) * 0.02
-        )
+        pos_dim = 64                                                                # 16 log-spaced 2D frequency bands
+        self.register_buffer("pos_2d", _make_2d_sincos(n_patches, pos_dim))         # (P, 64)
+        self.patch_proj = nn.Linear(visual_dim, d_model, bias=False)
+        self.pos_proj = nn.Linear(pos_dim, d_model, bias=False)
+        self.queries = nn.Parameter(torch.randn(1, 3, d_model) * 0.02)              # 3 learned pose queries
+        self.blocks = nn.ModuleList([_PoseDecoderBlock(d_model, n_heads, dropout=dropout) for _ in range(depth)])
+        self.out_norm = nn.LayerNorm(d_model)
+        # Zero-init readout starts predictions at the standardized training target mean.
+        self.W_out = nn.Parameter(torch.zeros(3, d_model, 2))
         self.b_out = nn.Parameter(torch.zeros(3, 2))
 
-    def forward(self, patches: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """``patches (B, P, D_v)`` -> ``(standardized_pred (B, 3, 2), attn (B, 3, H, P))``."""
-        x_norm = patches / self.x_scale                                            # fixed global training RMS scale
-        raw_logits = torch.einsum("bpd,thd->bthp", x_norm, self.queries) * self.inv_sqrt_d
-        # Soft-cap logits to +/- 15 so softmax stays sharp (e^15 focus) without saturating into dead gradients.
-        logits = 15.0 * torch.tanh(raw_logits / 15.0)
-        attn = torch.softmax(logits, dim=-1)                                       # (B, 3, H, P)
-        coords = torch.einsum("bthp,pc->bthc", attn, self.grid_uv)                 # (B, 3, H, 2): spatial softmax
-        b = patches.shape[0]
-        pred = torch.einsum("btk,tko->bto", coords.reshape(b, 3, -1), self.W_coord) + self.b_out
-        return pred, attn
+    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+        """``patches (B, P, D_v)`` -> standardized pose predictions ``(B, 3, 2)``."""
+        x_norm = patches / self.x_scale                                             # fixed global training RMS scale
+        kv = self.patch_proj(x_norm) + self.pos_proj(self.pos_2d).unsqueeze(0)      # (B, P, d_model)
+        q = self.queries.expand(patches.shape[0], -1, -1)                           # (B, 3, d_model)
+        for block in self.blocks:
+            q = block(q, kv)
+        q = self.out_norm(q)                                                        # (B, 3, d_model)
+        return torch.einsum("btd,tdo->bto", q, self.W_out) + self.b_out             # (B, 3, 2)
 
     @torch.inference_mode()
     def predict(self, patches: np.ndarray | torch.Tensor, device: torch.device, batch_size: int = 512) -> np.ndarray:
@@ -280,21 +328,22 @@ class SpatialPatchPoseProbe(nn.Module):
         with torch.autocast(device_type=device.type, enabled=False):
             for start in range(0, x_t.shape[0], batch_size):
                 xb = x_t[start : start + batch_size].to(device)
-                pb, _ = self.forward(xb)
-                pb = pb * self.y_std + self.y_mu                                   # invert target standardization
+                pb = self.forward(xb) * self.y_std + self.y_mu                      # invert target standardization
                 preds.append(pb.float().cpu().numpy())
         return np.concatenate(preds, axis=0).astype(np.float64)
 
 
-def fit_spatial_patch_pose_probe(
+def fit_patch_pose_transformer(
     patches_train: torch.Tensor | np.ndarray,
     states_train: np.ndarray,
+    d_model: int,
+    depth: int,
     n_heads: int,
     steps: int,
     seed: int,
     device: torch.device,
-) -> SpatialPatchPoseProbe:
-    """Fit the shared frozen ``SpatialPatchPoseProbe`` in fp32 on real training-split DINOv2 patch tokens."""
+) -> PatchPoseTransformer:
+    """Fit the shared frozen ``PatchPoseTransformer`` in fp32 on real training-split DINOv2 patch tokens."""
     if isinstance(patches_train, np.ndarray):
         x_tr = torch.from_numpy(np.ascontiguousarray(patches_train, dtype=np.float32))
     else:
@@ -305,35 +354,47 @@ def fit_spatial_patch_pose_probe(
     if n < 1:
         raise ValueError("patches_train must contain at least 1 frame")
 
-    y_tr = pack_pose_targets(states_train)                                         # (N, 3, 2)
-    x_scale = max(float(torch.sqrt((x_tr.double() ** 2).mean()).item()), 1e-6)     # single global RMS scale
-    y_mu = y_tr.mean(axis=0)                                                       # (3, 2)
-    y_std = np.maximum(y_tr.std(axis=0), 1e-6)                                     # (3, 2): never divide by zero
-    y_norm = (y_tr - y_mu) / y_std                                                 # standardized targets (N, 3, 2)
+    y_tr = pack_pose_targets(states_train)                                          # (N, 3, 2)
+    x_scale = max(float(torch.sqrt((x_tr.double() ** 2).mean()).item()), 1e-6)      # single global RMS scale
+    y_mu = y_tr.mean(axis=0)                                                        # (3, 2)
+    y_std = np.maximum(y_tr.std(axis=0), 1e-6)                                      # (3, 2): never divide by zero
+    y_norm = (y_tr - y_mu) / y_std                                                  # standardized targets (N, 3, 2)
 
     # Exit inference_mode and disable any outer bf16 autocast (kwm/eval.py) before creating parameters or running
-    # backward(): running probe autograd and AdamW inside CUDA bf16 autocast can destabilize the linear readout.
-    with torch.inference_mode(False), torch.enable_grad(), torch.autocast(device_type=device.type, enabled=False):
-        gen = torch.Generator().manual_seed(derive_seed(seed, "spatial_patch_pose_probe"))
-        probe = SpatialPatchPoseProbe(n_patches, visual_dim, n_heads, x_scale, y_mu, y_std, gen).to(device)
+    # backward(): running probe autograd and AdamW inside CUDA bf16 autocast can destabilize convergence.
+    probe_seed = derive_seed(seed, "patch_pose_transformer")
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.autocast(device_type=device.type, enabled=False),
+        torch.random.fork_rng(devices=[device] if device.type == "cuda" else []),
+    ):
+        torch.manual_seed(probe_seed)                                               # deterministic init & dropout
+        gen = torch.Generator().manual_seed(probe_seed)
+        probe = PatchPoseTransformer(
+            n_patches, visual_dim, d_model=d_model, depth=depth, n_heads=n_heads,
+            x_scale=x_scale, y_mu=y_mu, y_std=y_std,
+        ).to(device)
+        probe.train()
         y_dev = torch.from_numpy(y_norm).to(device)
-        batch_size = min(256, n)
-        # Keep training patches on device when reasonable (typical ~1500 frames x 196 x 384 fp32 is ~450 MB);
-        # otherwise index minibatches from CPU so large probe_episodes stay bounded in VRAM.
+        batch_size = min(128, n)
+        # Keep training patches on device when reasonable (~1 GB cap); otherwise stream minibatches from CPU.
         keep_on_device = (x_tr.numel() * 4) <= 1_000_000_000
         x_src = x_tr.to(device) if keep_on_device else x_tr
 
-        base_lr = 2e-2
+        base_lr = 3e-3
+        decay_params = [p for name, p in probe.named_parameters() if p.ndim >= 2 and "norm" not in name]
+        no_decay_params = [p for name, p in probe.named_parameters() if p.ndim < 2 or "norm" in name]
         opt = torch.optim.AdamW(
             [
-                {"params": [probe.queries], "weight_decay": 1e-2},
-                {"params": [probe.W_coord, probe.b_out], "weight_decay": 0.0},
+                {"params": decay_params, "weight_decay": 1e-2},
+                {"params": no_decay_params, "weight_decay": 0.0},
             ],
             lr=base_lr,
         )
         for step in range(steps):
             frac = step / max(steps - 1, 1)
-            lr = base_lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * frac)))  # cosine decay down to 5%
+            lr = base_lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * frac)))   # cosine decay down to 5%
             for group in opt.param_groups:
                 group["lr"] = lr
             if batch_size < n:
@@ -344,7 +405,7 @@ def fit_spatial_patch_pose_probe(
                 xb = x_src if keep_on_device else x_src.to(device)
                 yb = y_dev
             opt.zero_grad(set_to_none=True)
-            pred, _ = probe(xb)
+            pred = probe(xb)
             # Sum across the 3 independent targets (mean over batch and 2 coords) so each gets full gradient scale.
             loss = ((pred - yb) ** 2).mean(dim=(0, 2)).sum()
             loss.backward()

@@ -22,8 +22,8 @@ open-loop visual-patch rollouts:
    ``F.layer_norm`` when ``suite.viz_target_layernorm=true``; models trained to
    decode LayerNorm'd patches fail loudly if ``suite.viz_target_layernorm=false``
    because LayerNorm cannot be inverted.
-2. **One shared frozen visual-patch pose probe.** A single translation-equivariant
-   ``SpatialPatchPoseProbe`` (kwm/suites/probes.py) is fit purely on *real*
+2. **One shared frozen visual-patch pose probe.** A compact cross-attention
+   ``PatchPoseTransformer`` (kwm/suites/probes.py) is fit purely on *real*
    training-split DINOv2 patches and then frozen to score pusher position (px),
    T-block position (px), and T-block orientation (deg) from each model's
    predicted visual patches at every horizon ``h = 0..H``.
@@ -50,9 +50,9 @@ from kwm.data.datasets import PushTTrajectories
 from kwm.plot_rollout import RolloutRun, render_rollout_figure
 from kwm.progress import log, stage
 from kwm.suites.probes import (
-    SpatialPatchPoseProbe,
+    PatchPoseTransformer,
     apply_visual_target,
-    fit_spatial_patch_pose_probe,
+    fit_patch_pose_transformer,
     load_pusht_trajs,
     resolve_model_visual_space,
     sample_rollout_starts,
@@ -232,7 +232,7 @@ def _collect_belief_snapshots(
 def _evaluate_open_loop_visual(
     model,
     episodes: list[_ValEpisode],
-    probe: SpatialPatchPoseProbe,
+    probe: PatchPoseTransformer,
     horizon: int,
     n_starts: int,
     context_mode: str,
@@ -409,10 +409,12 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
 
     patches_tr = torch.cat(train_patches, dim=0)                        # (N_train, P, D_v)
     states_tr = np.concatenate(train_states, axis=0)                    # (N_train, 7)
-    with stage(f"[rollout] fitting shared SpatialPatchPoseProbe on {len(states_tr):,} real train frames "
-               f"(heads={s.probe_heads}, steps={s.probe_steps})"):
-        probe = fit_spatial_patch_pose_probe(
-            patches_tr, states_tr, n_heads=s.probe_heads, steps=s.probe_steps, seed=s.seed, device=device,
+    with stage(f"[rollout] fitting shared PatchPoseTransformer on {len(states_tr):,} real train frames "
+               f"(dim={s.probe_dim}, depth={s.probe_depth}, heads={s.probe_heads}, steps={s.probe_steps})"):
+        probe = fit_patch_pose_transformer(
+            patches_tr, states_tr,
+            d_model=s.probe_dim, depth=s.probe_depth, n_heads=s.probe_heads,
+            steps=s.probe_steps, seed=s.seed, device=device,
         )
 
     # 3. Roll out open-loop across horizons h = 0..H and evaluate visual MSE + frozen probe error.
@@ -438,6 +440,8 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         "open_loop_horizon": int(s.open_loop_horizon),
         "n_rollout_starts": int(s.n_rollout_starts),
         "probe_episodes": int(s.probe_episodes),
+        "probe_dim": int(s.probe_dim),
+        "probe_depth": int(s.probe_depth),
         "probe_heads": int(s.probe_heads),
         "probe_steps": int(s.probe_steps),
     }

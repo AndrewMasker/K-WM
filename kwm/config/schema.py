@@ -285,9 +285,11 @@ class RolloutSuiteConfig:
     n_rollout_starts: int = 3                                      # evenly spaced rollout start points per validation episode
     context_mode: str = "closed_loop"                              # closed_loop (predict/correct from frame 0 to s) | single_frame (init at s)
     viz_target_layernorm: bool = True                              # shared visual patch space: True = LayerNorm (matches kwm_patch default), False = raw DINOv2
-    probe_episodes: int = 32                                       # train episodes used to fit the shared frozen visual-patch pose probe
-    probe_heads: int = 8                                           # attention heads per pose target in SpatialPatchPoseProbe
-    probe_steps: int = 300                                         # AdamW steps to fit SpatialPatchPoseProbe on real train patches
+    probe_episodes: int = 64                                       # train episodes used to fit the shared frozen PatchPoseTransformer
+    probe_dim: int = 128                                           # hidden width of PatchPoseTransformer (must be divisible by probe_heads)
+    probe_depth: int = 2                                           # number of pre-norm cross-attention decoder layers in PatchPoseTransformer
+    probe_heads: int = 4                                           # attention heads per layer in PatchPoseTransformer
+    probe_steps: int = 400                                         # AdamW steps to fit PatchPoseTransformer on real train patches
     visualize: bool = True                                         # write the 4-panel rollout.png chart into the suite's output folder
 
     def __post_init__(self) -> None:
@@ -304,8 +306,14 @@ class RolloutSuiteConfig:
             raise ValueError(f"suite.context_mode must be one of {ROLLOUT_CONTEXT_MODES}; got {self.context_mode!r}")
         if self.probe_episodes < 1:
             raise ValueError(f"suite.probe_episodes must be >= 1; got {self.probe_episodes}")
+        if self.probe_dim < 4:
+            raise ValueError(f"suite.probe_dim must be >= 4; got {self.probe_dim}")
+        if self.probe_depth < 1:
+            raise ValueError(f"suite.probe_depth must be >= 1; got {self.probe_depth}")
         if self.probe_heads < 1:
             raise ValueError(f"suite.probe_heads must be >= 1; got {self.probe_heads}")
+        if self.probe_dim % self.probe_heads != 0:
+            raise ValueError(f"suite.probe_dim ({self.probe_dim}) must be divisible by suite.probe_heads ({self.probe_heads})")
         if self.probe_steps < 1:
             raise ValueError(f"suite.probe_steps must be >= 1; got {self.probe_steps}")
 

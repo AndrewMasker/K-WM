@@ -13,9 +13,9 @@ Every panel is derived from predicted DINOv2 visual patch tokens at horizons
 ``h = 0..H`` (where ``h = 0`` is the decoded belief at the rollout start frame
 before any open-loop step):
 
-1. Pusher position RMSE (board pixels) from the shared frozen spatial probe.
-2. T-block position RMSE (board pixels) from the shared frozen spatial probe.
-3. T-block orientation MAE (wrapped degrees) from the shared frozen spatial probe.
+1. Pusher position RMSE (board pixels) from the shared frozen ``PatchPoseTransformer``.
+2. T-block position RMSE (board pixels) from the shared frozen ``PatchPoseTransformer``.
+3. T-block orientation MAE (wrapped degrees) from the shared frozen ``PatchPoseTransformer``.
 4. Visual patch MSE in the shared target space (LayerNorm or raw DINOv2).
 
 When comparing multiple runs, ``check_compatible_protocols`` verifies that every
@@ -47,6 +47,8 @@ COMPATIBLE_PROTOCOL_KEYS: tuple[str, ...] = (
     "open_loop_horizon",
     "n_rollout_starts",
     "probe_episodes",
+    "probe_dim",
+    "probe_depth",
     "probe_heads",
     "probe_steps",
 )  # every field that must match across runs plotted on the same comparison figure

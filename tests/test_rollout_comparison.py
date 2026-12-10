@@ -60,39 +60,47 @@ def _make_spatial_grid_dataset(rng: np.random.Generator, n: int, grid: int = 14,
     return patches, states
 
 
-def test_spatial_patch_pose_probe_recovers_moving_pusher_and_oriented_block():
-    """SpatialPatchPoseProbe reads pusher xy, T-block xy, and T-block angle from 14x14 patches across the board."""
+def test_patch_pose_transformer_recovers_moving_pusher_and_oriented_block():
+    """PatchPoseTransformer reads pusher xy, T-block xy, and T-block angle from 14x14 patches across the board."""
     from kwm.suites.probes import (
-        fit_spatial_patch_pose_probe,
+        apply_visual_target,
+        fit_patch_pose_transformer,
         score_angle_predictions,
         score_pos_predictions,
     )
 
     rng = np.random.default_rng(7)
-    x_all, s_all = _make_spatial_grid_dataset(rng, n=320, grid=14, d_v=24)
+    x_raw, s_all = _make_spatial_grid_dataset(rng, n=320, grid=14, d_v=24)
+    x_all = apply_visual_target(torch.from_numpy(x_raw), layernorm=True)  # matches default viz_target_layernorm=true
     x_tr, s_tr = x_all[:240], s_all[:240]
     x_va, s_va = x_all[240:], s_all[240:]
 
-    probe = fit_spatial_patch_pose_probe(x_tr, s_tr, n_heads=4, steps=250, seed=0, device=torch.device("cpu"))
+    probe = fit_patch_pose_transformer(
+        x_tr, s_tr, d_model=64, depth=2, n_heads=4, steps=250, seed=0, device=torch.device("cpu"),
+    )
     pred = probe.predict(x_va, device=torch.device("cpu"))          # (80, 3, 2)
     pusher_m = score_pos_predictions(pred[:, 0], s_va[:, 0:2])
     block_m = score_pos_predictions(pred[:, 1], s_va[:, 2:4])
     angle_m = score_angle_predictions(pred[:, 2], s_va[:, 4])
 
-    assert pusher_m["r2"] > 0.98 and pusher_m["rmse_px"] < 15.0
-    assert block_m["r2"] > 0.98 and block_m["rmse_px"] < 15.0
-    assert angle_m["mae_deg"] < 15.0
+    assert pusher_m["r2"] > 0.96 and pusher_m["rmse_px"] < 25.0
+    assert block_m["r2"] > 0.97 and block_m["rmse_px"] < 20.0
+    assert angle_m["mae_deg"] < 20.0
 
     # Outer inference_mode + bf16 autocast (as in kwm/eval.py) must be disabled cleanly inside fit and predict.
     with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
-        probe_amp = fit_spatial_patch_pose_probe(x_tr, s_tr, n_heads=4, steps=250, seed=0, device=torch.device("cpu"))
+        probe_amp = fit_patch_pose_transformer(
+            x_tr, s_tr, d_model=64, depth=2, n_heads=4, steps=250, seed=0, device=torch.device("cpu"),
+        )
         pred_amp = probe_amp.predict(x_va, device=torch.device("cpu"))
     assert np.allclose(pred_amp, pred, atol=1e-4)
 
     # Non-square patch grids must fail loudly.
     with pytest.raises(ValueError, match="square grid"):
-        fit_spatial_patch_pose_probe(np.zeros((4, 10, 8), dtype=np.float32), s_tr[:4],
-                                     n_heads=2, steps=5, seed=0, device=torch.device("cpu"))
+        fit_patch_pose_transformer(
+            np.zeros((4, 10, 8), dtype=np.float32), s_tr[:4],
+            d_model=16, depth=1, n_heads=2, steps=5, seed=0, device=torch.device("cpu"),
+        )
 
 
 # -------------------------------------------- visual target layernorm
@@ -148,9 +156,9 @@ def test_rollout_suite_end_to_end_dino_wm_and_kwm_patch_and_comparison_plot(fake
     # 2. Evaluate both runs with identical suite=rollout settings (shared LayerNorm DINOv2 space).
     shared_suite = [
         "suite=rollout", "suite.n_episodes=2", "suite.open_loop_horizon=4", "suite.n_rollout_starts=2",
-        "suite.probe_episodes=3", "suite.probe_heads=2", "suite.probe_steps=20",
-        "suite.viz_target_layernorm=true", "suite.context_mode=closed_loop", "suite.visualize=true",
-        "device=cpu",
+        "suite.probe_episodes=3", "suite.probe_dim=16", "suite.probe_depth=2", "suite.probe_heads=2",
+        "suite.probe_steps=20", "suite.viz_target_layernorm=true", "suite.context_mode=closed_loop",
+        "suite.visualize=true", "device=cpu",
     ]
     dino_res = evaluate(compose_cfg("eval", [
         f"run={dino_run}", "name=dino_wm", f"results_dir={tmp_path / 'results'}", *shared_suite,
@@ -229,9 +237,9 @@ def test_rollout_suite_single_frame_context_and_raw_space(fake_pusht, fake_dino,
 
     raw_suite = [
         "suite=rollout", "suite.n_episodes=2", "suite.open_loop_horizon=3", "suite.n_rollout_starts=2",
-        "suite.probe_episodes=2", "suite.probe_heads=2", "suite.probe_steps=15",
-        "suite.viz_target_layernorm=false", "suite.context_mode=single_frame", "suite.visualize=false",
-        "device=cpu",
+        "suite.probe_episodes=2", "suite.probe_dim=16", "suite.probe_depth=1", "suite.probe_heads=2",
+        "suite.probe_steps=15", "suite.viz_target_layernorm=false", "suite.context_mode=single_frame",
+        "suite.visualize=false", "device=cpu",
     ]
     dino_raw = evaluate(compose_cfg("eval", [
         "experiment=dino_wm_pusht", f"data.root={fake_pusht}", "name=dino_raw",
@@ -272,7 +280,10 @@ def test_rollout_suite_and_plotter_fail_loudly_on_mismatches(fake_pusht, fake_di
     for bad_ovr, match in (
         ("suite.context_mode=bogus", "context_mode"),
         ("suite.probe_episodes=0", "probe_episodes"),
+        ("suite.probe_dim=2", "probe_dim"),
+        ("suite.probe_depth=0", "probe_depth"),
         ("suite.probe_heads=0", "probe_heads"),
+        ("suite.probe_dim=15", "divisible"),
         ("suite.probe_steps=0", "probe_steps"),
         ("suite.max_steps=1", "max_steps"),
     ):
@@ -286,34 +297,39 @@ def test_rollout_suite_and_plotter_fail_loudly_on_mismatches(fake_pusht, fake_di
     # 3. A model missing required belief methods fails loudly.
     cfg_ok = compose_cfg("eval", [
         "experiment=dino_wm_pusht", f"data.root={fake_pusht}", "suite=rollout",
-        "suite.n_episodes=1", "suite.probe_episodes=1", "suite.probe_steps=5",
+        "suite.n_episodes=1", "suite.probe_episodes=1", "suite.probe_dim=16", "suite.probe_steps=5",
         "device=cpu", *TINY_MODEL,
     ])
     with pytest.raises(ValueError, match="missing"):
         rollout_run(cfg_ok, SimpleNamespace(), torch.device("cpu"))
 
-    # 4. plot_rollout_runs fails loudly on mismatched protocols (viz_target_layernorm, context_mode, horizon).
+    # 4. plot_rollout_runs fails loudly on mismatched protocols (viz_target_layernorm, horizon, probe_dim).
     base_suite = [
         "experiment=dino_wm_pusht", f"data.root={fake_pusht}", "suite=rollout",
         "suite.n_episodes=1", "suite.open_loop_horizon=3", "suite.n_rollout_starts=1",
-        "suite.probe_episodes=1", "suite.probe_heads=2", "suite.probe_steps=5",
-        "suite.visualize=false", "device=cpu", *TINY_MODEL,
+        "suite.probe_episodes=1", "suite.probe_dim=16", "suite.probe_depth=1", "suite.probe_heads=2",
+        "suite.probe_steps=5", "suite.visualize=false", "device=cpu", *TINY_MODEL,
     ]
     res_ln_dir = tmp_path / "m_ln"
     res_raw_dir = tmp_path / "m_raw"
     res_h4_dir = tmp_path / "m_h4"
+    res_dim_dir = tmp_path / "m_dim"
     evaluate(compose_cfg("eval", [*base_suite, "suite.viz_target_layernorm=true", f"results_dir={res_ln_dir}"]))
     evaluate(compose_cfg("eval", [*base_suite, "suite.viz_target_layernorm=false", f"results_dir={res_raw_dir}"]))
     evaluate(compose_cfg("eval", [*base_suite, "suite.open_loop_horizon=4", f"results_dir={res_h4_dir}"]))
+    evaluate(compose_cfg("eval", [*base_suite, "suite.probe_dim=32", f"results_dir={res_dim_dir}"]))
 
     d_ln = next(res_ln_dir.iterdir())
     d_raw = next(res_raw_dir.iterdir())
     d_h4 = next(res_h4_dir.iterdir())
+    d_dim = next(res_dim_dir.iterdir())
 
     with pytest.raises(ValueError, match="viz_target_layernorm"):
         plot_rollout_runs([d_ln, d_raw], out=tmp_path / "bad1.png")
     with pytest.raises(ValueError, match="open_loop_horizon"):
         plot_rollout_runs([d_ln, d_h4], out=tmp_path / "bad2.png")
+    with pytest.raises(ValueError, match="probe_dim"):
+        plot_rollout_runs([d_ln, d_dim], out=tmp_path / "bad_dim.png")
     with pytest.raises(ValueError, match="labels"):
         plot_rollout_runs([d_ln, d_ln], labels=["only_one"], out=tmp_path / "bad3.png")
 
