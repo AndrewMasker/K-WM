@@ -433,7 +433,13 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
     col = res["collapse"]
     assert 0.0 <= col["attn_entropy_normalized"] <= 1.0 + 1e-6
     assert 1.0 <= col["K_rankme"] <= 16.0 + 1e-4                     # TINY_KWM_PATCH d_K=16
+    assert col["K_dim"] == 16 and len(col["K_singular_values"]) == 16
     assert col["mean_patch_baseline_mse"] > 0.0 and np.isfinite(col["L_rec_viz_over_baseline"])
+    assert res["val_episode_indices"] == [0, 1]
+    assert res["counts"]["n_val_episodes"] == 2 and res["counts"]["n_closed_loop_transitions"] > 0
+    assert res["counts"]["n_open_loop_steps"] == sum(ol["count"])
+    assert res["timing"]["total_seconds"] >= 0.0 and res["timing"]["ms_per_closed_loop_step"] >= 0.0
+    assert res["timing"]["ms_per_open_loop_step"] >= 0.0 and res["eval_timing"]["suite_seconds"] >= 0.0
 
     probes = res["probes"]
     assert probes["n_train_episodes"] == 3

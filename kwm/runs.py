@@ -43,6 +43,7 @@ class CheckpointState:
     step_in_epoch: int = 0             # batches already completed inside ``epoch`` (0 when ``epoch_done``)
     epoch_done: bool = True            # False for mid-epoch checkpoints; resume continues the same epoch
     best_val_loss: float | None = None # lowest val_total_loss seen so far (for checkpoints/best.pt across resume)
+    val_total_loss: float | None = None  # validation loss recorded on best.pt snapshots (None on last/step/epoch)
 
 
 def output_dir() -> Path:
@@ -141,17 +142,19 @@ def load_checkpoint(path: str | Path, model: torch.nn.Module, optimizers: Sequen
                 if fused is not None:
                     g["fused"] = fused
     best_raw = payload.get("best_val_loss")
+    val_raw = payload.get("val_total_loss")
     return CheckpointState(
         epoch=int(payload["epoch"]),
         step=int(payload["step"]),
         step_in_epoch=int(payload.get("step_in_epoch", 0)),
         epoch_done=bool(payload.get("epoch_done", True)),
         best_val_loss=(None if best_raw is None else float(best_raw)),
+        val_total_loss=(None if val_raw is None else float(val_raw)),
     )
 
 
 def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str = "cpu",
-             overrides: Sequence[str] = ()):
+             overrides: Sequence[str] = (), *, return_state: bool = False):
     """Rebuild (config, model) from a run folder, with weights from checkpoints/<checkpoint>.
 
     ``overrides`` are dotted ``key=value`` strings such as
@@ -164,7 +167,8 @@ def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str
     The model is built by name from the saved ``model`` config, then the
     saved weights are loaded. Keys missing from the checkpoint are allowed
     only if the model says they are frozen pretrained weights it loads
-    itself (``encoder.*`` for DINO-WM).
+    itself (``encoder.*`` for DINO-WM). Pass ``return_state=True`` to also
+    receive the ``CheckpointState`` metadata as a third return element.
     """
     from kwm.registry import build_model           # imported here to avoid a circular import at module load
 
@@ -178,5 +182,7 @@ def load_run(run_dir: str | Path, checkpoint: str = "last.pt", map_location: str
     if isinstance(model_cfg, dict) and model_cfg.get("checkpoint"):
         model_cfg["checkpoint"] = None
     model = build_model(model_cfg)                 # same architecture, random weights
-    load_checkpoint(run_dir / "checkpoints" / checkpoint, model, map_location=map_location)
+    state = load_checkpoint(run_dir / "checkpoints" / checkpoint, model, map_location=map_location)
+    if return_state:
+        return cfg, model, state
     return cfg, model
