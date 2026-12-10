@@ -23,7 +23,8 @@ from typing import Any, Optional
 
 from hydra.core.config_store import ConfigStore
 
-LR_SCHEDULES = ("constant", "cosine")  # allowed lr_schedule names for kwm/train.py
+LR_SCHEDULES = ("constant", "cosine")               # allowed lr_schedule names for kwm/train.py
+ROLLOUT_CONTEXT_MODES = ("closed_loop", "single_frame")  # allowed context_mode values for suite=rollout
 
 
 @dataclass
@@ -272,6 +273,51 @@ class DiagnosticsSuiteConfig:
             raise ValueError(f"suite.n_error_maps must be >= 0; got {self.n_error_maps}")
 
 
+@dataclass
+class RolloutSuiteConfig:
+    """The ``suite=rollout`` group (configs/suite/rollout.yaml): model-agnostic open-loop visual-patch rollout eval."""
+
+    name: str = "rollout"
+    seed: int = 99                                                 # RNG seed for belief init and shared visual-patch probe fitting
+    n_episodes: int = 16                                           # held-out validation episodes to evaluate (capped at split size)
+    max_steps: Optional[int] = None                                # cap model steps per episode; null = full episode
+    open_loop_horizon: int = 15                                    # open-loop rollout horizon H in model steps
+    n_rollout_starts: int = 3                                      # evenly spaced rollout start points per validation episode
+    context_mode: str = "closed_loop"                              # closed_loop (predict/correct from frame 0 to s) | single_frame (init at s)
+    viz_target_layernorm: bool = True                              # shared visual patch space: True = LayerNorm (matches kwm_patch default), False = raw DINOv2
+    probe_episodes: int = 64                                       # train episodes used to fit the shared frozen PatchPoseTransformer
+    probe_dim: int = 128                                           # hidden width of PatchPoseTransformer (must be divisible by probe_heads)
+    probe_depth: int = 2                                           # number of pre-norm cross-attention decoder layers in PatchPoseTransformer
+    probe_heads: int = 4                                           # attention heads per layer in PatchPoseTransformer
+    probe_steps: int = 400                                         # AdamW steps to fit PatchPoseTransformer on real train patches
+    visualize: bool = True                                         # write the 4-panel rollout.png chart into the suite's output folder
+
+    def __post_init__(self) -> None:
+        """Reject invalid rollout suite settings at construction."""
+        if self.n_episodes < 1:
+            raise ValueError(f"suite.n_episodes must be >= 1; got {self.n_episodes}")
+        if self.max_steps is not None and self.max_steps < 2:
+            raise ValueError(f"suite.max_steps must be >= 2 or None; got {self.max_steps}")
+        if self.open_loop_horizon < 1:
+            raise ValueError(f"suite.open_loop_horizon must be >= 1; got {self.open_loop_horizon}")
+        if self.n_rollout_starts < 1:
+            raise ValueError(f"suite.n_rollout_starts must be >= 1; got {self.n_rollout_starts}")
+        if self.context_mode not in ROLLOUT_CONTEXT_MODES:
+            raise ValueError(f"suite.context_mode must be one of {ROLLOUT_CONTEXT_MODES}; got {self.context_mode!r}")
+        if self.probe_episodes < 1:
+            raise ValueError(f"suite.probe_episodes must be >= 1; got {self.probe_episodes}")
+        if self.probe_dim < 4:
+            raise ValueError(f"suite.probe_dim must be >= 4; got {self.probe_dim}")
+        if self.probe_depth < 1:
+            raise ValueError(f"suite.probe_depth must be >= 1; got {self.probe_depth}")
+        if self.probe_heads < 1:
+            raise ValueError(f"suite.probe_heads must be >= 1; got {self.probe_heads}")
+        if self.probe_dim % self.probe_heads != 0:
+            raise ValueError(f"suite.probe_dim ({self.probe_dim}) must be divisible by suite.probe_heads ({self.probe_heads})")
+        if self.probe_steps < 1:
+            raise ValueError(f"suite.probe_steps must be >= 1; got {self.probe_steps}")
+
+
 def register_schemas() -> None:
     """Put the schemas in Hydra's ConfigStore under the names the YAML defaults lists use."""
     cs = ConfigStore.instance()                                                   # Hydra's global registry of in-code configs
@@ -283,6 +329,7 @@ def register_schemas() -> None:
     cs.store(group="suite", name="plan_schema", node=PlanSuiteConfig)             # configs/suite/plan.yaml
     cs.store(group="suite", name="viz_schema", node=VizSuiteConfig)               # configs/suite/viz.yaml
     cs.store(group="suite", name="diagnostics_schema", node=DiagnosticsSuiteConfig)  # configs/suite/diagnostics.yaml
+    cs.store(group="suite", name="rollout_schema", node=RolloutSuiteConfig)       # configs/suite/rollout.yaml
     from kwm.models.dino_wm.config import CEMConfig, DinoWMConfig                 # torch-free
     cs.store(group="model", name="dino_wm_schema", node=DinoWMConfig)             # configs/model/dino_wm.yaml
     cs.store(group="planner", name="dino_wm_cem_schema", node=CEMConfig)          # configs/planner/dino_wm_cem.yaml

@@ -50,9 +50,18 @@ import torch
 import torch.nn as nn
 from omegaconf import OmegaConf
 
-from kwm.config.schema import DiagnosticsSuiteConfig, PushTDataConfig
+from kwm.config.schema import DiagnosticsSuiteConfig
 from kwm.data.datasets import PushTTrajectories, read_video
 from kwm.progress import log, stage
+from kwm.suites.probes import (
+    RidgeModel as _RidgeModel,
+    fit_ridge as _fit_ridge,
+    load_pusht_trajs as _load_trajs,
+    pack_pose_targets as _pack_pose_targets,
+    sample_rollout_starts as _sample_rollout_starts,
+    score_angle_predictions as _score_angle_predictions,
+    score_pos_predictions as _score_pos_predictions,
+)
 from kwm.train import derive_seed
 
 REQUIRED_MODEL_ATTRS = (
@@ -110,16 +119,6 @@ def _validate_inputs(cfg, model) -> DiagnosticsSuiteConfig:
     if cfg.data.name != "pusht":
         raise ValueError(f"suite=diagnostics supports data.name='pusht'; got {cfg.data.name!r}")
     return suite_cfg
-
-
-def _load_trajs(data_cfg: Any, split: str, n_episodes: int) -> PushTTrajectories:
-    """Load up to ``n_episodes`` raw trajectories from ``data_cfg.root/<split>``."""
-    resolved = OmegaConf.to_object(
-        OmegaConf.merge(OmegaConf.structured(PushTDataConfig), OmegaConf.to_container(data_cfg, resolve=True))
-    )
-    cache = resolved.cache if resolved.use_cache else None
-    cap = n_episodes if resolved.n_episodes is None else min(n_episodes, resolved.n_episodes)
-    return PushTTrajectories(Path(resolved.root) / split, cache_dir=cache, n_episodes=cap)
 
 
 # ----------------------------------------------------------- closed loop
@@ -298,17 +297,6 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int) 
 # ----------------------------------------------------------- open loop
 
 
-def _sample_rollout_starts(ep_len: int, horizon: int, n_starts: int) -> list[int]:
-    """Choose up to ``n_starts`` evenly spaced start frames in an episode of length ``ep_len``."""
-    max_start = ep_len - 2                                        # at least 1 open-loop step must fit
-    if max_start < 0:
-        return []
-    full_end = ep_len - 1 - horizon                               # latest start that fits a full H-step rollout
-    hi = full_end if full_end >= n_starts - 1 else max_start
-    pts = np.linspace(0, max(hi, 0), min(n_starts, max_start + 1), dtype=int)
-    return sorted({int(p) for p in pts})
-
-
 def _evaluate_open_loop(model, episodes: list[_EpisodeData], horizon: int, n_starts: int,
                         device: torch.device) -> tuple[dict[str, Any], dict[int, list[tuple[np.ndarray, np.ndarray]]], float]:
     """Roll P open-loop from real closed-loop beliefs and compare against persistence and mean-obs baselines."""
@@ -484,79 +472,6 @@ def _compute_collapse_metrics(episodes: list[_EpisodeData], mean_patch_baseline:
 # --------------------------------------------------------- pose probes
 
 
-@dataclass
-class _RidgeModel:
-    """Closed-form centered ridge regression model (unpenalized intercept, single global RMS scale)."""
-
-    mu: np.ndarray     # (F,) feature mean
-    scale: float       # global RMS feature scale (keeps ridge dimensionless without amplifying dead dims)
-    W: np.ndarray      # (F, D_y) weights
-    y_mu: np.ndarray   # (D_y,) target mean
-
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Predict targets for features ``X (N, F) -> (N, D_y)``."""
-        return ((X.astype(np.float64) - self.mu) / self.scale) @ self.W + self.y_mu
-
-
-def _fit_ridge(X: np.ndarray, Y: np.ndarray, ridge: float) -> _RidgeModel:
-    """Fit centered ridge regression via primal (F <= N) or dual (N < F) linear solve.
-
-    All coordinates of ``K`` already share ``K_norm``'s scale, so scaling by one
-    global RMS factor keeps ``ridge`` dimensionless across norms (``rmsnorm`` vs.
-    ``sphericalnorm``) while letting L2 regularization suppress low-variance
-    or collapsed dimensions instead of blowing them up on validation.
-    """
-    X64 = X.astype(np.float64)
-    Y64 = Y.astype(np.float64)
-    mu = X64.mean(axis=0)
-    Xc = X64 - mu
-    scale = max(float(np.sqrt(np.mean(Xc ** 2))), 1e-6)
-    Z = Xc / scale                                                # (N, F)
-    y_mu = Y64.mean(axis=0)
-    Yc = Y64 - y_mu                                               # (N, D_y)
-    n, f = Z.shape
-    if f <= n:                                                    # primal form: solve (F, F) system
-        A = Z.T @ Z + ridge * np.eye(f)
-        W = np.linalg.solve(A, Z.T @ Yc)
-    else:                                                         # dual form (Woodbury): solve (N, N) system
-        A = Z @ Z.T + ridge * np.eye(n)
-        W = Z.T @ np.linalg.solve(A, Yc)
-    return _RidgeModel(mu=mu, scale=scale, W=W, y_mu=y_mu)
-
-
-def _r2_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    """Coefficient of determination R^2 across all target coordinates."""
-    ss_res = float(np.sum((y_true - y_pred) ** 2))
-    ss_tot = float(np.sum((y_true - y_true.mean(axis=0)) ** 2))
-    if ss_tot < 1e-12:
-        return 0.0
-    return 1.0 - ss_res / ss_tot
-
-
-def _score_pos_predictions(y_pred: np.ndarray, y_true: np.ndarray) -> dict[str, float]:
-    """Score 2D position predictions in board pixels (Euclidean RMSE, MAE, and R^2)."""
-    dist = np.linalg.norm(y_pred - y_true, axis=-1)               # Euclidean pixel error per state
-    return {
-        "rmse_px": float(np.sqrt(np.mean(dist ** 2))),
-        "mae_px": float(np.mean(dist)),
-        "r2": _r2_score(y_true, y_pred),
-    }
-
-
-def _score_angle_predictions(y_pred: np.ndarray, angles: np.ndarray) -> dict[str, float]:
-    """Score (cos, sin) orientation predictions with wrapped angular error in degrees."""
-    y_true = np.stack([np.cos(angles), np.sin(angles)], axis=-1).astype(np.float64)
-    pred_ang = np.arctan2(y_pred[:, 1], y_pred[:, 0])
-    # Shortest signed angular difference on [-pi, pi], converted to degrees.
-    diff_rad = np.arctan2(np.sin(pred_ang - angles), np.cos(pred_ang - angles))
-    diff_deg = np.abs(np.degrees(diff_rad))
-    return {
-        "mae_deg": float(np.mean(diff_deg)),
-        "rmse_deg": float(np.sqrt(np.mean(diff_deg ** 2))),
-        "r2_cos_sin": _r2_score(y_true, y_pred),
-    }
-
-
 def _eval_pos_probe(probe: _RidgeModel, X: np.ndarray, y_true: np.ndarray) -> tuple[dict[str, float], np.ndarray]:
     """Evaluate a 2D ridge position probe in board pixels (Euclidean RMSE, MAE, and R^2)."""
     y_pred = probe.predict(X)
@@ -699,12 +614,6 @@ class _CrossAttnPoseProbe(nn.Module):
                 preds.append(pb.float().cpu().numpy())
                 attns.append(ab.float().cpu().numpy())
         return np.concatenate(preds, axis=0).astype(np.float64), np.concatenate(attns, axis=0)
-
-
-def _pack_pose_targets(states: np.ndarray) -> np.ndarray:
-    """Pack raw Push-T states ``(N, 7)`` into ``(N, 3, 2)`` for ``[pusher_xy, block_xy, (cos, sin)]``."""
-    ang = np.stack([np.cos(states[:, 4]), np.sin(states[:, 4])], axis=-1)
-    return np.stack([states[:, 0:2], states[:, 2:4], ang], axis=1).astype(np.float32)
 
 
 def _fit_cross_attn_probes(

@@ -97,13 +97,14 @@ uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem pla
 
 ---
 
-## 4. Switching suites (`suite=plan`, `suite=viz`, `suite=diagnostics`) and plotting
+## 4. Switching suites (`suite=plan`, `suite=viz`, `suite=diagnostics`, `suite=rollout`) and plotting
 
 | Suite | Purpose | Key overrides |
 | --- | --- | --- |
 | `suite=plan` | Multi-goal Push-T benchmark (`kwm/suites/plan.py`). Writes one results JSON plus per-goal `.npz`, `.mp4`, and `.png`. | `suite.n_goals=50`, `suite.visualize=false` (skip videos/PNGs, keep `.npz`), `suite.modes=...` |
 | `suite=viz` | Single-goal run saved as an executed-vs-goal `.mp4`, a start/final/goal `.png`, and an `.npz` (`kwm/suites/viz.py`). | `suite.goal_index=7`, `suite.modes=...`, `suite.fps=10`, `suite.scale=2`, `suite.hold_seconds=1.0` |
 | `suite=diagnostics` | K-WM belief stability over full episodes, open-loop horizon error vs. baselines, collapse/RankMe/attention entropy, spatial patch error maps, and pooled ridge + 1-layer cross-attention pose probes (`kwm/suites/diagnostics.py`). Works directly on cached tokens without loading DINOv2. | `suite.n_episodes=...`, `suite.open_loop_horizon=...`, `suite.probe_episodes=0`, `suite.probe_attn_heads=0`, `suite.visualize=false` |
+| `suite=rollout` | Model-agnostic open-loop visual-patch rollout evaluation across `DinoWM` and `KWMPatch` (`kwm/suites/rollout.py`). Evaluates pusher px, T-block px, T-block angle deg, and visual patch MSE over `h = 0..H` using one shared frozen `PatchPoseTransformer` trained on real DINOv2 patches (`kwm/suites/probes.py`). | `suite.viz_target_layernorm=...`, `suite.context_mode=closed_loop\|single_frame`, `suite.open_loop_horizon=...`, `suite.n_episodes=...`, `suite.probe_episodes=...`, `suite.probe_dim=...`, `suite.probe_depth=...`, `suite.visualize=false` |
 
 ```bash
 # Multi-goal eval without rendering videos (faster):
@@ -114,6 +115,12 @@ uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=viz suite.goal_i
 
 # K-WM diagnostics (writes JSON + 4 PNGs under results/):
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
+
+# Model-agnostic open-loop visual-patch rollout comparison (DINO-WM vs. K-WM-Patch):
+uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth suite=rollout name=dino_wm
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=rollout name=kwm_patch
+uv run python -m kwm.plot_rollout results/dino_wm_rollout_<time> results/kwm_patch_rollout_<time> \
+    --labels "DINO-WM" "K-WM-Patch" -o rollout_comparison.png
 
 # Plot training curves from metrics.jsonl (single run or multi-run comparison) or launch TensorBoard:
 uv run python -m kwm.plot runs/kwm_patch_pusht/<time>

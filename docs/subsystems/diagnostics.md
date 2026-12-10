@@ -5,8 +5,13 @@ What to measure to know whether K-WM works, and what each failure looks like. Ev
 ```bash
 # Plot training curves (mean +/- std bands + validation) for one or more runs:
 uv run python -m kwm.plot runs/kwm_patch_pusht/<time>
-# Run closed-loop stability, open-loop horizon error, collapse/RankMe, patch error maps, and ridge pose probes:
+# Run K-WM filter diagnostics (closed-loop stability, collapse/RankMe, patch error maps, K probes):
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
+# Compare DINO-WM vs. K-WM-Patch open-loop visual-patch rollouts in one shared DINOv2 space:
+uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth suite=rollout name=dino_wm
+uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=rollout name=kwm_patch
+uv run python -m kwm.plot_rollout results/dino_wm_rollout_<time> results/kwm_patch_rollout_<time> \
+    --labels "DINO-WM" "K-WM-Patch" --out rollout_comparison.png
 ```
 
 ## Rollout error against horizon (first diagnostic)
@@ -16,6 +21,7 @@ From the real-loop belief on held-out episodes, roll **P** open-loop for H steps
 - **Observation grounding error:** `D_vis(K_hat)` vs. `visual_target(O["visual"])` and `D_prop(K_hat)` vs. `O["proprio"]` for `kwm_patch` (the two sub-heads of multimodal **D**), or `H(K_hat)` vs. `E(O)` for planned `kwm_lp`.
 - **Agent-state recovery across variants:** for `kwm_lp` (which drops **D**, including **D**\_prop), agent-state accuracy is compared directly against `kwm_patch` via the stop-gradient pose probes below.
 - **Baselines on the same plot:** predicting the mean observation target, and predicting "nothing changes" (the last real observation).
+- **Cross-model visual-patch comparison (`suite=rollout` + `kwm.plot_rollout`):** [`kwm/suites/rollout.py`](../../kwm/suites/rollout.py) (configured by `RolloutSuiteConfig` in [`kwm/config/schema.py`](../../kwm/config/schema.py)) evaluates any patch-predicting model (`DinoWM`, `KWMPatch`) in one shared DINOv2 patch space (`suite.viz_target_layernorm`) using one shared frozen `PatchPoseTransformer` ([`kwm/suites/probes.py`](../../kwm/suites/probes.py)) fit purely on real training-split DINOv2 patches. This removes per-model probe asymmetry across `h = 0..H` for pusher position (px), T-block position (px), T-block orientation (deg), and visual patch MSE. Models trained with `decoder.viz_target_layernorm=true` fail loudly under `suite.viz_target_layernorm=false`, and [`kwm/plot_rollout.py`](../../kwm/plot_rollout.py) fails loudly if runs being compared differ in protocol.
 
 ## Collapse signals
 
