@@ -50,9 +50,11 @@ from kwm.suites.viz import write_goal_media
 def run(cfg, model, device: torch.device) -> dict[str, Any]:
     """Run DINO-WM's Push-T planning eval. ``cfg`` is the whole eval config.
 
-    Returns {"n_goals", "seed", "planner", and per mode ("open_loop", "mpc")
-    a summary with success_rate, mean_state_dist, per-goal lists and seconds}.
-    kwm/eval.py writes it to a JSON file.
+    Returns {"n_goals", "seed", "goal_indices", "goal_seeds", "setup_seconds",
+    "suite_settings", "planner", "episodes_dir", and per mode ("open_loop",
+    "mpc") a summary with success_rate, state_dist, position/angle error
+    breakdowns, action stats, CEM cost curves, work counts, seconds, and
+    detailed per-plan/per-step timing}. kwm/eval.py writes it to results.json.
     """
     s, p = cfg.suite, cfg.planner                           # configs/suite/plan.yaml and configs/planner/{dino_wm_cem,belief_cem}.yaml
     valid = ("open_loop", "mpc")
@@ -71,28 +73,54 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     if getattr(model, "encoder", None) is None:             # simulator always produces raw RGB frames
         raise ValueError("suite=plan requires an image encoder (model.encoder is None); "
                          "re-run with model.load_encoder=true")
+    t_setup = time.perf_counter()
     g = setup_goals(cfg, model, device, s.n_goals)          # steps 1 and 2: 50 goals, replayed
+    setup_seconds = time.perf_counter() - t_setup
     model.eval()                                            # no dropout while planning
     folder = out_stem(cfg)                                  # one .npz per goal and mode goes in here
-    results: dict[str, Any] = {"n_goals": s.n_goals, "seed": s.seed,
-                               "planner": OmegaConf.to_container(p, resolve=True),
-                               "episodes_dir": str(folder)}  # filled in per mode below
+    results: dict[str, Any] = {
+        "n_goals": int(s.n_goals),
+        "seed": int(s.seed),
+        "goal_indices": [int(i) for i in g.goal_indices],
+        "goal_seeds": [int(sd) for sd in g.seeds],
+        "setup_seconds": float(setup_seconds),
+        "suite_settings": {
+            "modes": list(s.modes),
+            "max_replans": None if s.max_replans is None else int(s.max_replans),
+            "chunks_per_replan": int(s.chunks_per_replan),
+            "sim_early_stop": bool(s.sim_early_stop),
+            "frameskip": int(model.cfg.frameskip),
+            "goal_horizon": int(s.env.goal_horizon),
+            "visualize": bool(s.visualize),
+        },
+        "planner": OmegaConf.to_container(p, resolve=True),
+        "episodes_dir": str(folder),
+    }  # filled in per mode below
 
     # Step 3, once per mode, in a fixed order.
     for mode in valid:
         if mode not in s.modes:
             continue
-        t0 = time.time()                                    # wall-clock timing for this mode
         runner, m = run_mode(mode, cfg, model, g, cem, device)
-        res = _summary(m, time.time() - t0)                 # success rate, mean distance, per-goal lists, time
+        t_save = time.perf_counter()
         with stage(f"[plan] saving {s.n_goals} {mode} episodes to {folder}"):
             save_episodes(folder, cfg, g, runner, m, mode, range(s.n_goals), model.cfg.frameskip)
+        save_seconds = time.perf_counter() - t_save
+        viz_seconds = 0.0
         if s.visualize:
+            t_viz = time.perf_counter()
             _write_media(folder, g, runner, m, mode, s, model.cfg.frameskip)
+            viz_seconds = time.perf_counter() - t_viz
+        res = _summary(m, save_seconds=save_seconds, visualize_seconds=viz_seconds)
         if mode == "mpc":
-            res["replans"] = m["replans"]                   # how many replans ran in total
+            res["replans"] = int(m["replans"])              # how many replans ran in total
             # JSON has no inf: None = never succeeded
-            res["replans_to_success"] = [None if np.isinf(r) else int(r) for r in m["replans_to_success"]]
+            r2s = [None if np.isinf(r) else int(r) for r in m["replans_to_success"]]
+            res["replans_to_success"] = r2s
+            solved_r = [r for r in r2s if r is not None]
+            res["mean_replans_to_success"] = float(np.mean(solved_r)) if solved_r else None
+            if "by_replan" in m["state_errors"]:
+                res["by_replan"] = m["state_errors"]["by_replan"]
         results[mode] = res
         extra = f" after {m['replans']} replans" if mode == "mpc" else ""
         log(f"[plan] {mode} success {res['success_rate']:.3f}{extra}, in {fmt_time(res['seconds'])}")
@@ -113,12 +141,45 @@ def _write_media(folder: Path, g: GoalSet, runner: ReplayFromStart, m: dict[str,
                              float(m["state_dist"][j]), s, frameskip)
 
 
-def _summary(metrics: dict[str, np.ndarray], seconds: float) -> dict[str, Any]:
-    """Per-goal metrics -> JSON-friendly summary (plain floats and lists, no NumPy types)."""
+def _summary(metrics: dict[str, Any], save_seconds: float = 0.0, visualize_seconds: float = 0.0) -> dict[str, Any]:
+    """Per-goal metrics, timing, counts, CEM costs, and state errors -> JSON-friendly summary."""
+    succ = [bool(x) for x in metrics["success"]]
+    n_solved = int(sum(succ))
+    se = metrics["state_errors"]
+    timing = {
+        **metrics["timing"],
+        "save_episodes_seconds": float(save_seconds),
+        "visualize_seconds": float(visualize_seconds),
+    }
     return {
-        "success_rate": float(np.mean(metrics["success"])),        # the primary metric
+        "success_rate": float(np.mean(metrics["success"])),        # the primary metric (sticky for MPC)
+        "n_solved": n_solved,
+        "n_failed": len(succ) - n_solved,
+        "final_success_rate": se["final_success_rate"],            # non-sticky success at the final state
+        "pos_success_rate": se["pos_success_rate"],                # fraction passing 4D position norm < 20 px
+        "angle_success_rate": se["angle_success_rate"],            # fraction passing T-block angle < 20 deg
         "mean_state_dist": float(np.mean(metrics["state_dist"])),  # the secondary metric
-        "success": [bool(x) for x in metrics["success"]],          # per goal
+        "state_dist_stats": se["state_dist_stats"],                # mean, std, median, min, max
+        "success": succ,                                           # per goal (sticky for MPC)
+        "final_success": se["final_success"],                      # per goal (final state)
+        "pos_success": se["pos_success"],                          # per goal (< 20 px)
+        "angle_success": se["angle_success"],                      # per goal (< 20 deg)
         "state_dist": [float(x) for x in metrics["state_dist"]],   # per goal
-        "seconds": seconds,                                        # wall-clock time of the mode
+        "pos_error_px": se["pos_error_px"],                        # 4D (agent + block) Euclidean error
+        "pusher_pos_error_px": se["pusher_pos_error_px"],          # 2D pusher (x, y) error
+        "block_pos_error_px": se["block_pos_error_px"],            # 2D T-block (x, y) error
+        "block_angle_error_deg": se["block_angle_error_deg"],      # wrapped T-block angle error (deg)
+        "init_state_dist": se["init_state_dist"],                  # starting distance from start to goal
+        "init_pos_error_px": se["init_pos_error_px"],
+        "init_block_pos_error_px": se["init_block_pos_error_px"],
+        "init_block_angle_error_deg": se["init_block_angle_error_deg"],
+        "best_state_dist": se["best_state_dist"],                  # closest state reached during episode
+        "best_pos_error_px": se["best_pos_error_px"],
+        "best_block_angle_error_deg": se["best_block_angle_error_deg"],
+        "state_dist_reduction": se["state_dist_reduction"],        # init_state_dist - final state_dist
+        "action_stats": metrics["action_stats"],                   # executed action magnitudes (env units)
+        "cem_cost": metrics["cem_cost"],                           # CEM cost curves & per-goal final costs
+        "counts": metrics["counts"],                               # plans, replans, CEM iters, rollouts, steps
+        "seconds": float(metrics["seconds"]),                      # wall-clock time of the mode
+        "timing": timing,                                          # full per-plan, per-step, and steady-state timing
     }

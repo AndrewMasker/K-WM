@@ -1128,3 +1128,131 @@ def test_early_validation_for_suites_data_and_train(fake_pusht, fake_dino, tmp_p
         ])
         with pytest.raises(ValueError, match="requires an image encoder"):
             evaluate(no_enc)
+
+
+def test_state_error_and_action_summaries_match_hand_computation():
+    """summarize_state_errors and summarize_actions match exact hand-computed norms, angle wrap, and overshoot."""
+    from kwm.suites.common import summarize_actions, summarize_state_errors
+
+    # Two goals: goal 0 finishes within < 20 px and < 20 deg (wrapped across 2*pi);
+    # goal 1 passes right through the goal at step 1 then overshoots at step 2.
+    init_states = np.array([
+        [100.0, 100.0, 200.0, 200.0, 0.0, 0.0, 0.0],
+        [100.0, 100.0, 200.0, 200.0, 1.0, 0.0, 0.0],
+    ], dtype=np.float32)
+    goal_states = np.array([
+        [100.0, 100.0, 200.0, 200.0, 0.05, 0.0, 0.0],
+        [110.0, 110.0, 210.0, 210.0, 1.5, 0.0, 0.0],
+    ], dtype=np.float32)
+    states = np.array([
+        [
+            init_states[0],
+            [103.0, 104.0, 200.0, 200.0, 2 * np.pi - 0.05, 0.0, 0.0],   # step 1
+            [103.0, 104.0, 200.0, 200.0, 2 * np.pi - 0.05, 0.0, 0.0],   # step 2 (final): pusher err 5, angle err 0.1 rad
+        ],
+        [
+            init_states[1],
+            goal_states[1].copy(),                                       # step 1: exact hit (best_state_dist == 0)
+            [140.0, 150.0, 210.0, 210.0, 1.5 + np.pi / 2, 0.0, 0.0],    # step 2 (final): pusher err 50, angle err 90 deg
+        ],
+    ], dtype=np.float32)
+
+    se = summarize_state_errors(init_states, goal_states, states, replan_end_indices=[1, 2])
+    assert se["pos_success"] == [True, False] and se["angle_success"] == [True, False]
+    assert se["final_success_rate"] == pytest.approx(0.5)
+    assert se["pusher_pos_error_px"]["per_goal"] == pytest.approx([5.0, 50.0], abs=1e-5)
+    assert se["block_pos_error_px"]["per_goal"] == pytest.approx([0.0, 0.0], abs=1e-5)
+    assert se["pos_error_px"]["per_goal"] == pytest.approx([5.0, 50.0], abs=1e-5)
+    assert se["block_angle_error_deg"]["per_goal"] == pytest.approx([np.degrees(0.1), 90.0], abs=1e-4)
+    assert se["best_state_dist"]["per_goal"][1] == pytest.approx(0.0, abs=1e-6)
+    assert se["best_state_dist"]["env_step_per_goal"][1] == 1            # detected overshoot from step 1 -> step 2
+    assert se["by_replan"]["env_step"] == [1, 2]
+    assert se["by_replan"]["mean_pos_error_px"] == pytest.approx([2.5, 27.5], abs=1e-5)
+
+    acts = np.array([[[3.0, 4.0], [0.0, 0.0]]], dtype=np.float32)       # norms [5, 0] -> mean 2.5, max 5, abs_max 4
+    astats = summarize_actions(acts)
+    assert astats["l2_norm_mean"] == pytest.approx(2.5)
+    assert astats["l2_norm_max"] == pytest.approx(5.0)
+    assert astats["abs_max"] == pytest.approx(4.0)
+
+
+def test_eval_results_include_metadata_timing_and_error_breakdowns(fake_pusht, fake_dino, tmp_path, monkeypatch):
+    """suite=plan and suite=viz persist provenance, timing per plan/step, counts, CEM cost traces, and error breakdowns."""
+    import json
+
+    from kwm.eval import evaluate
+    from kwm.train import train
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    train(compose_cfg("train", [
+        f"data.root={fake_pusht}", "train.steps=2", "train.batch_size=2", "train.num_workers=0",
+        "train.val_batches=1", "train.tensorboard=false", "train.device=cpu", *TINY_MODEL,
+    ]))
+
+    # 1. suite=plan (open_loop + mpc) with opt_steps=3 so steady-state timing excludes iter 1.
+    plan_res = evaluate(compose_cfg("eval", [
+        f"run={run_dir}", "checkpoint=best.pt", "suite=plan", "suite.n_goals=2",
+        "suite.modes=[open_loop,mpc]", "suite.max_replans=2", "suite.visualize=false",
+        "planner.opt_steps=3", "planner.num_samples=6", "planner.topk=2", "planner.horizon=5",
+        f"results_dir={tmp_path / 'plan_results'}", "device=cpu",
+    ]))
+    (plan_json,) = (tmp_path / "plan_results").glob("*/results.json")
+    loaded = json.loads(plan_json.read_text())
+
+    # Top-level eval metadata.
+    assert isinstance(loaded["timestamp"], str) and "T" in loaded["timestamp"]
+    assert set(loaded["git"]) == {"commit", "branch", "dirty"}
+    assert loaded["system"]["device"] == "cpu" and loaded["system"]["peak_gpu_memory_mb"] is None
+    assert loaded["model"]["name"] == "dino_wm" and loaded["model"]["n_params"] > 0
+    assert loaded["model"]["checkpoint_epoch"] == 1 and loaded["model"]["checkpoint_step"] == 2
+    assert loaded["model"]["checkpoint_val_loss"] is not None
+    assert loaded["eval_timing"]["total_seconds"] >= loaded["eval_timing"]["suite_seconds"] >= 0.0
+    assert loaded["setup_seconds"] >= 0.0 and loaded["goal_indices"] == [0, 1] and len(loaded["goal_seeds"]) == 2
+
+    # Per-mode counts, timing identities, CEM cost history, and decomposed state errors.
+    for mode in ("open_loop", "mpc"):
+        r = loaded[mode]
+        c, t = r["counts"], r["timing"]
+        n_rep = 1 if mode == "open_loop" else r["replans"]
+        assert r["n_solved"] + r["n_failed"] == 2
+        assert r["seconds"] == pytest.approx(t["total_seconds"])
+        assert c["total_plans"] == 2 * n_rep
+        assert c["total_cem_iters"] == 3 * n_rep
+        assert c["imagined_rollouts"] == c["total_cem_iters"] * 2 * 6
+        assert c["imagined_model_steps"] == c["imagined_rollouts"] * 5
+        assert c["total_executed_model_steps"] == 2 * 5 * n_rep
+        assert c["total_executed_env_steps"] == c["total_executed_model_steps"] * 5
+        assert t["sec_per_plan"] == pytest.approx(t["total_seconds"] / c["total_plans"])
+        assert t["sec_per_executed_model_step"] == pytest.approx(t["total_seconds"] / c["total_executed_model_steps"])
+        assert t["sec_per_executed_env_step"] == pytest.approx(t["total_seconds"] / c["total_executed_env_steps"])
+        assert t["sec_per_cem_iter_batch"] == pytest.approx(t["plan_seconds"] / c["total_cem_iters"])
+        assert t["sec_per_cem_iter_per_goal"] == pytest.approx(t["plan_seconds"] / (c["total_cem_iters"] * 2))
+        assert t["first_iter_seconds"] is not None and t["steady_sec_per_cem_iter_batch"] is not None
+        assert t["steady_sec_per_plan"] is not None and t["ms_per_imagined_model_step"] >= 0.0
+        assert len(t["replan_plan_seconds"]) == n_rep and len(t["cem_iter_seconds"]) == n_rep
+        assert len(r["cem_cost"]["final_per_goal_cost"]) == 2
+        assert r["cem_cost"]["init_mean_cost"] is not None and r["cem_cost"]["final_mean_cost"] is not None
+        for k in ("pos_error_px", "pusher_pos_error_px", "block_pos_error_px", "block_angle_error_deg",
+                  "init_state_dist", "best_state_dist", "state_dist_reduction"):
+            assert len(r[k]["per_goal"]) == 2 and np.isfinite(r[k]["mean"])
+        assert r["action_stats"]["l2_norm_mean"] >= 0.0
+    assert len(loaded["mpc"]["by_replan"]["mean_state_dist"]) == loaded["mpc"]["replans"]
+    assert len(loaded["mpc"]["by_replan"]["cumulative_success_rate"]) == loaded["mpc"]["replans"]
+
+    # 2. suite=viz records timing, counts, CEM costs, and single-goal error breakdowns.
+    viz_res = evaluate(compose_cfg("eval", [
+        f"run={run_dir}", "suite=viz", "suite.goal_index=1", "suite.modes=[open_loop,mpc]",
+        "suite.max_replans=2", "suite.hold_seconds=0.5", "planner.opt_steps=2", "planner.num_samples=4",
+        "planner.topk=2", f"results_dir={tmp_path / 'viz_results'}", "device=cpu",
+    ]))
+    assert viz_res["setup_seconds"] >= 0.0
+    for mode in ("open_loop", "mpc"):
+        rv = viz_res[mode]
+        assert rv["seconds"] == pytest.approx(rv["timing"]["total_seconds"])
+        assert rv["timing"]["media_seconds"] >= 0.0 and rv["timing"]["sec_per_plan"] >= 0.0
+        assert rv["counts"]["n_goals"] == 1
+        assert np.isfinite(rv["pos_error_px"]) and np.isfinite(rv["block_angle_error_deg"])
+        assert np.isfinite(rv["best_state_dist"]) and rv["best_state_dist"] <= rv["state_dist"] + 1e-6
+    assert plan_res["open_loop"]["seconds"] == pytest.approx(loaded["open_loop"]["seconds"])

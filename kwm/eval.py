@@ -25,11 +25,15 @@ group, which is how DINO-WM's released checkpoint is evaluated
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
+import platform
+import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import hydra
 from hydra.core.hydra_config import HydraConfig
@@ -40,13 +44,58 @@ from kwm.config.schema import register_schemas
 from kwm.perf import apply_perf, format_perf, perf_summary_dict, resolve_perf
 from kwm.progress import fmt_time, log, stage
 from kwm.registry import build_model, get_suite
-from kwm.runs import load_run, save_config
+from kwm.runs import CheckpointState, load_run, save_config
 from kwm.train import pick_device, seed_everything
 
 register_schemas()          # before Hydra composes configs/eval.yaml
 
-_CONFIGS_DIR = Path(__file__).resolve().parent.parent / "configs"  # repo configs/ root
-_INJECTED_MODEL_OVERRIDE: str | None = None                        # set by _cli_main() when run= supplies the model schema
+_REPO_ROOT = Path(__file__).resolve().parent.parent                 # repo root (for configs/ and git metadata)
+_CONFIGS_DIR = _REPO_ROOT / "configs"                               # repo configs/ root
+_INJECTED_MODEL_OVERRIDE: str | None = None                         # set by _cli_main() when run= supplies the model schema
+
+
+def _sync(device: torch.device) -> None:
+    """Flush queued CUDA kernels before taking a coarse wall-clock timestamp."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _git_info() -> dict[str, Any]:
+    """Best-effort git commit, branch, and dirty flag for provenance in ``results.json``."""
+    def _run(*args: str) -> str | None:
+        try:
+            out = subprocess.check_output(
+                ["git", *args], cwd=_REPO_ROOT, stderr=subprocess.DEVNULL, text=True, timeout=2.0,
+            )
+            return out.strip()
+        except (OSError, subprocess.SubprocessError):               # git missing, not a repo, or timed out
+            return None
+
+    commit = _run("rev-parse", "HEAD")
+    branch = _run("rev-parse", "--abbrev-ref", "HEAD")
+    status = _run("status", "--porcelain")
+    return {
+        "commit": commit,
+        "branch": branch,
+        "dirty": None if status is None else bool(status),
+    }
+
+
+def _system_info(device: torch.device, peak_gpu_memory_mb: float | None = None) -> dict[str, Any]:
+    """Hardware and runtime metadata for interpreting timing and reproducibility."""
+    is_cuda = device.type == "cuda"
+    gpu_name = torch.cuda.get_device_name(device) if is_cuda else None
+    gpu_mem_gb = round(torch.cuda.get_device_properties(device).total_memory / (1024 ** 3), 2) if is_cuda else None
+    return {
+        "device": str(device),
+        "gpu_name": gpu_name,
+        "gpu_memory_gb": gpu_mem_gb,
+        "peak_gpu_memory_mb": peak_gpu_memory_mb,
+        "cuda_version": torch.version.cuda,
+        "torch_version": torch.__version__,
+        "python_version": platform.python_version(),
+        "hostname": socket.gethostname(),
+    }
 
 
 def run_overrides(run: str | None, overrides: Sequence[str]) -> list[str]:
@@ -113,7 +162,8 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = (), *, name_overridden:
     ``overrides`` are applied on top of a run's saved config (see ``run_overrides``);
     they are ignored without ``run=``, where Hydra has already applied them.
     """
-    t_start = time.time()
+    t_start = time.perf_counter()
+    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     seed_everything(cfg.seed)                                  # reproducible evaluation
     device = pick_device(cfg.device)                           # cuda if available
     perf = resolve_perf(cfg.perf, device)                      # TF32/bf16 flags, attention, compile, rollout batching
@@ -122,6 +172,8 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = (), *, name_overridden:
     gpu = f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""
     log(f"[eval] suite {cfg.suite.name}, device {device}{gpu}")
     log(f"[eval] perf: {format_perf(perf, include_eval=True)}")
+    t_model = time.perf_counter()
+    ckpt_state: CheckpointState | None = None
     if cfg.run is not None:                                    # evaluate a model trained by kwm.train
         effective_overrides = list(overrides)
         has_load_enc = any(o.split("=", 1)[0].lstrip("+~") == "model.load_encoder" for o in effective_overrides)
@@ -138,7 +190,9 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = (), *, name_overridden:
         if effective_overrides:
             log(f"[eval] applying {' '.join(effective_overrides)} on top of the run's config")
         with stage(f"[eval] loading {cfg.run} ({cfg.checkpoint})"):
-            run_cfg, model = load_run(cfg.run, cfg.checkpoint, overrides=effective_overrides)
+            run_cfg, model, ckpt_state = load_run(
+                cfg.run, cfg.checkpoint, overrides=effective_overrides, return_state=True,
+            )
         with open_dict(cfg):                                   # the run decides what the model and its data are
             cfg.model, cfg.data = run_cfg.model, run_cfg.data  # record what was really evaluated
             # Avoid silently labeling a non-default run (e.g. kwm_patch_pusht) as dino_wm_pusht in results/.
@@ -151,6 +205,8 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = (), *, name_overridden:
             model = build_model(OmegaConf.to_container(cfg.model, resolve=True))
     model = model.to(device).eval()                            # evaluation mode: dropout off
     apply_perf(model, perf)                                    # attention backend and torch.compile (after weights load)
+    _sync(device)
+    model_load_seconds = time.perf_counter() - t_model
     n_params = sum(p.numel() for p in model.parameters())
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     log(f"[eval] model: {n_params / 1e6:.1f}M parameters ({n_train / 1e6:.1f}M trainable)")
@@ -161,16 +217,48 @@ def evaluate(cfg: DictConfig, overrides: Sequence[str] = (), *, name_overridden:
         cfg.out_stem = str(stem)
     # Every suite has the signature (whole eval config, model, device) -> dict of results.
     # inference_mode disables both autograd and tensor version/view tracking for lower CPU overhead.
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)             # track peak VRAM used by the suite itself
+    t_suite = time.perf_counter()
     with torch.inference_mode(), torch.autocast(**perf.amp):   # bf16 on CUDA when enabled, no-op otherwise
-        results = suite_fn(cfg, model, device)
-    # Record what was evaluated (and which perf settings ran) next to the numbers.
-    results = {"name": cfg.name, "suite": cfg.suite.name, "run": cfg.run,
-               "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint,
-               "perf": perf_summary_dict(perf), **results}
+        suite_results = suite_fn(cfg, model, device)
+    _sync(device)
+    suite_seconds = time.perf_counter() - t_suite
+    peak_gpu_mb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 2) if device.type == "cuda" else None
+    total_seconds = time.perf_counter() - t_start
+
+    model_info: dict[str, Any] = {
+        "name": str(cfg.model.name),
+        "n_params": int(n_params),
+        "n_trainable_params": int(n_train),
+        "checkpoint_epoch": None if ckpt_state is None else ckpt_state.epoch,
+        "checkpoint_step": None if ckpt_state is None else ckpt_state.step,
+        "checkpoint_val_loss": None if ckpt_state is None else ckpt_state.val_total_loss,
+        "checkpoint_best_val_loss": None if ckpt_state is None else ckpt_state.best_val_loss,
+    }
+    eval_timing = {
+        "total_seconds": total_seconds,
+        "model_load_seconds": model_load_seconds,
+        "suite_seconds": suite_seconds,
+    }
+    # Record what was evaluated (hardware, git revision, model stats, perf, timing) next to the suite numbers.
+    results = {
+        "name": cfg.name,
+        "suite": cfg.suite.name,
+        "timestamp": timestamp,
+        "run": cfg.run,
+        "checkpoint": cfg.model.get("checkpoint") if cfg.run is None else cfg.checkpoint,
+        "git": _git_info(),
+        "system": _system_info(device, peak_gpu_memory_mb=peak_gpu_mb),
+        "model": model_info,
+        "perf": perf_summary_dict(perf),
+        "eval_timing": eval_timing,
+        **suite_results,
+    }
     save_config(stem, cfg)                                     # full resolved eval, model, data, suite, planner and perf config
     out = stem / "results.json"                                # e.g. results/dino_wm_pusht_plan_20261129_150000/results.json
     out.write_text(json.dumps(results, indent=2))              # human-readable JSON
-    log(f"[eval] results written to {out} ({fmt_time(time.time() - t_start)} in all)")
+    log(f"[eval] results written to {out} ({fmt_time(total_seconds)} in all)")
     return results
 
 

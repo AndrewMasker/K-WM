@@ -179,10 +179,21 @@ def test_rollout_suite_end_to_end_dino_wm_and_kwm_patch_and_comparison_plot(fake
     assert kwm_res["model_visual_space"] == "layernorm" and kwm_res["post_layernorm_applied"] is False
     assert kwm_res["rollout"]["horizons"] == [0, 1, 2, 3, 4]
     for key in ("visual_mse", "visual_mse_std", "persist_visual_mse", "mean_visual_mse",
+                "visual_cosine_sim", "visual_cosine_sim_std", "persist_visual_cosine_sim",
+                "visual_mse_over_mean",
                 "pusher_rmse_px", "block_rmse_px", "angle_mae_deg",
                 "oracle_pusher_rmse_px", "oracle_block_rmse_px", "oracle_angle_mae_deg",
                 "persist_pusher_rmse_px", "persist_block_rmse_px", "persist_angle_mae_deg"):
         assert len(kwm_res["rollout"][key]) == 5 and all(np.isfinite(kwm_res["rollout"][key]))
+    assert dino_res["rollout"]["visual_cosine_sim"][0] == pytest.approx(1.0, abs=1e-5)
+    assert kwm_res["rollout"]["visual_mse_over_persist"][0] is None
+    assert all(np.isfinite(x) for x in kwm_res["rollout"]["visual_mse_over_persist"][1:])
+    for res in (dino_res, kwm_res):
+        assert res["rollout_summary"]["h0"]["horizon"] == 0 and res["rollout_summary"]["h_last"]["horizon"] == 4
+        assert np.isfinite(res["rollout_summary"]["mean_h1_to_H"]["visual_mse"])
+        assert res["counts"]["n_rollouts"] > 0 and res["counts"]["n_predict_steps"] > 0
+        assert res["timing"]["total_seconds"] >= 0.0 and res["timing"]["ms_per_predict_step"] >= 0.0
+        assert res["val_episode_indices"] == [0, 1] and len(res["train_episode_indices"]) == 3
 
     # Both runs evaluated the exact same frozen visual-patch probe and baselines on identical val frames.
     assert dino_res["rollout"]["oracle_pusher_rmse_px"] == pytest.approx(kwm_res["rollout"]["oracle_pusher_rmse_px"], abs=1e-4)

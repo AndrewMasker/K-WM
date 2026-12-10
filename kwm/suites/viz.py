@@ -25,12 +25,14 @@ For each mode in ``suite.modes`` it writes, into the folder
   by side, for a quick look without playing the video.
 
 The returned dict (written to JSON by kwm/eval.py) has, per mode, the
-success flag, the state distance and the paths of the three files.
+success flags, state/position/angle error breakdowns, action stats, CEM cost
+curves, work counts, timing breakdown, and the paths of the three files.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Any
 
 import cv2
@@ -68,27 +70,78 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         raise ValueError("suite=viz requires an image encoder (model.encoder is None); "
                          "re-run with model.load_encoder=true")
     # Sample goals 0..i in DINO-WM's order and keep only goal i.
+    t_setup = time.perf_counter()
     g = setup_goals(cfg, model, device, n=i + 1, keep=[i])
+    setup_seconds = time.perf_counter() - t_setup
     model.eval()                                             # no dropout while planning
     goal = g.obs["visual"][0, -1]                            # (224, 224, 3) uint8: the goal image
     out_dir = out_stem(cfg)                                  # results/<name>_viz_<time>/ (holds results.json, config.yaml, media)
     out_dir.mkdir(parents=True, exist_ok=True)
-    results: dict[str, Any] = {"goal_index": i, "seed": s.seed,
-                               "planner": OmegaConf.to_container(cfg.planner, resolve=True),
-                               "episodes_dir": str(out_dir)}
+    results: dict[str, Any] = {
+        "goal_index": i,
+        "goal_seed": int(g.seeds[0]),
+        "seed": int(s.seed),
+        "setup_seconds": float(setup_seconds),
+        "suite_settings": {
+            "modes": list(s.modes),
+            "max_replans": None if s.max_replans is None else int(s.max_replans),
+            "chunks_per_replan": int(s.chunks_per_replan),
+            "sim_early_stop": bool(s.sim_early_stop),
+            "frameskip": int(model.cfg.frameskip),
+            "goal_horizon": int(s.env.goal_horizon),
+        },
+        "planner": OmegaConf.to_container(cfg.planner, resolve=True),
+        "episodes_dir": str(out_dir),
+    }
 
     for mode in s.modes:
         runner, m = run_mode(mode, cfg, model, g, cem, device)
         frames = runner.last_obs["visual"][0]                # (T + 1, 224, 224, 3): start, then every env step
         success, dist = bool(m["success"][0]), float(m["state_dist"][0])
 
+        t_save = time.perf_counter()
         episode = save_episodes(out_dir, cfg, g, runner, m, mode, [i], model.cfg.frameskip)[0]
+        save_seconds = time.perf_counter() - t_save
+        t_media = time.perf_counter()
         with stage(f"[viz] {mode}: writing a {len(frames)}-frame video and summary image"):
             video, image = write_goal_media(out_dir, i, mode, frames, goal, success, dist, s, model.cfg.frameskip)
-        res = {"success": success, "state_dist": dist, "env_steps": len(frames) - 1,
-               "video": str(video), "image": str(image), "episode": episode}
+        media_seconds = time.perf_counter() - t_media
+        se = m["state_errors"]
+        timing = {
+            **m["timing"],
+            "save_episode_seconds": float(save_seconds),
+            "media_seconds": float(media_seconds),
+        }
+        res: dict[str, Any] = {
+            "success": success,
+            "final_success": bool(se["final_success"][0]),
+            "pos_success": bool(se["pos_success"][0]),
+            "angle_success": bool(se["angle_success"][0]),
+            "state_dist": dist,
+            "pos_error_px": float(se["pos_error_px"]["per_goal"][0]),
+            "pusher_pos_error_px": float(se["pusher_pos_error_px"]["per_goal"][0]),
+            "block_pos_error_px": float(se["block_pos_error_px"]["per_goal"][0]),
+            "block_angle_error_deg": float(se["block_angle_error_deg"]["per_goal"][0]),
+            "init_state_dist": float(se["init_state_dist"]["per_goal"][0]),
+            "best_state_dist": float(se["best_state_dist"]["per_goal"][0]),
+            "best_state_dist_env_step": int(se["best_state_dist"]["env_step_per_goal"][0]),
+            "state_dist_reduction": float(se["state_dist_reduction"]["per_goal"][0]),
+            "env_steps": len(frames) - 1,
+            "action_stats": m["action_stats"],
+            "cem_cost": m["cem_cost"],
+            "counts": m["counts"],
+            "seconds": float(m["seconds"]),
+            "timing": timing,
+            "video": str(video),
+            "image": str(image),
+            "episode": episode,
+        }
         if mode == "mpc":
             res["replans"] = int(m["replans"])
+            r0 = m["replans_to_success"][0]
+            res["replans_to_success"] = None if np.isinf(r0) else int(r0)
+            if "by_replan" in se:
+                res["by_replan"] = se["by_replan"]
         results[mode] = res
         log(f"[viz] goal {i} {mode}: {'SUCCESS' if success else 'FAIL'} (state dist {dist:.1f})")
         log(f"[viz]   video   {video}\n[viz]   image   {image}\n[viz]   episode {episode}")

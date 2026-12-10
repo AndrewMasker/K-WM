@@ -40,6 +40,7 @@ When ``suite.visualize=true``, four PNG figures are written into
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -452,6 +453,8 @@ def _compute_collapse_metrics(episodes: list[_EpisodeData], mean_patch_baseline:
         "z_glob_std": z_glob_sum,
         "K_rankme": rankme,
         "K_rankme_ratio": rankme_ratio,
+        "K_dim": int(len(sv)),
+        "K_singular_values": [float(x) for x in sv],
         "K_token_cosine_sim": token_cos,
         "attn_n_kv": n_kv,
         "attn_entropy": float(ent_all.mean()),
@@ -980,15 +983,19 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
 
 def run(cfg, model, device: torch.device) -> dict[str, Any]:
     """Run all K-WM diagnostics on held-out episodes, write PNGs when enabled, and return the results dict."""
+    t_total = time.perf_counter()
     s = _validate_inputs(cfg, model)
     model.eval()                                                  # dropout and train-time noise off
 
     train_window_len, frameskip = model.train_window()
     rollout_steps = int(getattr(getattr(model, "cfg", None), "loss", None).rollout_steps) if hasattr(getattr(model, "cfg", None), "loss") else 0
 
+    t_load = time.perf_counter()
     with stage("[diagnostics] loading validation trajectories"):
         val_trajs = _load_trajs(cfg.data, "val", s.n_episodes)
+    val_load_seconds = time.perf_counter() - t_load
 
+    t_cl = time.perf_counter()
     with stage(f"[diagnostics] closed-loop filter on {len(val_trajs)} validation episodes"):
         val_episodes: list[_EpisodeData] = []
         for i in range(len(val_trajs)):
@@ -997,21 +1004,29 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
             )
             if ep is not None:
                 val_episodes.append(ep)
+    closed_loop_seconds = time.perf_counter() - t_cl
     if not val_episodes:
         raise ValueError(f"no validation episodes had at least 2 model steps (frameskip={frameskip})")
 
     closed_loop = _aggregate_step_curves(val_episodes, train_window_len)
 
+    t_ol = time.perf_counter()
     with stage(f"[diagnostics] open-loop rollouts (horizon={s.open_loop_horizon})"):
         open_loop, open_loop_pairs, mean_patch_baseline = _evaluate_open_loop(
             model, val_episodes, s.open_loop_horizon, s.n_rollout_starts, device,
         )
+    open_loop_seconds = time.perf_counter() - t_ol
 
+    t_col = time.perf_counter()
     collapse, collapse_arrays = _compute_collapse_metrics(val_episodes, mean_patch_baseline)
+    collapse_seconds = time.perf_counter() - t_col
 
     probes = None
     probe_scatter = None
+    n_train_probe_episodes = 0
+    probes_seconds = 0.0
     if s.probe_episodes > 0:
+        t_probes = time.perf_counter()
         with stage(f"[diagnostics] fitting pose probes on up to {s.probe_episodes} train episodes"):
             train_trajs = _load_trajs(cfg.data, "train", s.probe_episodes)
             train_episodes: list[_EpisodeData] = []
@@ -1021,6 +1036,7 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
                 )
                 if ep is not None:
                     train_episodes.append(ep)
+            n_train_probe_episodes = len(train_episodes)
             if train_episodes:
                 probes, probe_scatter, ol_probes = _evaluate_pose_probes(
                     train_episodes, val_episodes, open_loop_pairs, s.probe_ridge,
@@ -1037,17 +1053,50 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
                     open_loop.update(ol_attn)
                 else:
                     probes["cross_attn"] = None
+        probes_seconds = time.perf_counter() - t_probes
 
     plots: dict[str, str] = {}
     artifacts_dir: str | None = None
+    plot_seconds = 0.0
     if s.visualize and cfg.out_stem is not None:
         out_dir = Path(cfg.out_stem)
         artifacts_dir = str(out_dir)
+        t_plot = time.perf_counter()
         with stage(f"[diagnostics] writing plots to {out_dir}"):
             plots = _write_plots(
                 out_dir, closed_loop, open_loop, collapse, collapse_arrays, probes, probe_scatter,
                 val_episodes, val_trajs, train_window_len, rollout_steps, s.n_error_maps,
             )
+        plot_seconds = time.perf_counter() - t_plot
+
+    total_seconds = time.perf_counter() - t_total
+    n_val_frames = int(sum(ep.K_closed.shape[0] for ep in val_episodes))
+    n_cl_transitions = int(sum(ep.K_closed.shape[0] - 1 for ep in val_episodes))
+    ol_counts = open_loop.get("count", [])
+    n_ol_rollouts = int(ol_counts[0]) if ol_counts else 0
+    n_ol_steps = int(sum(ol_counts))
+    counts = {
+        "n_val_episodes": len(val_episodes),
+        "n_val_frames": n_val_frames,
+        "n_closed_loop_transitions": n_cl_transitions,
+        "n_open_loop_rollouts": n_ol_rollouts,
+        "n_open_loop_steps": n_ol_steps,
+        "n_train_probe_episodes": n_train_probe_episodes,
+    }
+    timing = {
+        "total_seconds": float(total_seconds),
+        "val_load_seconds": float(val_load_seconds),
+        "closed_loop_seconds": float(closed_loop_seconds),
+        "open_loop_seconds": float(open_loop_seconds),
+        "collapse_seconds": float(collapse_seconds),
+        "probes_seconds": float(probes_seconds),
+        "plot_seconds": float(plot_seconds),
+        "ms_per_closed_loop_step": float(1000.0 * closed_loop_seconds / n_cl_transitions) if n_cl_transitions > 0 else None,
+        "sec_per_closed_loop_step": float(closed_loop_seconds / n_cl_transitions) if n_cl_transitions > 0 else None,
+        "ms_per_open_loop_rollout": float(1000.0 * open_loop_seconds / n_ol_rollouts) if n_ol_rollouts > 0 else None,
+        "ms_per_open_loop_step": float(1000.0 * open_loop_seconds / n_ol_steps) if n_ol_steps > 0 else None,
+        "sec_per_open_loop_step": float(open_loop_seconds / n_ol_steps) if n_ol_steps > 0 else None,
+    }
 
     log(f"[diagnostics] closed-loop L_rec_viz={collapse['L_rec_viz_mean']:.4f} "
         f"(baseline={collapse['mean_patch_baseline_mse']:.4f}, ratio={collapse['L_rec_viz_over_baseline']:.3f}), "
@@ -1066,13 +1115,17 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
 
     return {
         "n_val_episodes": len(val_episodes),
+        "val_episode_indices": [int(ep.ep_idx) for ep in val_episodes],
         "max_closed_loop_steps": len(closed_loop["steps"]),
         "train_window_len": train_window_len,
+        "rollout_steps": rollout_steps,
         "frameskip": frameskip,
         "closed_loop": closed_loop,
         "open_loop": open_loop,
         "collapse": collapse,
         "probes": probes,
+        "counts": counts,
+        "timing": timing,
         "artifacts_dir": artifacts_dir,
         "plots": plots,
     }

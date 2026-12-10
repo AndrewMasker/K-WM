@@ -114,7 +114,12 @@ class ReplayFromStart:
         # and the saved episodes the states. None until the first execute.
         self.last_obs: dict[str, np.ndarray] | None = None
         self.states: np.ndarray | None = None
-        self.chunk_starts: list[int] = []  # env step at which each execute's actions begin (one per replan)
+        self.chunk_starts: list[int] = []          # env step at which each execute's actions begin (one per replan)
+        self.replan_end_indices: list[int] = []    # state index T_so_far after each execute (one per replan)
+        self.sim_seconds: float = 0.0              # wall-clock seconds spent in env.rollout() during execution
+        self.early_stop_sim_seconds: float = 0.0   # wall-clock seconds spent in env.rollout() during sim_early_stop
+        self.sim_calls: int = 0                    # number of execution replays run
+        self.sim_env_steps_replayed: int = 0       # cumulative env steps replayed across all execution rollouts
 
     def _append_and_replay(self, actions: torch.Tensor) -> tuple[int, dict[str, np.ndarray]]:
         """Append (B, t, 10) normalized model actions, replay from start, and return (chunk_start, obs)."""
@@ -123,7 +128,12 @@ class ReplayFromStart:
         # Append along time: (B, T_so_far + frameskip * t, 2)
         self.actions = np.concatenate([self.actions, denormalize_actions(actions, self.frameskip)], axis=1)
         # Replay everything from the start, as DINO-WM does
+        t_sim = time.perf_counter()
         obs, states = self.env.rollout(self.seeds, self.init_states, self.actions)
+        self.sim_seconds += time.perf_counter() - t_sim
+        self.sim_calls += 1
+        self.sim_env_steps_replayed += int(self.actions.shape[0] * self.actions.shape[1])
+        self.replan_end_indices.append(int(self.actions.shape[1]))
         self.cur_states = states[:, -1]                           # the state after the last action
         self.last_obs, self.states = obs, states                  # the whole episode so far, for viz and saved episodes
         return t0, obs
@@ -160,7 +170,9 @@ class ReplayFromStart:
         changing them.
         """
         # Try the plan in the simulator
+        t_sim = time.perf_counter()
         _, states = self.env.rollout(self.seeds, self.cur_states, denormalize_actions(mu, self.frameskip))
+        self.early_stop_sim_seconds += time.perf_counter() - t_sim
         return bool(self.env.eval_state(self.goal_states, states[:, -1])["success"].all())
 
 
@@ -283,7 +295,8 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig
     starts from identical states and reproducible noise regardless of whether
     another mode ran before it. Returns the runner (its ``last_obs`` holds every
     frame executed) and the per-goal metrics {"success", "state_dist"}, plus
-    "replans" and "replans_to_success" for MPC.
+    "replans" and "replans_to_success" for MPC, and detailed timing, count,
+    CEM cost, state-error, and action summaries.
     """
     s = cfg.suite
     if mode not in ("open_loop", "mpc"):
@@ -301,6 +314,9 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig
     use_belief = isinstance(cem, BeliefCEMConfig)
     # Match the model's device so torch.Generator lives on the same device as torch.randn(..., device=device).
     model_device = next(model.parameters()).device
+    if model_device.type == "cuda":
+        torch.cuda.synchronize(model_device)                # flush prior work before starting mode wall-clock
+    t_mode = time.perf_counter()
     if mode == "open_loop":
         if use_belief:
             init_gens, goal_gen, cem_gens = _belief_generators(s.seed, g.goal_indices, model_device)
@@ -334,6 +350,22 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig
         m["success"] = out["success"]                       # sticky: success at any replan counts
         m["replans"], m["replans_to_success"] = out["replans"], out["replans_to_success"]
         m["plans"] = out["plans"]                           # (replans, B, 5, 10)
+    if model_device.type == "cuda":
+        torch.cuda.synchronize(model_device)                # ensure all kernels finish before stopping clock
+    mode_seconds = time.perf_counter() - t_mode
+    n_replans = 1 if mode == "open_loop" else int(m["replans"])
+    chunks_per_replan = int(cem.horizon) if mode == "open_loop" else int(s.chunks_per_replan)
+    m["seconds"] = mode_seconds
+    m["counts"], m["timing"] = summarize_plan_timing(
+        mode, mode_seconds, report, runner, b, n_replans, cem, int(model.cfg.frameskip), chunks_per_replan,
+    )
+    m["cem_cost"] = summarize_cem_cost(mode, report)
+    m["state_errors"] = summarize_state_errors(
+        g.init_states, g.goal_states, runner.states,
+        replan_end_indices=runner.replan_end_indices if mode == "mpc" else None,
+        report=report if mode == "mpc" else None,
+    )
+    m["action_stats"] = summarize_actions(runner.actions)
     log(f"{tag} {mode}: executed {runner.actions.shape[1]} env steps; {_outcome_line(m)}")
     return runner, m
 
@@ -348,11 +380,13 @@ def _outcome_line(m: dict[str, Any]) -> str:
 
 
 class PlanReporter:
-    """Turns the planner's ``progress`` updates into console lines (kwm/progress.py).
+    """Turns the planner's ``progress`` updates into console lines (kwm/progress.py) and records timing/cost traces.
 
     One status line per CEM plan: iteration, goal, the cost falling from the
     first iteration's mean to the last finished one, elapsed time and ETA.
-    MPC gets a fresh line per replan and a summary line after each.
+    MPC gets a fresh line per replan and a summary line after each. Also tracks
+    per-iteration wall-clock durations and per-goal best CEM costs with zero
+    extra GPU synchronizations (every ``best`` value is already a Python float).
     """
 
     def __init__(self, prefix: str, max_replans: int | None = None):
@@ -362,15 +396,35 @@ class PlanReporter:
         self.replan: int | None = None   # which replan the current bar belongs to
         self.first_cost: float | None = None
         self._warmed = False             # first CEM plan may include torch.compile warmup on unit 1
+        self.plans: list[dict[str, Any]] = []  # one timing/cost trace dict per CEM plan (replan)
+        self._cur: dict[str, Any] | None = None
 
     def _open_bar(self, d: dict, warmup: int) -> None:
-        """Close any open bar and start a fresh ``Progress`` for this CEM plan."""
+        """Close any open bar and start a fresh ``Progress`` and trace record for this CEM plan."""
         self.close()
         r = d.get("replan")
         where = "" if r is None else f" replan {r}" + (f"/{self.max_replans}" if self.max_replans else "")
         unit = "goal" if d["goals"] > 1 else "it"
         self.bar = Progress(f"{self.prefix}{where} | CEM", d["iters"] * d["goals"], warmup=warmup, unit=unit)
         self.replan, self.first_cost = r, None
+        now = time.perf_counter()
+        self._cur = {
+            "replan": r,
+            "n_goals": int(d["goals"]),
+            "t_start": now,
+            "t_iter_start": now,
+            "t_cem_end": now,
+            "t_wall_end": None,
+            "iter_seconds": [],
+            "cost_history": [],
+            "cur_iter": 0,
+            "cur_iter_costs": [0.0] * int(d["goals"]),
+            "last_per_goal_costs": None,
+            "early_stopped_at_iter": None,
+            "solved": None,
+            "newly_solved": None,
+        }
+        self.plans.append(self._cur)
 
     def __call__(self, d: dict) -> None:
         """Handle one update from plan_cem / plan_mpc."""
@@ -379,8 +433,15 @@ class PlanReporter:
             self._open_bar(d, warmup=0 if self._warmed else 1)
             self._warmed = True
         elif "early_stop" in d:
+            if self._cur is not None:
+                self._cur["early_stopped_at_iter"] = int(d["early_stop"])
             self.close(f"simulator early stop after iteration {d['early_stop']}")
         elif "replan_done" in d:
+            now = time.perf_counter()
+            if self._cur is not None:
+                self._cur["t_wall_end"] = now
+                self._cur["solved"] = int(d["solved"])
+                self._cur["newly_solved"] = int(d["newly"])
             self.close()
             log(f"{self.prefix} replan {d['replan_done']}: {d['solved']}/{d['goals']} solved"
                 + (f" (+{d['newly']} this replan)" if d["newly"] else ""))
@@ -389,6 +450,19 @@ class PlanReporter:
             if self.bar is None or r != self.replan:  # fallback if caller skipped the "start" event
                 self._open_bar(d, warmup=1)           # warmup=1 also avoids off-by-one ETA when opened after unit 1
                 self._warmed = True
+            now = time.perf_counter()
+            if self._cur is not None:
+                it_num, g_num, n_g = int(d["iter"]), int(d["goal"]), int(d["goals"])
+                if it_num != self._cur["cur_iter"]:
+                    self._cur["cur_iter"] = it_num
+                    self._cur["cur_iter_costs"] = [0.0] * n_g
+                self._cur["cur_iter_costs"][g_num - 1] = float(d["best"])
+                if g_num == n_g:                      # full CEM iteration finished across all B goals
+                    self._cur["iter_seconds"].append(now - self._cur["t_iter_start"])
+                    self._cur["t_iter_start"] = now
+                    self._cur["t_cem_end"] = now
+                    self._cur["cost_history"].append(float(np.mean(self._cur["cur_iter_costs"])))
+                    self._cur["last_per_goal_costs"] = list(self._cur["cur_iter_costs"])
             prev = d["prev_cost"]
             if prev is not None and self.first_cost is None:
                 self.first_cost = prev                 # mean best cost after iteration 1
@@ -403,6 +477,267 @@ class PlanReporter:
         if self.bar is not None:
             self.bar.finish(text)
             self.bar = None
+
+
+# ------------------------------------------------------- result summaries
+
+
+def _dist_stats(values: np.ndarray) -> dict[str, float]:
+    """Summary distribution stats (mean, std, median, min, max) of a 1D array of floats."""
+    arr = np.asarray(values, dtype=np.float64)
+    return {
+        "mean": float(np.mean(arr)),
+        "std": float(np.std(arr)),
+        "median": float(np.median(arr)),
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+    }
+
+
+def _wrapped_angle_deg(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Shortest angular distance between radians arrays ``a`` and ``b``, in degrees ``[0, 180]``."""
+    diff = np.abs(a - b) % (2.0 * np.pi)
+    diff = np.minimum(diff, 2.0 * np.pi - diff)
+    return np.degrees(diff)
+
+
+def summarize_state_errors(
+    init_states: np.ndarray,
+    goal_states: np.ndarray,
+    states: np.ndarray,
+    *,
+    replan_end_indices: Sequence[int] | None = None,
+    report: PlanReporter | None = None,
+) -> dict[str, Any]:
+    """Decompose Push-T start, final, trajectory-best, and per-replan errors into position and angle metrics.
+
+    Args:
+        init_states: ``(B, D)`` start states in board pixels (D = 7 or 5).
+        goal_states: ``(B, D)`` goal states in board pixels.
+        states: ``(B, T + 1, D)`` executed trajectory states (index 0 = start, -1 = final).
+        replan_end_indices: optional env-step indices at each MPC replan boundary.
+        report: optional ``PlanReporter`` carrying per-replan sticky solved counts.
+    """
+    init_s = np.asarray(init_states, dtype=np.float64)            # (B, D)
+    goal_s = np.asarray(goal_states, dtype=np.float64)            # (B, D)
+    traj_s = np.asarray(states, dtype=np.float64)                 # (B, T + 1, D)
+    final_s = traj_s[:, -1]                                       # (B, D)
+
+    final_state_dist = np.linalg.norm(goal_s - final_s, axis=-1)              # (B,)
+    pos_err = np.linalg.norm(goal_s[:, :4] - final_s[:, :4], axis=-1)         # (B,) exact 4D norm checked by < 20 px
+    pusher_err = np.linalg.norm(goal_s[:, :2] - final_s[:, :2], axis=-1)      # (B,) pusher (x, y) px
+    block_err = np.linalg.norm(goal_s[:, 2:4] - final_s[:, 2:4], axis=-1)     # (B,) T-block (x, y) px
+    angle_err_deg = _wrapped_angle_deg(goal_s[:, 4], final_s[:, 4])           # (B,) T-block angle deg (threshold 20 deg)
+
+    pos_ok = pos_err < 20.0                                                   # matches PushTEnv.eval_state
+    angle_ok = angle_err_deg < (180.0 / 9.0)                                  # pi / 9 rad = 20 deg
+    final_ok = pos_ok & angle_ok                                              # non-sticky final-state success
+
+    init_state_dist = np.linalg.norm(goal_s - init_s, axis=-1)                # (B,) starting distance to goal
+    init_pos_err = np.linalg.norm(goal_s[:, :4] - init_s[:, :4], axis=-1)     # (B,)
+    init_block_err = np.linalg.norm(goal_s[:, 2:4] - init_s[:, 2:4], axis=-1) # (B,)
+    init_angle_deg = _wrapped_angle_deg(goal_s[:, 4], init_s[:, 4])           # (B,)
+
+    # Trajectory-best (minimum over all executed env steps t = 0..T) detects overshoot near the goal.
+    traj_state_dist = np.linalg.norm(goal_s[:, None, :] - traj_s, axis=-1)            # (B, T + 1)
+    best_idx = np.argmin(traj_state_dist, axis=-1)                                    # (B,) env step of closest state
+    best_state_dist = traj_state_dist[np.arange(len(goal_s)), best_idx]               # (B,)
+    traj_pos_err = np.linalg.norm(goal_s[:, None, :4] - traj_s[:, :, :4], axis=-1)    # (B, T + 1)
+    best_pos_err = np.min(traj_pos_err, axis=-1)                                      # (B,)
+    traj_angle_deg = _wrapped_angle_deg(goal_s[:, None, 4], traj_s[:, :, 4])          # (B, T + 1)
+    best_angle_deg = np.min(traj_angle_deg, axis=-1)                                  # (B,)
+
+    reduction = init_state_dist - final_state_dist                                    # > 0 means moved closer to goal
+
+    out: dict[str, Any] = {
+        "final_success_rate": float(np.mean(final_ok)),
+        "pos_success_rate": float(np.mean(pos_ok)),
+        "angle_success_rate": float(np.mean(angle_ok)),
+        "final_success": [bool(x) for x in final_ok],
+        "pos_success": [bool(x) for x in pos_ok],
+        "angle_success": [bool(x) for x in angle_ok],
+        "state_dist_stats": _dist_stats(final_state_dist),
+        "pos_error_px": {**_dist_stats(pos_err), "per_goal": [float(x) for x in pos_err]},
+        "pusher_pos_error_px": {**_dist_stats(pusher_err), "per_goal": [float(x) for x in pusher_err]},
+        "block_pos_error_px": {**_dist_stats(block_err), "per_goal": [float(x) for x in block_err]},
+        "block_angle_error_deg": {**_dist_stats(angle_err_deg), "per_goal": [float(x) for x in angle_err_deg]},
+        "init_state_dist": {**_dist_stats(init_state_dist), "per_goal": [float(x) for x in init_state_dist]},
+        "init_pos_error_px": {**_dist_stats(init_pos_err), "per_goal": [float(x) for x in init_pos_err]},
+        "init_block_pos_error_px": {**_dist_stats(init_block_err), "per_goal": [float(x) for x in init_block_err]},
+        "init_block_angle_error_deg": {**_dist_stats(init_angle_deg), "per_goal": [float(x) for x in init_angle_deg]},
+        "best_state_dist": {
+            **_dist_stats(best_state_dist),
+            "per_goal": [float(x) for x in best_state_dist],
+            "env_step_per_goal": [int(x) for x in best_idx],
+        },
+        "best_pos_error_px": {**_dist_stats(best_pos_err), "per_goal": [float(x) for x in best_pos_err]},
+        "best_block_angle_error_deg": {**_dist_stats(best_angle_deg), "per_goal": [float(x) for x in best_angle_deg]},
+        "state_dist_reduction": {**_dist_stats(reduction), "per_goal": [float(x) for x in reduction]},
+    }
+
+    if replan_end_indices:
+        n_goals = len(goal_s)
+        by_replan: dict[str, list[Any]] = {
+            "env_step": [int(t) for t in replan_end_indices],
+            "mean_state_dist": [],
+            "mean_pos_error_px": [],
+            "mean_block_pos_error_px": [],
+            "mean_block_angle_error_deg": [],
+        }
+        for t in replan_end_indices:
+            st = traj_s[:, t]
+            by_replan["mean_state_dist"].append(float(np.mean(np.linalg.norm(goal_s - st, axis=-1))))
+            by_replan["mean_pos_error_px"].append(float(np.mean(np.linalg.norm(goal_s[:, :4] - st[:, :4], axis=-1))))
+            by_replan["mean_block_pos_error_px"].append(float(np.mean(np.linalg.norm(goal_s[:, 2:4] - st[:, 2:4], axis=-1))))
+            by_replan["mean_block_angle_error_deg"].append(float(np.mean(_wrapped_angle_deg(goal_s[:, 4], st[:, 4]))))
+        if report is not None and len(report.plans) == len(replan_end_indices):
+            solved = [p["solved"] for p in report.plans]
+            newly = [p["newly_solved"] for p in report.plans]
+            if all(v is not None for v in solved):
+                by_replan["solved"] = [int(v) for v in solved]
+                by_replan["newly_solved"] = [int(v) for v in newly]
+                by_replan["cumulative_success_rate"] = [float(v) / n_goals for v in solved]
+        out["by_replan"] = by_replan
+    return out
+
+
+def summarize_actions(actions: np.ndarray) -> dict[str, float]:
+    """Summary magnitudes of executed env actions ``(B, T, A)`` in env units (pixels / 100)."""
+    arr = np.asarray(actions, dtype=np.float64)
+    if arr.size == 0:
+        return {"l2_norm_mean": 0.0, "l2_norm_std": 0.0, "l2_norm_max": 0.0, "abs_max": 0.0}
+    norms = np.linalg.norm(arr, axis=-1)                          # (B, T)
+    return {
+        "l2_norm_mean": float(np.mean(norms)),
+        "l2_norm_std": float(np.std(norms)),
+        "l2_norm_max": float(np.max(norms)),
+        "abs_max": float(np.max(np.abs(arr))),
+    }
+
+
+def summarize_cem_cost(mode: str, report: PlanReporter) -> dict[str, Any]:
+    """Collect CEM optimization cost curves and per-goal final best costs from ``PlanReporter``."""
+    histories = [list(p["cost_history"]) for p in report.plans]
+    per_replan_final = [h[-1] if h else None for h in histories]
+    init_cost = histories[0][0] if histories and histories[0] else None
+    final_cost = histories[-1][-1] if histories and histories[-1] else None
+    final_per_goal = list(report.plans[-1]["last_per_goal_costs"]) if (
+        report.plans and report.plans[-1]["last_per_goal_costs"] is not None
+    ) else []
+    early_stops = [p["early_stopped_at_iter"] for p in report.plans]
+    return {
+        "history": histories[0] if (mode == "open_loop" and len(histories) == 1) else histories,
+        "init_mean_cost": init_cost,
+        "final_mean_cost": final_cost,
+        "per_replan_final_mean_cost": per_replan_final,
+        "final_per_goal_cost": final_per_goal,
+        "early_stopped_at_iter": early_stops[0] if (mode == "open_loop" and len(early_stops) == 1) else early_stops,
+    }
+
+
+def summarize_plan_timing(
+    mode: str,
+    total_seconds: float,
+    report: PlanReporter,
+    runner: ReplayFromStart,
+    n_goals: int,
+    n_replans: int,
+    cem: CEMConfig | BeliefCEMConfig,
+    frameskip: int,
+    chunks_per_replan: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build exact work ``counts`` and normalized wall-clock + steady-state ``timing`` dicts for one planning mode."""
+    iter_secs_per_replan = [list(p["iter_seconds"]) for p in report.plans]
+    cem_iters_per_replan = [len(xs) for xs in iter_secs_per_replan]
+    total_cem_iters = sum(cem_iters_per_replan)
+    total_plans = n_goals * n_replans
+    exec_model_steps_per_goal = int(chunks_per_replan * n_replans)
+    exec_env_steps_per_goal = int(runner.actions.shape[1])
+    total_exec_model_steps = n_goals * exec_model_steps_per_goal
+    total_exec_env_steps = n_goals * exec_env_steps_per_goal
+    imagined_rollouts = total_cem_iters * n_goals * int(cem.num_samples)
+    imagined_model_steps = imagined_rollouts * int(cem.horizon)
+
+    replan_plan_seconds = [float(p["t_cem_end"] - p["t_start"]) for p in report.plans]
+    plan_seconds = float(sum(replan_plan_seconds))
+    sim_seconds = float(runner.sim_seconds)
+    early_stop_sim_seconds = float(runner.early_stop_sim_seconds)
+    overhead_seconds = max(0.0, float(total_seconds) - plan_seconds - sim_seconds - early_stop_sim_seconds)
+
+    if mode == "mpc":
+        replan_wall_seconds = [
+            float((p["t_wall_end"] if p["t_wall_end"] is not None else p["t_cem_end"]) - p["t_start"])
+            for p in report.plans
+        ]
+    else:
+        replan_wall_seconds = [float(total_seconds)]
+
+    flat_iters = [dt for xs in iter_secs_per_replan for dt in xs]
+    first_iter_seconds = float(flat_iters[0]) if flat_iters else None
+    steady_iters = flat_iters[1:]                                 # excludes iter 1 of replan 1 (torch.compile warmup)
+    steady_iter_batch = float(np.mean(steady_iters)) if steady_iters else None
+    steady_iter_goal = (steady_iter_batch / n_goals) if (steady_iter_batch is not None and n_goals > 0) else None
+    mean_iters_per_replan = (total_cem_iters / n_replans) if n_replans > 0 else 0.0
+    steady_sec_per_plan = (steady_iter_goal * mean_iters_per_replan) if steady_iter_goal is not None else None
+    steady_ms_rollout = (1000.0 * steady_iter_goal / cem.num_samples) if (
+        steady_iter_goal is not None and cem.num_samples > 0
+    ) else None
+    steady_ms_step = (steady_ms_rollout / cem.horizon) if (
+        steady_ms_rollout is not None and cem.horizon > 0
+    ) else None
+
+    counts: dict[str, Any] = {
+        "n_goals": int(n_goals),
+        "replans": int(n_replans),
+        "total_plans": int(total_plans),
+        "horizon": int(cem.horizon),
+        "frameskip": int(frameskip),
+        "chunks_per_replan": int(chunks_per_replan),
+        "cem_opt_steps_cfg": int(cem.opt_steps),
+        "cem_num_samples": int(cem.num_samples),
+        "cem_topk": int(cem.topk),
+        "cem_iters_per_replan": cem_iters_per_replan,
+        "total_cem_iters": int(total_cem_iters),
+        "executed_model_steps_per_goal": exec_model_steps_per_goal,
+        "executed_env_steps_per_goal": exec_env_steps_per_goal,
+        "total_executed_model_steps": int(total_exec_model_steps),
+        "total_executed_env_steps": int(total_exec_env_steps),
+        "imagined_rollouts": int(imagined_rollouts),
+        "imagined_model_steps": int(imagined_model_steps),
+        "sim_replay_calls": int(runner.sim_calls),
+        "sim_env_steps_replayed": int(runner.sim_env_steps_replayed),
+    }
+
+    def _div(num: float, den: int | float) -> float | None:
+        return float(num / den) if den > 0 else None
+
+    timing: dict[str, Any] = {
+        "total_seconds": float(total_seconds),
+        "plan_seconds": plan_seconds,
+        "sim_seconds": sim_seconds,
+        "early_stop_sim_seconds": early_stop_sim_seconds,
+        "overhead_seconds": overhead_seconds,
+        "sec_per_plan": _div(total_seconds, total_plans),
+        "plan_sec_per_plan": _div(plan_seconds, total_plans),
+        "sec_per_executed_model_step": _div(total_seconds, total_exec_model_steps),
+        "plan_sec_per_executed_model_step": _div(plan_seconds, total_exec_model_steps),
+        "sec_per_executed_env_step": _div(total_seconds, total_exec_env_steps),
+        "plan_sec_per_executed_env_step": _div(plan_seconds, total_exec_env_steps),
+        "sec_per_cem_iter_batch": _div(plan_seconds, total_cem_iters),
+        "sec_per_cem_iter_per_goal": _div(plan_seconds, total_cem_iters * n_goals),
+        "first_iter_seconds": first_iter_seconds,
+        "steady_sec_per_cem_iter_batch": steady_iter_batch,
+        "steady_sec_per_cem_iter_per_goal": steady_iter_goal,
+        "steady_sec_per_plan": steady_sec_per_plan,
+        "ms_per_imagined_rollout": _div(1000.0 * plan_seconds, imagined_rollouts),
+        "ms_per_imagined_model_step": _div(1000.0 * plan_seconds, imagined_model_steps),
+        "steady_ms_per_imagined_rollout": steady_ms_rollout,
+        "steady_ms_per_imagined_model_step": steady_ms_step,
+        "replan_plan_seconds": replan_plan_seconds,
+        "replan_wall_seconds": replan_wall_seconds,
+        "cem_iter_seconds": iter_secs_per_replan,
+    }
+    return counts, timing
 
 
 def out_stem(cfg) -> Path:
