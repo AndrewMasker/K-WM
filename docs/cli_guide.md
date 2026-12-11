@@ -126,6 +126,12 @@ uv run python -m kwm.plot_rollout results/dino_wm_rollout_<time> results/kwm_pat
 uv run python -m kwm.plot runs/kwm_patch_pusht/<time>
 uv run python -m kwm.plot runs/kwm_patch_pusht/<run1> runs/kwm_patch_pusht/<run2> --labels run1 run2 -o compare.png
 uv run tensorboard --logdir runs/
+
+# Break a viz or plan results folder into individual clean panels (writes to <results_dir>/panels_<time>/):
+uv run python -m kwm.split_panels results/dino_wm_pusht_viz_<time>
+# Export specific goals from a plan run at 512 px, or include fitted header bars / corner labels:
+uv run python -m kwm.split_panels results/dino_wm_pusht_plan_<time> --goals 7 42 --render-size 512
+uv run python -m kwm.split_panels results/dino_wm_pusht_viz_<time> --headers --labels
 ```
 
 ---
