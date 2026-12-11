@@ -129,9 +129,9 @@ uv run tensorboard --logdir runs/
 
 # Break a viz or plan results folder into individual clean panels (writes to <results_dir>/panels_<time>/):
 uv run python -m kwm.split_panels results/dino_wm_pusht_viz_<time>
-# Export specific goals from a plan run at 512 px, add a live corner outcome badge on videos, or include headers/labels:
+# Export specific goals at 512 px, overlay live --state-dist and/or final --outcome on videos, or add headers/labels:
 uv run python -m kwm.split_panels results/dino_wm_pusht_plan_<time> --goals 7 42 --render-size 512
-uv run python -m kwm.split_panels results/dino_wm_pusht_viz_<time> --outcome
+uv run python -m kwm.split_panels results/dino_wm_pusht_viz_<time> --state-dist --outcome
 uv run python -m kwm.split_panels results/dino_wm_pusht_viz_<time> --headers --labels
 ```
 
