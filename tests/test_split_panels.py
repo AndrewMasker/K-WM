@@ -156,61 +156,92 @@ def test_split_panels_headers_labels_and_render_size(fake_pusht, fake_dino, tmp_
     assert _decode_mp4(hires.out_dir / "goal00_open_loop.mp4")[0].shape == (512, 512, 3)
 
 
-def test_split_panels_video_outcome_live_color_transition_and_corners(tmp_path):
-    """--outcome draws a live per-frame badge on videos only, flipping from red (FAIL) to green (SUCCESS)."""
+def test_split_panels_video_state_dist_and_outcome_composable(tmp_path):
+    """--state-dist (live white->green), --outcome (final+held green/red), and both composed work on videos only."""
     from kwm.envs.pusht import PushTEnv
     from kwm.suites.episodes import env_settings, save_episode
 
-    # Build a deterministic episode whose pusher starts > 20 px from the goal (FAIL) and ends at the goal (SUCCESS).
-    res_dir = tmp_path / "transition_viz"
+    # Build two deterministic episodes: goal 42 succeeds at t=T (starts FAIL, ends PASS); goal 43 never reaches goal (FAIL).
+    res_dir = tmp_path / "badges_viz"
     res_dir.mkdir()
     env = PushTEnv()
     init_state = np.array([150.0, 150.0, 300.0, 300.0, 0.5, 0.0, 0.0], dtype=np.float32)
-    actions = np.tile(np.array([[0.3, 0.0]], dtype=np.float32), (4, 1))  # moves pusher right ~80 px
+    actions = np.tile(np.array([[0.3, 0.0]], dtype=np.float32), (4, 1))
     _, states = env.rollout(0, init_state, actions)
-    goal_state = states[-1]                                       # exact match at final frame -> FAIL at t=0, PASS at t=T
-    assert not PushTEnv.eval_state(goal_state, states[0])["success"]
-    assert PushTEnv.eval_state(goal_state, states[-1])["success"]
-    save_episode(
-        res_dir / "goal42_open_loop.npz",
-        goal_index=42, mode="open_loop", seed=0, init_state=init_state, goal_state=goal_state,
-        goal_actions=actions, actions=actions, states=states, replan_starts=np.array([0]),
-        plans=np.zeros((1, 1, 10), dtype=np.float32), plans_env=actions[None],
-        success=True, state_dist=0.0,
-        env=env_settings({"render_size": 224, "with_velocity": True, "with_target": True}),
-    )
+    pass_goal = states[-1]                                        # FAIL at t=0, PASS at t=T
+    fail_goal = init_state.copy(); fail_goal[0] += 250.0          # far away throughout -> FAIL on every frame
+    assert not PushTEnv.eval_state(pass_goal, states[0])["success"]
+    assert PushTEnv.eval_state(pass_goal, states[-1])["success"]
+    assert not PushTEnv.eval_state(fail_goal, states[-1])["success"]
 
-    clean = split_panels(res_dir, hold_seconds=0.0)
-    with_outcome = split_panels(res_dir, outcome=True, hold_seconds=0.0)
-
-    # PNGs are untouched by --outcome (videos only).
-    for name in ("goal42_start.png", "goal42_goal.png", "goal42_open_loop_final.png"):
-        assert np.array_equal(_read_png_rgb(with_outcome.out_dir / name), _read_png_rgb(clean.out_dir / name))
-
-    # On the video, bottom-left corner shows red text on FAIL frame 0 and flips to green text on SUCCESS final frame.
-    vid = _decode_mp4(with_outcome.out_dir / "goal42_open_loop.mp4")
-    assert len(vid) == len(states) and vid[0].shape == (448, 448, 3)
+    env_json = env_settings({"render_size": 224, "with_velocity": True, "with_target": True})
+    for idx, g_state, succ in ((42, pass_goal, True), (43, fail_goal, False)):
+        save_episode(
+            res_dir / f"goal{idx:02d}_open_loop.npz",
+            goal_index=idx, mode="open_loop", seed=0, init_state=init_state, goal_state=g_state,
+            goal_actions=actions, actions=actions, states=states, replan_starts=np.array([0]),
+            plans=np.zeros((1, 1, 10), dtype=np.float32), plans_env=actions[None],
+            success=succ, state_dist=float(np.linalg.norm(g_state - states[-1])), env=env_json,
+        )
 
     def _corner_slice(frame: np.ndarray, corner: str) -> np.ndarray:
-        """Return the 60x260 corner region where the outcome badge sits on a 448x448 frame."""
+        """Return the 60x260 corner region where the video badge sits on a 448x448 frame."""
         ys = slice(0, 60) if corner.startswith("top") else slice(-60, None)
         xs = slice(0, 260) if corner.endswith("left") else slice(-260, None)
         return frame[ys, xs].astype(np.int32)
 
-    bl_start = _corner_slice(vid[0], "bottom-left")
-    bl_final = _corner_slice(vid[-1], "bottom-left")
-    assert np.sum((bl_start[..., 0] - bl_start[..., 1]) > 40) > 40     # red FAIL text on frame 0
-    assert np.sum((bl_start[..., 1] - bl_start[..., 0]) > 40) == 0     # no green text on frame 0
-    assert np.sum((bl_final[..., 1] - bl_final[..., 0]) > 40) > 40     # green SUCCESS text on final frame
-    assert np.sum((bl_final[..., 0] - bl_final[..., 1]) > 40) == 0     # no red text on final frame
+    clean = split_panels(res_dir, hold_seconds=0.3)
+    dist_only = split_panels(res_dir, state_dist=True, hold_seconds=0.3)
+    out_only = split_panels(res_dir, outcome=True, hold_seconds=0.3)
+    both = split_panels(res_dir, state_dist=True, outcome=True, hold_seconds=0.3)
 
-    # Alternate corners place the badge in the requested quadrant, and --headers keeps the badge inside the board.
-    top_right = split_panels(res_dir, outcome=True, outcome_corner="top-right", headers=True, hold_seconds=0.0)
+    # PNGs are untouched by both flags (videos only).
+    for run in (dist_only, out_only, both):
+        for name in ("goal42_start.png", "goal42_goal.png", "goal42_open_loop_final.png"):
+            assert np.array_equal(_read_png_rgb(run.out_dir / name), _read_png_rgb(clean.out_dir / name))
+
+    # 1. --state-dist alone: neutral white badge on non-passing frames (never red), green when passing.
+    d_pass = _decode_mp4(dist_only.out_dir / "goal42_open_loop.mp4")
+    d_fail = _decode_mp4(dist_only.out_dir / "goal43_open_loop.mp4")
+    assert len(d_pass) == len(states) + 3                         # T + 1 frames + 0.3 s hold at 10 fps
+    bl_d0 = _corner_slice(d_pass[0], "bottom-left")
+    bl_d_end = _corner_slice(d_pass[-1], "bottom-left")
+    bl_d_fail = _corner_slice(d_fail[-1], "bottom-left")
+    assert np.sum(bl_d0.mean(axis=-1) < 100) > 1000               # dark corner badge drawn on frame 0
+    assert np.sum((bl_d0[..., 0] - bl_d0[..., 1]) > 40) == 0      # never red on non-passing frame 0
+    assert np.sum((bl_d_end[..., 1] - bl_d_end[..., 0]) > 40) > 30  # green on passing final frame
+    assert np.sum((bl_d_fail[..., 0] - bl_d_fail[..., 1]) > 40) == 0  # never red even on failing episode
+
+    # 2. --outcome alone: frames 0..T-1 have NO badge; final frame + held frames show green SUCCESS or red FAIL.
+    o_pass = _decode_mp4(out_only.out_dir / "goal42_open_loop.mp4")
+    o_fail = _decode_mp4(out_only.out_dir / "goal43_open_loop.mp4")
+    bl_o0 = _corner_slice(o_pass[0], "bottom-left")
+    assert np.sum(bl_o0.mean(axis=-1) < 100) == 0                 # no dark badge on frame 0
+    for f in o_pass[len(states) - 1 :]:                           # final frame + all 3 held frames
+        bl = _corner_slice(f, "bottom-left")
+        assert np.sum((bl[..., 1] - bl[..., 0]) > 40) > 30        # green SUCCESS
+    for f in o_fail[len(states) - 1 :]:                           # final frame + all 3 held frames
+        bl = _corner_slice(f, "bottom-left")
+        assert np.sum((bl[..., 0] - bl[..., 1]) > 40) > 20        # red FAIL
+
+    # 3. --state-dist --outcome composed: neutral white dist on frame 0, then green/red composed badge on final + held.
+    b_pass = _decode_mp4(both.out_dir / "goal42_open_loop.mp4")
+    b_fail = _decode_mp4(both.out_dir / "goal43_open_loop.mp4")
+    bl_b0 = _corner_slice(b_fail[0], "bottom-left")
+    assert np.sum(bl_b0.mean(axis=-1) < 100) > 1000               # live dist badge present on frame 0
+    assert np.sum((bl_b0[..., 0] - bl_b0[..., 1]) > 40) == 0      # no red FAIL before the end of the episode
+    bl_b_pass_end = _corner_slice(b_pass[-1], "bottom-left")
+    bl_b_fail_end = _corner_slice(b_fail[-1], "bottom-left")
+    assert np.sum((bl_b_pass_end[..., 1] - bl_b_pass_end[..., 0]) > 40) > 40  # green SUCCESS + dist
+    assert np.sum((bl_b_fail_end[..., 0] - bl_b_fail_end[..., 1]) > 40) > 40  # red FAIL + dist
+
+    # 4. --badge-corner places the badge in the requested quadrant, below --headers when combined.
+    top_right = split_panels(res_dir, goals=[42], state_dist=True, outcome=True, badge_corner="top-right",
+                             headers=True, hold_seconds=0.0)
     tr_frames = _decode_mp4(top_right.out_dir / "goal42_open_loop.mp4")
     assert tr_frames[0].shape == (448 + HEADER, 448, 3)
-    tr_board = tr_frames[-1][HEADER:]                                  # strip top header bar to inspect board corner
-    tr_corner = _corner_slice(tr_board, "top-right")
-    assert np.sum((tr_corner[..., 1] - tr_corner[..., 0]) > 40) > 40   # green badge sits in top-right of board
+    tr_corner = _corner_slice(tr_frames[-1][HEADER:], "top-right")
+    assert np.sum((tr_corner[..., 1] - tr_corner[..., 0]) > 40) > 40
 
 
 # --------------------------------------------------- media-cropping fallback
@@ -241,7 +272,7 @@ def test_split_panels_media_fallback_and_video_only(fake_pusht, fake_dino, tmp_p
     assert _decode_mp4(out_hdr.out_dir / "goal01_open_loop.mp4")[0].shape == (448 + HEADER, 448, 3)
 
     # Replay-only options fail loudly even under source='auto' when .npz is absent.
-    for kw in ({"outcome": True}, {"render_size": 512}, {"scale": 3}, {"hold_seconds": 0.0}):
+    for kw in ({"state_dist": True}, {"outcome": True}, {"render_size": 512}, {"scale": 3}, {"hold_seconds": 0.0}):
         with pytest.raises(ValueError, match="requires goal01_open_loop.npz"):
             split_panels(media_dir, **kw)
 
@@ -264,7 +295,7 @@ def test_split_panels_out_protection_and_cli_entry_point(fake_pusht, fake_dino, 
     res_dir, _ = _run_tiny_viz(fake_pusht, tmp_path, goal_index=0, modes="[open_loop]", hold_seconds=0.2)
     target = tmp_path / "custom_panels"
 
-    main([str(res_dir), "--out", str(target), "--outcome", "--outcome-corner", "bottom-right", "--hold-seconds", "0"])
+    main([str(res_dir), "--out", str(target), "--state-dist", "--outcome", "--badge-corner", "bottom-right", "--hold-seconds", "0"])
     assert (target / "goal00_goal.png").is_file() and (target / "goal00_open_loop.mp4").is_file()
 
     with pytest.raises(FileExistsError, match="not empty"):
@@ -298,8 +329,10 @@ def test_split_panels_validation_fails_loudly_without_leaving_empty_folders(fake
         split_panels(res_dir, modes=["mpc"])
     with pytest.raises(ValueError, match="unknown mode"):
         split_panels(res_dir, modes=["openloop"])
-    with pytest.raises(ValueError, match="outcome_corner"):
-        split_panels(res_dir, outcome=True, outcome_corner="center")
+    with pytest.raises(ValueError, match="badge_corner"):
+        split_panels(res_dir, state_dist=True, badge_corner="center")
+    with pytest.raises(ValueError, match="source='media'"):
+        split_panels(res_dir, source="media", state_dist=True)
     with pytest.raises(ValueError, match="source='media'"):
         split_panels(res_dir, source="media", outcome=True)
     with pytest.raises(ValueError, match="even integer"):

@@ -8,8 +8,10 @@ Examples::
     python -m kwm.split_panels results/dino_wm_pusht_plan_20261211_120000 --goals 7 42 --render-size 512
     # Include auto-fitted status/outcome header bars and corner labels
     python -m kwm.split_panels results/dino_wm_pusht_viz_20261211_120000 --headers --labels
-    # Overlay live per-frame state distance and SUCCESS/FAIL status on the videos
+    # Live per-frame state distance on videos, final SUCCESS/FAIL on last + held frames, or both composed
+    python -m kwm.split_panels results/dino_wm_pusht_viz_20261211_120000 --state-dist
     python -m kwm.split_panels results/dino_wm_pusht_viz_20261211_120000 --outcome
+    python -m kwm.split_panels results/dino_wm_pusht_viz_20261211_120000 --state-dist --outcome
 
 By default this writes into a brand-new folder ``<results_dir>/panels_<YYYYMMDD_HHMMSS>/``
 (disambiguating with ``_1``, ``_2``, ... if invoked twice within the same second)
@@ -23,12 +25,18 @@ present mode (``open_loop``, ``mpc``), the folder receives::
 
 Panels are clean, borderless RGB frames by default (no dark header bar and no
 corner text), ready for papers and slides. Pass ``--headers`` to add an
-auto-fitted status/outcome header bar matching kwm/suites/viz.py, ``--labels``
-to draw corner labels (``start``, ``goal``, ``final``, ``executed``), and
-``--outcome`` (videos only) to draw a live per-frame corner badge showing the
-current state distance and ``SUCCESS`` / ``FAIL`` status (switching color from
-red to green as the board crosses Push-T's success threshold; position with
-``--outcome-corner``).
+auto-fitted status/outcome header bar matching kwm/suites/viz.py and
+``--labels`` to draw corner labels (``start``, ``goal``, ``final``,
+``executed``). For videos only, two composable corner-badge flags are
+available (positioned with ``--badge-corner``, default ``bottom-left``):
+
+- ``--state-dist``: live per-frame ``dist <d>`` on every frame (white normally,
+  green while the board is inside Push-T's success threshold).
+- ``--outcome``: final ``SUCCESS`` (green) or ``FAIL`` (red) on the last frame
+  and its held frames only.
+- Combining ``--state-dist --outcome`` shows live ``dist <d>`` during the
+  rollout and composes ``SUCCESS  dist <d>`` / ``FAIL  dist <d>`` in the same
+  corner badge on the final frame + held frames.
 
 How frames are obtained (``--source``):
 
@@ -63,10 +71,10 @@ from kwm.suites.episodes import load_episode, replay
 VALID_SUITES = ("viz", "plan")                      # suites whose outputs this script splits
 VALID_MODES = ("open_loop", "mpc")                  # planning modes in canonical order
 VALID_SOURCES = ("auto", "npz", "media")            # allowed --source values
-OUTCOME_CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")  # allowed --outcome-corner positions
+BADGE_CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")  # allowed --badge-corner positions
 
 HEADER = 40                                         # px of header bar above a panel (matches kwm/suites/viz.py)
-WHITE = (255, 255, 255)                             # RGB header text (default)
+WHITE = (255, 255, 255)                             # RGB text (default)
 GREEN = (60, 200, 90)                               # RGB text on success
 RED = (230, 70, 70)                                 # RGB text on failure
 
@@ -220,18 +228,12 @@ def _draw_corner_label(frame: np.ndarray, label: str) -> np.ndarray:
     return out
 
 
-def _draw_corner_outcome(frame: np.ndarray, success: bool, dist: float, corner: str = "bottom-left") -> np.ndarray:
-    """Draw a semi-transparent corner badge showing live ``SUCCESS``/``FAIL`` status and ``state_dist``.
-
-    Colors the text green on success and red on failure so viewers can see the
-    exact frame where the trajectory transitions from fail to pass. Never
-    modifies ``frame`` in place.
-    """
-    if corner not in OUTCOME_CORNERS:
-        raise ValueError(f"outcome_corner must be one of {OUTCOME_CORNERS}; got {corner!r}")
+def _draw_corner_badge(frame: np.ndarray, text: str, color: tuple[int, int, int],
+                       corner: str = "bottom-left") -> np.ndarray:
+    """Draw a semi-transparent dark corner badge holding ``text`` in ``color`` without mutating ``frame``."""
+    if corner not in BADGE_CORNERS:
+        raise ValueError(f"badge_corner must be one of {BADGE_CORNERS}; got {corner!r}")
     h, w = frame.shape[:2]
-    text = f"{'SUCCESS' if success else 'FAIL'}  dist {dist:.1f}"
-    color = GREEN if success else RED
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale_ratio = w / 448.0                                  # calibrated for default 448 px panels (224 * 2)
     font_scale = max(0.35, min(0.85, 0.55 * scale_ratio))
@@ -257,11 +259,40 @@ def _draw_corner_outcome(frame: np.ndarray, success: bool, dist: float, corner: 
         y1, y0 = h - margin, max(0, h - margin - box_h)
 
     out = frame.copy()                                       # never modify the caller's frame in place
-    alpha = 0.78                                             # dark backing keeps green/red legible over the board
+    alpha = 0.78                                             # dark backing keeps white/green/red legible over the board
     roi = out[y0:y1, x0:x1].astype(np.float32)
     out[y0:y1, x0:x1] = np.clip(roi * (1.0 - alpha) + 25.0 * alpha, 0, 255).astype(np.uint8)
     cv2.putText(out, text, (x0 + pad_x, y0 + pad_y + th), font, font_scale, color, thickness, cv2.LINE_AA)
     return out
+
+
+def _video_badge(
+    t: int,
+    n_steps: int,
+    *,
+    show_state_dist: bool,
+    show_outcome: bool,
+    frame_success: bool,
+    frame_dist: float,
+    ep_success: bool,
+) -> tuple[str, tuple[int, int, int]] | None:
+    """Compose the corner badge ``(text, color)`` for video frame ``t``, or ``None`` if no badge applies.
+
+    ``show_state_dist`` draws live ``dist <d>`` on every frame (white normally,
+    green while inside Push-T's success threshold, never red ``FAIL``).
+    ``show_outcome`` draws ``SUCCESS`` (green) or ``FAIL`` (red) on the final
+    frame ``t == n_steps`` (which is also repeated for ``hold_seconds``). When
+    both are enabled, they compose into one badge on the final + held frames.
+    """
+    final_outcome = show_outcome and t == n_steps
+    if not show_state_dist and not final_outcome:
+        return None
+    if final_outcome and show_state_dist:
+        label = "SUCCESS" if ep_success else "FAIL"
+        return f"{label}  dist {frame_dist:.1f}", (GREEN if ep_success else RED)
+    if final_outcome:
+        return ("SUCCESS", GREEN) if ep_success else ("FAIL", RED)
+    return f"dist {frame_dist:.1f}", (GREEN if frame_success else WHITE)
 
 
 def _with_fitted_header(panel: np.ndarray, text: str, color: tuple[int, int, int] = WHITE) -> np.ndarray:
@@ -342,8 +373,9 @@ def _export_from_npz(
     hold_seconds: float,
     headers: bool,
     labels: bool,
+    state_dist: bool = False,
     outcome: bool = False,
-    outcome_corner: str = "bottom-left",
+    badge_corner: str = "bottom-left",
 ) -> list[Path]:
     """Replay one saved ``.npz`` episode and write its clean or annotated single-panel PNGs and MP4."""
     ep = load_episode(npz_path)
@@ -382,7 +414,7 @@ def _export_from_npz(
     written.append(_write_png(out_dir / f"{prefix}_{mode}_final.png", final_img))
 
     eval_state_fn = None
-    if outcome:
+    if state_dist:
         from kwm.envs.pusht import PushTEnv          # lazy: keeps top-level import light
 
         eval_state_fn = PushTEnv.eval_state
@@ -402,9 +434,17 @@ def _export_from_npz(
         panel = _scale_frame(raw, scale)
         if labels:
             panel = _draw_corner_label(panel, "executed")
-        if eval_state_fn is not None:                # live per-frame badge on the board corner (videos only)
+        frame_success, frame_dist = False, dist
+        if eval_state_fn is not None:                # live per-frame distance & pass check for --state-dist
             ev = eval_state_fn(goal_state, states[t])
-            panel = _draw_corner_outcome(panel, bool(ev["success"]), float(ev["state_dist"]), corner=outcome_corner)
+            frame_success, frame_dist = bool(ev["success"]), float(ev["state_dist"])
+        badge = _video_badge(
+            t, n_steps,
+            show_state_dist=state_dist, show_outcome=outcome,
+            frame_success=frame_success, frame_dist=frame_dist, ep_success=success,
+        )
+        if badge is not None:                        # corner badge on the board itself (videos only)
+            panel = _draw_corner_badge(panel, badge[0], badge[1], corner=badge_corner)
         if hdr_text is not None:
             panel = _with_fitted_header(panel, hdr_text, hdr_color)
         video_frames.append(panel)
@@ -555,8 +595,9 @@ def split_panels(
     modes: Sequence[str] | None = None,
     headers: bool = False,
     labels: bool = False,
+    state_dist: bool = False,
     outcome: bool = False,
-    outcome_corner: str = "bottom-left",
+    badge_corner: str = "bottom-left",
     scale: int | None = None,
     render_size: int | None = None,
     fps: int | None = None,
@@ -576,11 +617,16 @@ def split_panels(
         modes: optional subset of modes (``"open_loop"``, ``"mpc"``; default: all found).
         headers: include the dark status/outcome header bar (default ``False``).
         labels: include corner labels (``start``, ``goal``, ``final``, ``executed``; default ``False``).
-        outcome: overlay live per-frame state distance and ``SUCCESS``/``FAIL``
-            status (green on pass, red on fail) in a corner of each video
-            (videos only; requires ``.npz`` replay; default ``False``).
-        outcome_corner: corner for ``outcome`` badge: ``"bottom-left"``
-            (default), ``"bottom-right"``, ``"top-left"``, or ``"top-right"``.
+        state_dist: overlay live per-frame ``dist <d>`` in a corner of each video
+            (white normally, green while inside Push-T's success threshold;
+            videos only; requires ``.npz`` replay; default ``False``).
+        outcome: overlay final ``SUCCESS`` (green) or ``FAIL`` (red) in a corner
+            of each video on the last frame and its held frames only (videos only;
+            requires ``.npz`` replay; composes cleanly with ``state_dist``;
+            default ``False``).
+        badge_corner: corner for ``state_dist`` / ``outcome`` video badges:
+            ``"bottom-left"`` (default), ``"bottom-right"``, ``"top-left"``,
+            or ``"top-right"``.
         scale: nearest-neighbor enlargement factor for ``.npz`` replay
             (default: the run's ``suite.scale``, or ``1`` when ``render_size`` is set).
         render_size: override Push-T render resolution in pixels during ``.npz``
@@ -594,8 +640,8 @@ def split_panels(
     # Validate all arguments before creating the output directory so errors never leave an empty folder.
     if source not in VALID_SOURCES:
         raise ValueError(f"source must be one of {VALID_SOURCES}; got {source!r}")
-    if outcome_corner not in OUTCOME_CORNERS:
-        raise ValueError(f"outcome_corner must be one of {OUTCOME_CORNERS}; got {outcome_corner!r}")
+    if badge_corner not in BADGE_CORNERS:
+        raise ValueError(f"badge_corner must be one of {BADGE_CORNERS}; got {badge_corner!r}")
     if scale is not None and scale < 1:
         raise ValueError(f"scale must be >= 1, got {scale}")
     if render_size is not None and (render_size < 2 or render_size % 2 != 0):
@@ -605,6 +651,8 @@ def split_panels(
     if hold_seconds is not None and hold_seconds < 0:
         raise ValueError(f"hold_seconds must be >= 0, got {hold_seconds}")
     if source == "media":
+        if state_dist:
+            raise ValueError("state_dist overlay requires .npz replay and cannot be used with source='media'")
         if outcome:
             raise ValueError("outcome overlay requires .npz replay and cannot be used with source='media'")
         if render_size is not None:
@@ -666,6 +714,8 @@ def split_panels(
             else:
                 chosen = "npz" if has_npz else "media"
                 if chosen == "media":
+                    if state_dist:
+                        raise ValueError(f"state_dist overlay requires goal{g:02d}_{m}.npz, which is missing in {res_dir}")
                     if outcome:
                         raise ValueError(f"outcome overlay requires goal{g:02d}_{m}.npz, which is missing in {res_dir}")
                     if render_size is not None:
@@ -708,7 +758,7 @@ def split_panels(
                     files["npz"], out_dir, g, m,
                     write_shared=write_shared, scale=eff_scale, render_size=render_size,
                     fps=eff_fps, hold_seconds=eff_hold, headers=headers, labels=labels,
-                    outcome=outcome, outcome_corner=outcome_corner,
+                    state_dist=state_dist, outcome=outcome, badge_corner=badge_corner,
                 )
             else:
                 paths = _export_from_media(
@@ -747,8 +797,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--modes", nargs="+", choices=VALID_MODES, default=None, help="Only export these planning modes.")
     parser.add_argument("--headers", action="store_true", help="Include the dark status/outcome header bar on split panels.")
     parser.add_argument("--labels", action="store_true", help="Include corner labels ('start', 'goal', 'final', 'executed') on split panels.")
-    parser.add_argument("--outcome", action="store_true", help="Overlay live per-frame state distance and SUCCESS/FAIL status in a corner of each video (requires .npz replay).")
-    parser.add_argument("--outcome-corner", choices=OUTCOME_CORNERS, default="bottom-left", help="Corner for the --outcome video badge (default: bottom-left).")
+    parser.add_argument("--state-dist", action="store_true", help="Overlay live per-frame state distance in a corner of each video (white, green when passing; requires .npz replay).")
+    parser.add_argument("--outcome", action="store_true", help="Overlay final SUCCESS/FAIL in a corner of each video on the last frame + held frames (composes with --state-dist; requires .npz replay).")
+    parser.add_argument("--badge-corner", choices=BADGE_CORNERS, default="bottom-left", help="Corner for --state-dist / --outcome video badges (default: bottom-left).")
     parser.add_argument("--scale", type=int, default=None, help="Enlargement factor for .npz replay (default: run's suite.scale, or 1 with --render-size).")
     parser.add_argument("--render-size", type=int, default=None, help="Override Push-T render resolution (even px, e.g. 512) during .npz replay.")
     parser.add_argument("--fps", type=int, default=None, help="Video frame rate (default: run's suite.fps, else 10).")
@@ -764,8 +815,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         modes=args.modes,
         headers=args.headers,
         labels=args.labels,
+        state_dist=args.state_dist,
         outcome=args.outcome,
-        outcome_corner=args.outcome_corner,
+        badge_corner=args.badge_corner,
         scale=args.scale,
         render_size=args.render_size,
         fps=args.fps,
