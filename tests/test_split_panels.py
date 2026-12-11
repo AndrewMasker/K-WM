@@ -157,19 +157,19 @@ def test_split_panels_headers_labels_and_render_size(fake_pusht, fake_dino, tmp_
 
 
 def test_split_panels_video_state_dist_and_outcome_composable(tmp_path):
-    """--state-dist (live white->green), --outcome (final+held green/red), and both composed work on videos only."""
+    """--state-dist (live red->green), --outcome (final+held green/red), and both composed work on videos only."""
     from kwm.envs.pusht import PushTEnv
     from kwm.suites.episodes import env_settings, save_episode
 
-    # Build two deterministic episodes: goal 42 succeeds at t=T (starts FAIL, ends PASS); goal 43 never reaches goal (FAIL).
+    # Build two deterministic episodes: goal 42 succeeds at t=T (starts outside threshold, ends inside); goal 43 never reaches goal.
     res_dir = tmp_path / "badges_viz"
     res_dir.mkdir()
     env = PushTEnv()
     init_state = np.array([150.0, 150.0, 300.0, 300.0, 0.5, 0.0, 0.0], dtype=np.float32)
     actions = np.tile(np.array([[0.3, 0.0]], dtype=np.float32), (4, 1))
     _, states = env.rollout(0, init_state, actions)
-    pass_goal = states[-1]                                        # FAIL at t=0, PASS at t=T
-    fail_goal = init_state.copy(); fail_goal[0] += 250.0          # far away throughout -> FAIL on every frame
+    pass_goal = states[-1]                                        # outside threshold at t=0, inside at t=T
+    fail_goal = init_state.copy(); fail_goal[0] += 250.0          # far away throughout -> outside threshold on every frame
     assert not PushTEnv.eval_state(pass_goal, states[0])["success"]
     assert PushTEnv.eval_state(pass_goal, states[-1])["success"]
     assert not PushTEnv.eval_state(fail_goal, states[-1])["success"]
@@ -200,17 +200,18 @@ def test_split_panels_video_state_dist_and_outcome_composable(tmp_path):
         for name in ("goal42_start.png", "goal42_goal.png", "goal42_open_loop_final.png"):
             assert np.array_equal(_read_png_rgb(run.out_dir / name), _read_png_rgb(clean.out_dir / name))
 
-    # 1. --state-dist alone: neutral white badge on non-passing frames (never red), green when passing.
+    # 1. --state-dist alone: red dist badge when outside threshold, flipping to green once inside.
     d_pass = _decode_mp4(dist_only.out_dir / "goal42_open_loop.mp4")
     d_fail = _decode_mp4(dist_only.out_dir / "goal43_open_loop.mp4")
     assert len(d_pass) == len(states) + 3                         # T + 1 frames + 0.3 s hold at 10 fps
     bl_d0 = _corner_slice(d_pass[0], "bottom-left")
     bl_d_end = _corner_slice(d_pass[-1], "bottom-left")
     bl_d_fail = _corner_slice(d_fail[-1], "bottom-left")
-    assert np.sum(bl_d0.mean(axis=-1) < 100) > 1000               # dark corner badge drawn on frame 0
-    assert np.sum((bl_d0[..., 0] - bl_d0[..., 1]) > 40) == 0      # never red on non-passing frame 0
-    assert np.sum((bl_d_end[..., 1] - bl_d_end[..., 0]) > 40) > 30  # green on passing final frame
-    assert np.sum((bl_d_fail[..., 0] - bl_d_fail[..., 1]) > 40) == 0  # never red even on failing episode
+    assert np.sum((bl_d0[..., 0] - bl_d0[..., 1]) > 40) > 20      # red dist on frame 0 (outside threshold)
+    assert np.sum((bl_d0[..., 1] - bl_d0[..., 0]) > 40) == 0      # no green on frame 0
+    assert np.sum((bl_d_end[..., 1] - bl_d_end[..., 0]) > 40) > 20  # green dist on final frame (inside threshold)
+    assert np.sum((bl_d_end[..., 0] - bl_d_end[..., 1]) > 40) == 0  # no red on passing final frame
+    assert np.sum((bl_d_fail[..., 0] - bl_d_fail[..., 1]) > 40) > 20  # stays red on failing episode
 
     # 2. --outcome alone: frames 0..T-1 have NO badge; final frame + held frames show green SUCCESS or red FAIL.
     o_pass = _decode_mp4(out_only.out_dir / "goal42_open_loop.mp4")
@@ -224,14 +225,14 @@ def test_split_panels_video_state_dist_and_outcome_composable(tmp_path):
         bl = _corner_slice(f, "bottom-left")
         assert np.sum((bl[..., 0] - bl[..., 1]) > 40) > 20        # red FAIL
 
-    # 3. --state-dist --outcome composed: neutral white dist on frame 0, then green/red composed badge on final + held.
+    # 3. --state-dist --outcome composed: dist only on frame 0 (narrower box), then composed SUCCESS/FAIL + dist on final + held.
     b_pass = _decode_mp4(both.out_dir / "goal42_open_loop.mp4")
     b_fail = _decode_mp4(both.out_dir / "goal43_open_loop.mp4")
     bl_b0 = _corner_slice(b_fail[0], "bottom-left")
-    assert np.sum(bl_b0.mean(axis=-1) < 100) > 1000               # live dist badge present on frame 0
-    assert np.sum((bl_b0[..., 0] - bl_b0[..., 1]) > 40) == 0      # no red FAIL before the end of the episode
     bl_b_pass_end = _corner_slice(b_pass[-1], "bottom-left")
     bl_b_fail_end = _corner_slice(b_fail[-1], "bottom-left")
+    assert np.sum((bl_b0[..., 0] - bl_b0[..., 1]) > 40) > 20      # red live dist on frame 0
+    assert np.sum(bl_b_fail_end.mean(axis=-1) < 100) > np.sum(bl_b0.mean(axis=-1) < 100)  # wider box once "FAIL  " is added
     assert np.sum((bl_b_pass_end[..., 1] - bl_b_pass_end[..., 0]) > 40) > 40  # green SUCCESS + dist
     assert np.sum((bl_b_fail_end[..., 0] - bl_b_fail_end[..., 1]) > 40) > 40  # red FAIL + dist
 
