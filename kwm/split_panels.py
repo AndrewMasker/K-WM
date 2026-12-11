@@ -30,8 +30,8 @@ auto-fitted status/outcome header bar matching kwm/suites/viz.py and
 ``executed``). For videos only, two composable corner-badge flags are
 available (positioned with ``--badge-corner``, default ``bottom-left``):
 
-- ``--state-dist``: live per-frame ``dist <d>`` on every frame (white normally,
-  green while the board is inside Push-T's success threshold).
+- ``--state-dist``: live per-frame ``dist <d>`` on every frame (red while
+  outside Push-T's success threshold, green once inside it).
 - ``--outcome``: final ``SUCCESS`` (green) or ``FAIL`` (red) on the last frame
   and its held frames only.
 - Combining ``--state-dist --outcome`` shows live ``dist <d>`` during the
@@ -278,8 +278,8 @@ def _video_badge(
 ) -> tuple[str, tuple[int, int, int]] | None:
     """Compose the corner badge ``(text, color)`` for video frame ``t``, or ``None`` if no badge applies.
 
-    ``show_state_dist`` draws live ``dist <d>`` on every frame (white normally,
-    green while inside Push-T's success threshold, never red ``FAIL``).
+    ``show_state_dist`` draws live ``dist <d>`` on every frame (red while
+    outside Push-T's success threshold, green once inside it).
     ``show_outcome`` draws ``SUCCESS`` (green) or ``FAIL`` (red) on the final
     frame ``t == n_steps`` (which is also repeated for ``hold_seconds``). When
     both are enabled, they compose into one badge on the final + held frames.
@@ -292,7 +292,7 @@ def _video_badge(
         return f"{label}  dist {frame_dist:.1f}", (GREEN if ep_success else RED)
     if final_outcome:
         return ("SUCCESS", GREEN) if ep_success else ("FAIL", RED)
-    return f"dist {frame_dist:.1f}", (GREEN if frame_success else WHITE)
+    return f"dist {frame_dist:.1f}", (GREEN if frame_success else RED)
 
 
 def _with_fitted_header(panel: np.ndarray, text: str, color: tuple[int, int, int] = WHITE) -> np.ndarray:
@@ -618,7 +618,7 @@ def split_panels(
         headers: include the dark status/outcome header bar (default ``False``).
         labels: include corner labels (``start``, ``goal``, ``final``, ``executed``; default ``False``).
         state_dist: overlay live per-frame ``dist <d>`` in a corner of each video
-            (white normally, green while inside Push-T's success threshold;
+            (red while outside Push-T's success threshold, green once inside it;
             videos only; requires ``.npz`` replay; default ``False``).
         outcome: overlay final ``SUCCESS`` (green) or ``FAIL`` (red) in a corner
             of each video on the last frame and its held frames only (videos only;
@@ -797,7 +797,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--modes", nargs="+", choices=VALID_MODES, default=None, help="Only export these planning modes.")
     parser.add_argument("--headers", action="store_true", help="Include the dark status/outcome header bar on split panels.")
     parser.add_argument("--labels", action="store_true", help="Include corner labels ('start', 'goal', 'final', 'executed') on split panels.")
-    parser.add_argument("--state-dist", action="store_true", help="Overlay live per-frame state distance in a corner of each video (white, green when passing; requires .npz replay).")
+    parser.add_argument("--state-dist", action="store_true", help="Overlay live per-frame state distance in a corner of each video (red outside threshold, green inside; requires .npz replay).")
     parser.add_argument("--outcome", action="store_true", help="Overlay final SUCCESS/FAIL in a corner of each video on the last frame + held frames (composes with --state-dist; requires .npz replay).")
     parser.add_argument("--badge-corner", choices=BADGE_CORNERS, default="bottom-left", help="Corner for --state-dist / --outcome video badges (default: bottom-left).")
     parser.add_argument("--scale", type=int, default=None, help="Enlargement factor for .npz replay (default: run's suite.scale, or 1 with --render-size).")
