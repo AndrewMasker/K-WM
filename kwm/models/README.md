@@ -9,5 +9,5 @@ Each model package defines its own `torch`-free config dataclass (registered in 
 | Folder | What it holds |
 | --- | --- |
 | [dino_wm/](dino_wm/README.md) | Port of the DINO-WM baseline (`gaoyuezhou/dino_wm@0a9492f`), including its config, encoder, embeddings, ViT predictor, released checkpoint loader, and CEM/MPC planner |
-| [kwm_core/](kwm_core/README.md) | Shared K-WM filter library (no `build()`): `KWMCoreConfig`, `CoreLossConfig`, idempotent K norms, shared transformer blocks, embeddings, frozen DINOv2 encoder, perception readout R, predictor P, corrector C, proprioception head **D**\_prop (`ProprioReadout`), and `KWMBase` / `KWMBelief` / `FilterRollout` |
-| [kwm_patch/](kwm_patch/README.md) | Frozen-target K-WM (`model=kwm_patch`): `KWMPatchConfig`, `PatchLossConfig`, visual patch head **D**\_vis (`Decoder`), and `KWMPatch(KWMBase)` exposing multimodal decoder **D** (`decode`) with visual patch losses |
+| [kwm_core/](kwm_core/README.md) | Shared K-WM filter library (no `build()`): `KWMCoreConfig`, `CoreLossConfig`, idempotent K norms, shared transformer blocks, embeddings, frozen DINOv2 encoder, perception readout R, predictor P, corrector C, and `KWMBase` / `KWMBelief` / `FilterRollout` |
+| [kwm_patch/](kwm_patch/README.md) | Frozen-target K-WM (`model=kwm_patch`): `KWMPatchConfig`, `ProprioReadoutConfig`, `DecoderConfig`, `PatchLossConfig`, visual patch head **D**\_vis (`Decoder`), proprioception head **D**\_prop (`ProprioReadout`), and `KWMPatch(KWMBase)` exposing multimodal decoder **D** (`decode`) with visual and proprio decoding losses |

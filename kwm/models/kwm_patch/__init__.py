@@ -11,10 +11,9 @@ from kwm.models.kwm_core.config import (
     KWMCoreConfig,
     PerceptionConfig,
     PredictorConfig,
-    ProprioReadoutConfig,
 )
 
-from .config import DecoderConfig, KWMPatchConfig, PatchLossConfig
+from .config import DecoderConfig, KWMPatchConfig, PatchLossConfig, ProprioReadoutConfig
 
 if TYPE_CHECKING:
     from kwm.models.kwm_core import (
@@ -25,12 +24,12 @@ if TYPE_CHECKING:
         KWMBelief,
         PerceptionReadout,
         Predictor,
-        ProprioReadout,
         SphericalNorm,
         make_K_norm,
     )
     from .decoder import Decoder
     from .model import KWMPatch, PatchGoal, build
+    from .proprio import ProprioReadout
 
 _LAZY_EXPORTS: dict[str, str] = {
     "Corrector": "kwm.models.kwm_core",
@@ -40,12 +39,12 @@ _LAZY_EXPORTS: dict[str, str] = {
     "KWMBelief": "kwm.models.kwm_core",
     "PerceptionReadout": "kwm.models.kwm_core",
     "Predictor": "kwm.models.kwm_core",
-    "ProprioReadout": "kwm.models.kwm_core",
     "SphericalNorm": "kwm.models.kwm_core",
     "make_K_norm": "kwm.models.kwm_core",
     "Decoder": ".decoder",
     "KWMPatch": ".model",
     "PatchGoal": ".model",
+    "ProprioReadout": ".proprio",
     "build": ".model",
 }
 

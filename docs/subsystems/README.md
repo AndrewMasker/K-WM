@@ -8,7 +8,7 @@ One doc per subsystem of the K world model. The [method overview](../method_over
 | [prediction_model.md](prediction_model.md) | **P** | Predicts **K̂**ₜ₊₁ from **K**ₜ and an action chunk (`kwm_core/predictor.py`); what planning searches over |
 | [correction_model.md](correction_model.md) | **C** | Writes a priced residual correction into **K̂**ₜ₊₁ from the observation (`kwm_core/corrector.py`) |
 | [perception.md](perception.md) | Encoders and **R** | Frozen encoder gives **O**; `PerceptionReadout` (**R**) turns **O** into per-token and global perception tokens |
-| [decoder.md](decoder.md) | **D** and $L_p$ heads | Multimodal observation decoder **D** (**D**\_vis in `kwm_patch/decoder.py` + **D**\_prop in `kwm_core/proprio.py`) and planned $L_p$ grounding (**E**, **H**) |
+| [decoder.md](decoder.md) | **D** and $L_p$ heads | Multimodal observation decoder **D** (**D**\_vis in `kwm_patch/decoder.py` + **D**\_prop in `kwm_patch/proprio.py`) and planned $L_p$ grounding (**E**, **H**) |
 | [lp_grounding.md](lp_grounding.md) | $L_p$ / RDMReg (`kwm_lp`) | How $L_p$ maximum-entropy priors, Rectified Laplace targets, Cramér-Wold slicing, 1D 2-Wasserstein RDMReg, and stateless multimodal **E** work |
 | [training.md](training.md) | Losses and loop | Shared filter objective (`KWMBase._run_filter_losses`), observation grounding losses (`kwm_patch` vs. planned `kwm_lp`), and training loop |
 | [planning.md](planning.md) | Planner | CEM over action chunks, run as receding-horizon MPC |

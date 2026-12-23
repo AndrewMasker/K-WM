@@ -38,10 +38,9 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as th
 
 **P** learns from:
 
-- **Visual grounding:** `L_rec_viz` through `K_closed` in `kwm_patch`; `L_obs` directly through `K_hat_closed` in planned `kwm_lp`.
-- **Shared proprioception:** `L_prop` and `L_roll_prop` via `ProprioReadout`.
+- **Observation grounding:** `L_rec_viz` and `L_prop` (via `Decoder` and `ProprioReadout`) through `K_closed` in `kwm_patch`; `L_obs` directly through `K_hat_closed` in planned `kwm_lp`.
 - **L_dyn:** paired token distance from `K_hat` to **C**'s detached noiseless corrected mean `sg(norm(K_hat + delta_K))`, floored at `tau`.
-- **Open-loop rollouts (Stage 2):** `L_roll_match` (latent overshooting against **C**'s detached noiseless corrected means), `L_roll_prop`, and visual open-loop grounding (`L_roll_rec_viz` / `L_roll_obs`).
+- **Open-loop rollouts (Stage 2):** `L_roll_match` (latent overshooting against **C**'s detached noiseless corrected means) and open-loop grounding (`L_roll_rec_viz` + `L_roll_prop` in `kwm_patch`; `L_roll_obs` in planned `kwm_lp`).
 - **L_var:** across-batch standard deviation floor on `K_closed`.
 
 ## Stability measures that live in P

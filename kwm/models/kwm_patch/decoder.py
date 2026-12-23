@@ -1,14 +1,10 @@
-"""Vision-only patch decoder D for K-WM-Patch: O_hat_viz = D(K) (see docs/method_overview.md, docs/subsystems/decoder.md).
+"""Visual patch head D_vis for K-WM-Patch: O_hat_viz = D_vis(K) (see docs/method_overview.md, docs/subsystems/decoder.md).
 
-D predicts frozen visual patch tokens from the unordered set of knowledge
-tokens K. It is the visual grounding head behind L_rec_viz (the main guard
-against collapse in ``kwm_patch``, since the visual target comes from a frozen
-encoder) and produces predicted visual patch tokens for planning.
-
-Agent proprioception is read out separately by ``ProprioReadout`` in
-``kwm/models/kwm_core/proprio.py``, keeping D strictly vision-only so visual
-grounding variants (``kwm_patch`` vs. ``kwm_lp``) share the exact same proprio
-pathway.
+D_vis predicts frozen visual patch tokens from the unordered set of knowledge
+tokens K. Together with ``ProprioReadout`` (D_prop in ``proprio.py``), it forms
+``kwm_patch``'s multimodal observation decoder D (exposed via
+``KWMPatch.decode``), providing the fixed-target visual grounding loss
+``L_rec_viz`` and predicted visual patch tokens for planning.
 
 What happens in ``Decoder.forward``::
 

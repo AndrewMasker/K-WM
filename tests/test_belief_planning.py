@@ -15,9 +15,14 @@ from kwm.models.kwm_core import (
     CorrectorConfig,
     PerceptionConfig,
     PredictorConfig,
+)
+from kwm.models.kwm_patch import (
+    DecoderConfig,
+    KWMPatch,
+    KWMPatchConfig,
+    PatchLossConfig,
     ProprioReadoutConfig,
 )
-from kwm.models.kwm_patch import DecoderConfig, KWMPatch, KWMPatchConfig, PatchLossConfig
 from kwm.planning import BeliefCEMConfig, plan_belief_cem, plan_belief_mpc
 from kwm.suites.common import PlanReporter
 
