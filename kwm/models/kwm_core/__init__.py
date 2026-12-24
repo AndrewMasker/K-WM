@@ -1,9 +1,9 @@
 """Shared K-WM filter building blocks (library package — intentionally has no ``build()``).
 
 Runnable K-WM variants (such as ``kwm.models.kwm_patch``) import the shared
-filter, config bases, embeddings, encoder, norms, and proprioception readout
-from here. Because this package does not export ``build``, ``kwm/registry.py``
-rejects ``model.name=kwm_core``.
+filter, config bases, embeddings, encoder, and norms from here. Because this
+package does not export ``build``, ``kwm/registry.py`` rejects
+``model.name=kwm_core``.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from .config import (
     KWMCoreConfig,
     PerceptionConfig,
     PredictorConfig,
-    ProprioReadoutConfig,
 )
 
 if TYPE_CHECKING:
@@ -29,7 +28,6 @@ if TYPE_CHECKING:
     from .norms import K_NORMS, K_coord_scale, K_dist_tau, K_noise_sigma, K_var_gamma, SphericalNorm, make_K_norm
     from .perception import PerceptionReadout
     from .predictor import Predictor
-    from .proprio import ProprioReadout
 
 _LAZY_EXPORTS: dict[str, str] = {
     "FilterRollout": ".base",
@@ -55,7 +53,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "make_K_norm": ".norms",
     "PerceptionReadout": ".perception",
     "Predictor": ".predictor",
-    "ProprioReadout": ".proprio",
 }
 
 __all__ = [
@@ -78,8 +75,6 @@ __all__ = [
     "PerceptionReadout",
     "Predictor",
     "PredictorConfig",
-    "ProprioReadout",
-    "ProprioReadoutConfig",
     "SphericalNorm",
     "Transformer",
     "TransformerBlock",

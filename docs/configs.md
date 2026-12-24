@@ -7,8 +7,8 @@ The central rule is **single source of truth**: every setting, its type, and its
 - Top-level, data, env, and suite dataclasses: [`kwm/config/schema.py`](../kwm/config/schema.py)
 - DINO-WM model and parity CEM planner dataclasses: [`kwm/models/dino_wm/config.py`](../kwm/models/dino_wm/config.py)
 - Shared belief CEM planner dataclass (`BeliefCEMConfig`, registered as `planner/belief_cem_schema`): [`kwm/planning/config.py`](../kwm/planning/config.py)
-- Shared K-WM filter dataclasses (`KWMCoreConfig`, `CoreLossConfig`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`, `ProprioReadoutConfig`): [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py)
-- Patch-grounded K-WM dataclasses (`KWMPatchConfig`, `DecoderConfig`, `PatchLossConfig`; registered as `kwm_patch_schema`): [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py)
+- Shared K-WM filter dataclasses (`KWMCoreConfig`, `CoreLossConfig`, `PerceptionConfig`, `PredictorConfig`, `CorrectorConfig`): [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py)
+- Patch-grounded K-WM dataclasses (`KWMPatchConfig`, `ProprioReadoutConfig`, `DecoderConfig`, `PatchLossConfig`; registered as `kwm_patch_schema`): [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py)
 - YAML entry points and config groups: [`configs/`](../configs/README.md)
 
 ---

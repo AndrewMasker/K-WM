@@ -2,13 +2,13 @@
 
 All runnable K-WM model variants (such as ``kwm_patch``) inherit their filter
 settings from ``KWMCoreConfig`` and their core training-loss settings from
-``CoreLossConfig``, adding only their own visual grounding head and loss keys:
+``CoreLossConfig``, adding only their own observation grounding heads and loss
+keys:
 
-- ``PerceptionConfig``:     ``cfg.perception``      (perception.py, embeddings.py)
-- ``PredictorConfig``:      ``cfg.predictor``       (predictor.py)
-- ``CorrectorConfig``:      ``cfg.corrector``       (corrector.py)
-- ``ProprioReadoutConfig``: ``cfg.proprio_readout`` (proprio.py)
-- ``CoreLossConfig``:       base for each model's ``cfg.loss`` (base.py)
+- ``PerceptionConfig``: ``cfg.perception`` (perception.py, embeddings.py)
+- ``PredictorConfig``:  ``cfg.predictor``  (predictor.py)
+- ``CorrectorConfig``:  ``cfg.corrector``  (corrector.py)
+- ``CoreLossConfig``:   base for each model's ``cfg.loss`` (base.py)
 
 ``KWMCoreConfig`` deliberately omits ``name`` and ``loss`` so each concrete
 model dataclass declares them once with its own exact type (no field-type
@@ -74,24 +74,8 @@ class CorrectorConfig:
 
 
 @dataclass
-class ProprioReadoutConfig:
-    """Standalone proprioception readout head on K (proprio.py)."""
-
-    d_prop: int = 128                   # query token width inside the readout; must be divisible by n_heads
-    depth: int = 1                      # depth of the readout's cross-attention transformer
-    n_heads: int = 4                    # attention heads for the readout; must divide d_prop
-    hidden_ratio: float = 4.0           # MLP expansion factor inside the readout's transformer
-    dropout: float = 0.1                # dropout for the readout during training
-
-    def __post_init__(self) -> None:
-        """Reject invalid dropout rates at startup."""
-        if not 0.0 <= self.dropout < 1.0:                            # PyTorch Dropout requires [0, 1)
-            raise ValueError(f"proprio_readout.dropout must be in [0, 1); got {self.dropout}")
-
-
-@dataclass
 class CoreLossConfig:
-    """Shared filter and proprioception loss settings for ``KWMBase._run_filter_losses`` (see docs/method_overview.md)."""
+    """Shared filter loss settings for ``KWMBase._run_filter_losses`` (see docs/method_overview.md)."""
 
     # Windows and open-loop rollouts
     window_len: int = 11                # frames per training window: 2 * rollout_steps + 1 (55 env steps; fits >= 100-step Push-T episodes)
@@ -99,12 +83,10 @@ class CoreLossConfig:
     rollout_stride: int = 1             # frames between chunk starts: 1 starts a chunk at every frame, rollout_steps tiles them
 
     # Loss weights (each term is multiplied by its l_<term>)
-    l_prop: float = 0.1                 # L_prop: proprio readout of the corrected states vs. measured proprio (scaled for 4 dims vs. visual patches; 0 disables)
     l_dyn: float = 0.5                  # L_dyn: P's prediction K_hat vs. C's corrected K (DreamerV3 5:1 balance against l_rep)
     l_rep: float = 0.1                  # L_rep: C's corrected K vs. P's prediction K_hat (keeps C's corrections small)
     l_var: float = 0.1                  # L_var: gentle collapse backstop on the across-batch std of K and z_obs
     l_roll_match: float = 0.5           # L_roll_match: open-loop K_hats vs. closed-loop Ks at matching steps (matches l_dyn, PlaNet overshooting)
-    l_roll_prop: float = 0.05           # L_roll_prop: proprio readout of the open-loop states vs. real proprio
 
     # Floors (dimensionless in unit-RMS token coordinates; scaled automatically by K_norm via norms.py)
     tau: float = 1e-3                   # free distance: RMS ~0.032 across all tokens (< corrector.noise_scale); scaled by K_coord_scale^2
@@ -135,7 +117,7 @@ class KWMCoreConfig:
     # How to build the frozen visual backbone (read by KWMBase.__init__, not by the network)
     load_encoder: bool = True           # False: no DINOv2, so only cached tokens are accepted
 
-    # Knowledge state K (shared across perception, predictor, corrector, proprio readout and grounding heads)
+    # Knowledge state K (shared across perception, predictor, corrector and grounding heads)
     n_K: int = 32                       # number of knowledge tokens in K
     d_K: int = 256                      # width of each knowledge token (divisible by perception/predictor/corrector n_heads)
     K_norm: str = "rmsnorm"             # idempotent norm on updated K: layernorm | rmsnorm | sphericalnorm
@@ -156,7 +138,6 @@ class KWMCoreConfig:
     perception: PerceptionConfig = field(default_factory=PerceptionConfig)
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
     corrector: CorrectorConfig = field(default_factory=CorrectorConfig)
-    proprio_readout: ProprioReadoutConfig = field(default_factory=ProprioReadoutConfig)
 
     # Optimization (read by configure_optimizers and optimization_settings in base.py)
     lr: float = 1e-4                    # peak AdamW learning rate (LpWM / recurrent transformer BPTT stability)

@@ -18,6 +18,8 @@ from kwm.models.kwm_core import (
     CorrectorConfig,
     DinoV2Encoder,
     K_NORMS,
+    KWMBase,
+    KWMCoreConfig,
     K_coord_scale,
     K_dist_tau,
     K_noise_sigma,
@@ -26,8 +28,6 @@ from kwm.models.kwm_core import (
     PerceptionReadout,
     Predictor,
     PredictorConfig,
-    ProprioReadout,
-    ProprioReadoutConfig,
     Vec2TokensEmbedding,
     make_K_norm,
     mark_cudagraph_step,
@@ -38,6 +38,8 @@ from kwm.models.kwm_patch import (
     KWMPatch,
     KWMPatchConfig,
     PatchLossConfig,
+    ProprioReadout,
+    ProprioReadoutConfig,
 )
 
 from .conftest import FakeDino
@@ -582,7 +584,7 @@ def test_decoder_rejects_invalid_args_and_shapes():
 
 
 def test_kwm_patch_wires_decoder_and_proprio_readout_from_config():
-    """KWMPatch builds vision-only Decoder and shared ProprioReadout and keeps both in trainable_state_dict."""
+    """KWMPatch builds visual Decoder and ProprioReadout and keeps both in trainable_state_dict."""
     cfg = KWMPatchConfig(
         load_encoder=False, n_K=8, d_K=32, n_patches=16, visual_dim=24, proprio_dim=4,
         perception=PerceptionConfig(d_obs=32, n_glob=2, n_heads=4, d_pos=8, n_proprio=2),
@@ -772,7 +774,7 @@ def test_kwm_patch_belief_adapter_open_loop_and_diagnostics():
     assert torch.allclose(b_attn.K, b_lean.K, atol=1e-5)
     assert b_attn.extras["attn"].shape == (3, 2, 4 + 2, 9 + 2)
 
-    # decode combines vision-only Decoder and shared ProprioReadout; supports full, 1D and 2D patch_idx.
+    # decode combines visual Decoder (D_vis) and ProprioReadout (D_prop); supports full, 1D and 2D patch_idx.
     full = model.decode(b_lean)
     idx_1d = torch.tensor([0, 4, 8])
     sub_1d = model.decode(b_lean, patch_idx=idx_1d)
@@ -1099,4 +1101,121 @@ def test_noise_after_norm_blocks_radial_inflation_and_qk_norm_bounds_attention()
     off_attns = [mod for mod in m_off.modules() if isinstance(mod, MultiHeadAttention)]
     assert len(on_attns) >= 5 and all(a.q_norm is not None and a.k_norm is not None for a in on_attns)
     assert len(off_attns) == len(on_attns) and all(a.q_norm is None and a.k_norm is None for a in off_attns)
+
+
+def test_kwm_core_is_decoder_free_and_runs_pure_filter_losses(monkeypatch):
+    """kwm_core owns only P, C (with R), and pure filter losses (no ProprioReadout or proprio loss keys)."""
+    from dataclasses import dataclass, field, fields
+    from types import SimpleNamespace
+
+    import kwm.models.kwm_core as kwm_core
+
+    # Core configs and package exports contain no observation-decoding heads or proprio loss weights.
+    assert "proprio_readout" not in {f.name for f in fields(KWMCoreConfig)}
+    assert {"l_prop", "l_roll_prop"}.isdisjoint({f.name for f in fields(CoreLossConfig)})
+    assert not hasattr(kwm_core, "ProprioReadout")
+    assert not hasattr(kwm_core, "ProprioReadoutConfig")
+
+    @dataclass
+    class _PureCoreConfig(KWMCoreConfig):
+        name: str = "pure_core"
+        loss: CoreLossConfig = field(default_factory=CoreLossConfig)
+
+    class _PureCoreModel(KWMBase):
+        CONFIG_CLS = _PureCoreConfig
+
+    cfg = _PureCoreConfig(
+        load_encoder=False, n_K=4, d_K=16, init_belief_steps=1, n_patches=9, visual_dim=8, proprio_dim=4,
+        perception=PerceptionConfig(d_obs=16, n_glob=2, n_heads=2, d_pos=8, n_proprio=2),
+        predictor=PredictorConfig(n_A=2, depth=1, n_heads=2),
+        corrector=CorrectorConfig(depth=1, n_heads=2),
+        loss=CoreLossConfig(window_len=4, rollout_steps=2),
+    )
+    model = _PureCoreModel(cfg).eval()
+    assert not hasattr(model, "proprio_readout")
+    assert not hasattr(model, "read_proprio")
+    assert {k.split(".", 1)[0] for k in model.trainable_state_dict()} == {"predictor", "corrector"}
+
+    batch = {
+        "obs": {"visual": torch.randn(2, 4, 9, 8), "proprio": torch.randn(2, 4, 4)},
+        "action": torch.randn(2, 4, cfg.model_action_dim),
+    }
+    core_loss, core_parts, rollout = model._run_filter_losses(batch)
+    assert torch.isfinite(core_loss)
+    assert set(core_parts) == {"L_dyn", "L_rep", "L_var", "L_roll_match", "d_dyn", "d_rep", "delta_K_norm"}
+    assert set(rollout.obs) == {"visual", "proprio"}
+    assert rollout.obs_open is not None and set(rollout.obs_open) == {"visual", "proprio"}
+
+    # KWMBase.configure_perf compiles only predictor and corrector transformers.
+    compiled = []
+    for label, mod in (("predictor", model.predictor.transformer), ("corrector", model.corrector.transformer)):
+        monkeypatch.setattr(mod, "compile", lambda mode=None, _l=label: compiled.append((_l, mode)))
+    model.configure_perf(SimpleNamespace(compile=True, compile_mode="default", fused_optimizer=True))
+    assert model._fused_optimizer is True
+    assert compiled == [("predictor", "default"), ("corrector", "default")]
+
+
+def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_path, monkeypatch):
+    """KWMPatch compiles all four stacks, keeps its submodule order, and round-trips a checkpoint with optimizer state."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from kwm.runs import load_checkpoint, load_run, save_checkpoint, save_config
+
+    model = _tiny_kwm_patch()
+
+    # configure_perf compiles predictor, corrector, proprio_readout, and decoder transformers.
+    compiled = []
+    for label, mod in (
+        ("predictor", model.predictor.transformer),
+        ("corrector", model.corrector.transformer),
+        ("proprio_readout", model.proprio_readout.transformer),
+        ("decoder", model.decoder.transformer),
+    ):
+        monkeypatch.setattr(mod, "compile", lambda mode=None, _l=label: compiled.append((_l, mode)))
+    model.configure_perf(SimpleNamespace(compile=False, compile_mode="default", fused_optimizer=False))
+    assert compiled == [] and model._fused_optimizer is False
+    model.configure_perf(SimpleNamespace(compile=True, compile_mode="reduce-overhead", fused_optimizer=True))
+    assert model._fused_optimizer is True
+    assert compiled == [
+        ("predictor", "reduce-overhead"),
+        ("corrector", "reduce-overhead"),
+        ("proprio_readout", "reduce-overhead"),
+        ("decoder", "reduce-overhead"),
+    ]
+
+    # Top-level module registration order stays predictor -> corrector -> proprio_readout -> decoder,
+    # because AdamW state is saved by parameter position: reordering submodules would break resuming older runs.
+    seen_prefixes = list(dict.fromkeys(k.split(".", 1)[0] for k in model.trainable_state_dict()))
+    assert seen_prefixes == ["predictor", "corrector", "proprio_readout", "decoder"]
+
+    # Round-trip save_config + save_checkpoint (with AdamW state) -> load_run + load_checkpoint resume.
+    opts = model.configure_optimizers()
+    batch = _random_batch(model, batch=2, frames=5)
+    loss, parts = model.loss(batch)
+    w = model.cfg.loss
+    expected_total = (
+        w.l_rec_viz * parts["L_rec_viz"] + w.l_prop * parts["L_prop"] +
+        w.l_dyn * parts["L_dyn"] + w.l_rep * parts["L_rep"] + w.l_var * parts["L_var"] +
+        w.l_roll_match * parts["L_roll_match"] + w.l_roll_rec_viz * parts["L_roll_rec_viz"] +
+        w.l_roll_prop * parts["L_roll_prop"]
+    )
+    assert torch.allclose(loss, expected_total, atol=1e-6)
+    loss.backward()
+    opts[0].step()
+
+    run_dir = tmp_path / "run"
+    save_config(run_dir, OmegaConf.create({"model": OmegaConf.structured(model.cfg)}))
+    save_checkpoint(run_dir, model, opts, epoch=1, step=1)
+
+    _, reloaded = load_run(run_dir, checkpoint="last.pt", map_location="cpu")
+    for k, v in model.trainable_state_dict().items():
+        assert torch.equal(reloaded.trainable_state_dict()[k], v), k
+
+    resumed_opts = reloaded.configure_optimizers()
+    ckpt_state = load_checkpoint(run_dir / "checkpoints" / "last.pt", reloaded, resumed_opts, map_location="cpu")
+    assert (ckpt_state.epoch, ckpt_state.step) == (1, 1)
+    assert len(resumed_opts[0].state) == sum(len(g["params"]) for g in resumed_opts[0].param_groups)
+
 

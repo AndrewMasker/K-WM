@@ -58,9 +58,9 @@ kwm/
                          model.py, predictor.py, embeddings.py, encoder.py, planning.py
   models/kwm_core/       Shared K-WM filter library (no build()): config.py (KWMCoreConfig, CoreLossConfig),
                          norms.py, blocks.py, embeddings.py, encoder.py, perception.py, predictor.py,
-                         corrector.py, proprio.py (D_prop), base.py
-  models/kwm_patch/      Patch-grounded K-WM: config.py (KWMPatchConfig, DecoderConfig, PatchLossConfig),
-                         decoder.py (visual head D_vis), model.py (KWMPatch, PatchGoal; decode = D)
+                         corrector.py, base.py
+  models/kwm_patch/      Patch-grounded K-WM: config.py (KWMPatchConfig, ProprioReadoutConfig, DecoderConfig,
+                         PatchLossConfig), decoder.py (D_vis), proprio.py (D_prop), model.py (KWMPatch, PatchGoal; decode = D)
   suites/                plan.py, viz.py (one goal as a video), diagnostics.py (K-WM health/rollout/probe suite),
                          rollout.py (model-agnostic open-loop visual-patch rollout suite), probes.py (shared probes),
                          common.py (shared helpers), episodes.py (saved episodes)

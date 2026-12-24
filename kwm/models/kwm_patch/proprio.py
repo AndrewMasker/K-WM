@@ -1,13 +1,14 @@
-"""Standalone proprioception readout head for K-WM (see docs/method_overview.md, docs/subsystems/decoder.md).
+"""Proprioception head D_prop for K-WM-Patch: o_hat_prop = D_prop(K) (see docs/method_overview.md, docs/subsystems/decoder.md).
 
 Reads the agent's measured state (pusher position and velocity on Push-T) out
 of the unordered set of knowledge tokens K using a single learned content query
 and a cross-attention transformer stack.
 
-Keeping this head inside ``kwm_core`` rather than inside a specific visual
-grounding head ensures that patch-decoding models (``kwm_patch``) and
-Lp-regularized models (``kwm_lp``) ground proprioception through the exact same
-architecture and loss path, so comparisons isolate visual grounding cleanly.
+Paired with the visual patch head ``Decoder`` (``decoder.py``), this forms the
+proprioceptive sub-head of ``kwm_patch``'s multimodal observation decoder D
+(exposed together via ``KWMPatch.decode``). Keeping it in ``kwm_patch`` rather
+than ``kwm_core`` keeps the shared filter free of observation-decoding heads, so
+other ``KWMBase`` subclasses do not instantiate or run it.
 
 What happens in ``ProprioReadout.forward``::
 
@@ -26,11 +27,11 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .blocks import Transformer , mark_cudagraph_step
+from kwm.models.kwm_core.blocks import Transformer , mark_cudagraph_step
 
 
 class ProprioReadout(nn.Module):
-    """Content-query readout head on K -> agent state ``(B, d_proprio)``.
+    """Content-query proprioception head D_prop on K -> agent state ``(B, d_proprio)``.
 
     Args (keyword only, since several consecutive arguments are plain ints):
         d_prop: query token width inside the readout's cross-attention stack;
