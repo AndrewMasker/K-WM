@@ -1156,7 +1156,7 @@ def test_kwm_core_is_decoder_free_and_runs_pure_filter_losses(monkeypatch):
 
 
 def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_path, monkeypatch):
-    """KWMPatch compiles all four stacks and preserves state_dict/optimizer ordering for existing checkpoints."""
+    """KWMPatch compiles all four stacks, keeps its submodule order, and round-trips a checkpoint with optimizer state."""
     from types import SimpleNamespace
 
     from omegaconf import OmegaConf
@@ -1186,7 +1186,7 @@ def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_pat
     ]
 
     # Top-level module registration order stays predictor -> corrector -> proprio_readout -> decoder,
-    # matching pre-refactor checkpoints so both load_run and optimizer resume stay compatible.
+    # because AdamW state is saved by parameter position: reordering submodules would break resuming older runs.
     seen_prefixes = list(dict.fromkeys(k.split(".", 1)[0] for k in model.trainable_state_dict()))
     assert seen_prefixes == ["predictor", "corrector", "proprio_readout", "decoder"]
 
@@ -1205,7 +1205,7 @@ def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_pat
     loss.backward()
     opts[0].step()
 
-    run_dir = tmp_path / "legacy_run"
+    run_dir = tmp_path / "run"
     save_config(run_dir, OmegaConf.create({"model": OmegaConf.structured(model.cfg)}))
     save_checkpoint(run_dir, model, opts, epoch=1, step=1)
 

@@ -17,9 +17,9 @@
 
 Concrete runnable models (such as ``KWMPatch`` in ``kwm/models/kwm_patch/``)
 subclass ``KWMBase``, set ``CONFIG_CLS``, attach their observation grounding
-heads (e.g. visual + proprioception decoders in ``kwm_patch``, or target
-encoder + readout head in ``kwm_lp``), and implement ``loss`` (and planning /
-decoding helpers) on top of ``_run_filter_losses``.
+heads (e.g. the visual and proprioception decoders in ``kwm_patch``), and
+implement ``loss`` (and planning / decoding helpers) on top of
+``_run_filter_losses``.
 """
 
 from __future__ import annotations

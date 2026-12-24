@@ -7,8 +7,8 @@ and a cross-attention transformer stack.
 Paired with the visual patch head ``Decoder`` (``decoder.py``), this forms the
 proprioceptive sub-head of ``kwm_patch``'s multimodal observation decoder D
 (exposed together via ``KWMPatch.decode``). Keeping it in ``kwm_patch`` rather
-than ``kwm_core`` keeps the shared filter free of observation-decoding heads so
-learned-target variants (such as ``kwm_lp``) do not instantiate or run it.
+than ``kwm_core`` keeps the shared filter free of observation-decoding heads, so
+other ``KWMBase`` subclasses do not instantiate or run it.
 
 What happens in ``ProprioReadout.forward``::
 
