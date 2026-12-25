@@ -193,6 +193,9 @@ def rdmreg_loss(
     c = c / c.norm(dim=1, keepdim=True).clamp_min(1e-8)
 
     # Exact 1D W_2^2 on each slice: sort along the batch axis (dim=1) and take MSE.
-    u_sorted = torch.bmm(e_t, c).sort(dim=1).values                  # (T, B, n_slices)
-    v_sorted = torch.bmm(y, c).sort(dim=1).values                    # (T, B, n_slices)
-    return (u_sorted - v_sorted).pow(2).mean()
+    # Autocast is switched off here because it runs bmm in bf16 even on float32
+    # inputs, which would round the projections before they are sorted.
+    with torch.autocast(device_type=e_t.device.type, enabled=False):
+        u_sorted = torch.bmm(e_t, c).sort(dim=1).values              # (T, B, n_slices)
+        v_sorted = torch.bmm(y, c).sort(dim=1).values                # (T, B, n_slices)
+        return (u_sorted - v_sorted).pow(2).mean()

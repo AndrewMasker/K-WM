@@ -151,7 +151,7 @@ class KWMLpConfig(KWMCoreConfig):
     name: str = "kwm_lp"                # the package kwm/registry.py imports (kwm/models/kwm_lp/)
 
     # Target embedding width shared by E, H, and RDMReg
-    d_target: int = 128                 # ~64 active dims at 50% sparsity; well-conditioned at batch_size = 32
+    d_target: int = 128                 # ~64 active dims at 50% sparsity; check e_rankme (suite=diagnostics) at small batch sizes
 
     # Learned-target grounding submodules and full training-loss config
     target_encoder: TargetEncoderConfig = field(default_factory=TargetEncoderConfig)

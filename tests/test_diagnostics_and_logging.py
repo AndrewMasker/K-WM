@@ -254,6 +254,42 @@ def test_rankme_and_ridge_math_sanity():
     assert np.all(np.abs(m_dead.predict(X_val_shift)) < 50.0)
 
 
+@pytest.mark.parametrize(("prior", "rectify", "mu"), [
+    ("laplace", True, 0.0), ("laplace", True, -0.7), ("laplace", True, 0.5),
+    ("gaussian", True, 0.0), ("gaussian", True, -0.5),
+    ("laplace", False, 0.0), ("gaussian", False, 0.0),
+])
+def test_lp_target_density_and_histogram_share_one_scale(prior, rectify, mu):
+    """The prior curve integrates to its l0, and the histogram of draws from that prior lands on the curve."""
+    from kwm.models.kwm_lp import RDMRegConfig, sample_rdmreg_target
+    from kwm.suites.diagnostics import _active_density, _lp_target_pdf_and_l0
+
+    cfg = RDMRegConfig(prior=prior, rectify=rectify, mu=mu)
+    xs = np.linspace(0.0 if rectify else -30.0, 30.0, 60_001)
+    pdf, l0, _ = _lp_target_pdf_and_l0(cfg, xs)
+    area = np.sum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(xs))          # trapezoid rule
+    assert area == pytest.approx(l0, abs=1e-3)                       # area = active fraction (1 for a dense prior)
+    if not rectify:                                                  # the dense figure uses matplotlib's own density=True
+        return
+
+    e = sample_rdmreg_target((400_000,), prior=prior, rectify=True, mu=mu,
+                             generator=torch.Generator().manual_seed(0)).numpy()
+    assert (e > 0).mean() == pytest.approx(l0, abs=5e-3)
+    edges, density = _active_density(e, hi=float(e.max()))
+    assert (density * np.diff(edges)).sum() == pytest.approx((e > 0).mean(), abs=1e-6)  # bars' area = active fraction
+    edges, density = _active_density(e, hi=3.0)                      # narrow bins, so a bin's mean density is near its center's
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    assert np.allclose(density, _lp_target_pdf_and_l0(cfg, centers)[0], atol=0.02)
+
+
+def test_active_density_handles_all_zero_embeddings():
+    """A fully collapsed embedding has no active coordinates: zero density everywhere, no division by zero."""
+    from kwm.suites.diagnostics import _active_density
+
+    edges, density = _active_density(np.zeros(100), hi=1.0)
+    assert len(edges) == 41 and np.array_equal(density, np.zeros(40))
+
+
 def test_pose_probes_are_permutation_invariant_over_K_tokens():
     """Pooled K probe features and fitted pose probes are strictly invariant to per-sample K slot permutations."""
     from types import SimpleNamespace
@@ -378,11 +414,13 @@ def test_cross_attn_pose_probe_slot_specialization_permutation_invariance_and_he
         {1: [(K_va_perm[i], S_va[i]) for i in range(12)]},
         n_heads=4, steps=200, seed=0, device=torch.device("cpu"),
     )
-    assert attn_perm["pusher_pos"]["rmse_px"] == pytest.approx(attn_res["pusher_pos"]["rmse_px"], abs=1e-4)
-    assert attn_perm["block_pos"]["rmse_px"] == pytest.approx(attn_res["block_pos"]["rmse_px"], abs=1e-4)
-    assert attn_perm["pusher_block_attn_overlap"] == pytest.approx(attn_res["pusher_block_attn_overlap"], abs=1e-4)
-    assert np.allclose(scat_perm["pusher_pred"], attn_scat["pusher_pred"], atol=1e-3)
-    assert ol_perm["attn_probe_pusher_rmse_px"] == pytest.approx(ol_attn["attn_probe_pusher_rmse_px"], abs=1e-4)
+    # Permuting changes the order of float32 sums, and 200 optimizer steps amplify that differently on each CPU, so allow
+    # 0.01 px (a real slot dependence would cost many pixels).
+    assert attn_perm["pusher_pos"]["rmse_px"] == pytest.approx(attn_res["pusher_pos"]["rmse_px"], abs=1e-2)
+    assert attn_perm["block_pos"]["rmse_px"] == pytest.approx(attn_res["block_pos"]["rmse_px"], abs=1e-2)
+    assert attn_perm["pusher_block_attn_overlap"] == pytest.approx(attn_res["pusher_block_attn_overlap"], abs=1e-3)
+    assert np.allclose(scat_perm["pusher_pred"], attn_scat["pusher_pred"], atol=5e-2)
+    assert ol_perm["attn_probe_pusher_rmse_px"] == pytest.approx(ol_attn["attn_probe_pusher_rmse_px"], abs=1e-2)
 
     # Outer inference_mode + bf16 autocast (as in kwm/eval.py) must be disabled inside probe fitting and predict().
     with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):

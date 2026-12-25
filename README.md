@@ -71,9 +71,9 @@ kwm/
                          rollout.py (model-agnostic open-loop visual-patch rollout suite), probes.py (shared probes),
                          common.py (shared helpers), episodes.py (saved episodes)
 configs/                 train.yaml, eval.yaml, and groups data/ model/ planner/ suite/ experiment/
-tests/                   test_dino_wm.py, test_kwm_patch.py, test_kwm_lp.py, test_belief_planning.py, test_pipeline.py,
-                         test_download.py, test_progress.py, test_diagnostics_and_logging.py, test_rollout_comparison.py,
-                         test_split_panels.py
+tests/                   test_dino_wm.py, test_kwm_patch.py, test_kwm_lp.py, test_precision.py, test_belief_planning.py,
+                         test_pipeline.py, test_download.py, test_progress.py, test_diagnostics_and_logging.py,
+                         test_rollout_comparison.py, test_split_panels.py
 ```
 
 Every setting is defined once in a dataclass (DINO-WM's in `kwm/models/dino_wm/config.py`, the belief planner's in `kwm/planning/config.py`, K-WM's shared filter in `kwm/models/kwm_core/config.py`, K-WM-Patch's in `kwm/models/kwm_patch/config.py`, K-WM-Lp's in `kwm/models/kwm_lp/config.py`, the top level plus data and suite groups in `kwm/config/schema.py`). Hydra checks the YAML and the command line against the dataclasses, so a misspelled key or wrong type fails at startup.

@@ -115,11 +115,21 @@ Two practical properties make 1D $W_2^2$ ideal here:
 - **Smooth gradients even under total collapse.** Unlike KL divergence (which blows up or goes flat when supports do not overlap), Wasserstein measures literal geometric distance between points. Even if every embedding collapses to $0$, each point receives a clean linear gradient pulling it toward its matched target quantile.
 - **Handles mixed discrete-continuous distributions effortlessly.** No density estimation or special-case delta handling is needed: ~50% of the target samples are exact zeros, so sorting naturally lines up the zero mass and the continuous positive tail together.
 
-### How RDMReg defeats every mode of collapse
+### How RDMReg responds to each mode of collapse
 
 - **Complete collapse** (all frames map to one vector $e_0$): every 1D projection $U[:, m]$ is constant, while $V[:, m]$ is spread out, producing a large $W_2^2$ penalty.
-- **Dimensional / rank collapse** (embeddings live in a low-dimensional subspace): random directions orthogonal to that subspace see $U[:, m] \approx 0$ while $V[:, m]$ has full variance.
+- **Dimensional / rank collapse** (embeddings live in a low-dimensional subspace): directions orthogonal to that subspace see $U[:, m] \approx 0$ while $V[:, m]$ has full variance. A random direction is only partly orthogonal to it, so this penalty weakens as the subspace grows (see below).
 - **Correlated / redundant coordinates** (e.g. $e_1 = e_2$): along directions such as $c = (1, -1, 0, \dots)/\sqrt{2}$, $c^\top e = 0$ identically, whereas independent target coordinates keep full spread along $c$.
+
+**Partial redundancy is only weakly penalized at small batch sizes.** Total collapse is expensive, but an embedding whose marginals are right and whose coordinates repeat each other looks almost correct along most random directions. The loss also has a finite-sample floor, because two batches drawn from the same distribution never sort to identical values. Measured with the default prior at $B = 32$, $d = 128$:
+
+| Embedding | `rdmreg_loss` | RankMe |
+| --- | --- | --- |
+| Independent draws from the target (the floor) | 0.16 | 121 |
+| 16 independent coordinates, each copied 8 times | 0.21 | 15 |
+| All zeros | 1.34 | n/a |
+
+`L_obs` can therefore pull **E** toward a low-rank code at little cost in `L_rdmreg`. Check `e_rankme` in `suite=diagnostics` early in a run rather than reading a low `L_rdmreg` as proof of a full-rank embedding. A larger batch lowers the floor (0.013 at $B = 512$, against 0.059 for the 16-coordinate case), which makes redundancy stand out more.
 
 ### Unit post-rectification variance scaling
 

@@ -858,6 +858,18 @@ def _evaluate_cross_attn_probes(
 # ------------------------------------------------------------ plotting
 
 
+def _active_density(e_all: np.ndarray, hi: float, bins: int = 40) -> tuple[np.ndarray, np.ndarray]:
+    """Histogram density of the active coordinates ``0 < e <= hi`` -> ``(edges (bins + 1,), density (bins,))``.
+
+    Normalized by *all* coordinates, zeros included, so the bars' total area is
+    the active fraction ``l0`` rather than 1. That is the scale of the
+    un-rescaled positive tail ``_lp_target_pdf_and_l0`` returns, so the two can
+    share one axis.
+    """
+    counts, edges = np.histogram(e_all[e_all > 0], bins=bins, range=(0.0, hi))
+    return edges, counts / (max(e_all.size, 1) * np.diff(edges))  # count -> fraction of all coordinates -> per unit value
+
+
 def _lp_target_pdf_and_l0(rdmreg_cfg: Any, xs: np.ndarray) -> tuple[np.ndarray, float, str] | None:
     """Analytical positive-tail (or full) target PDF on ``xs`` and expected active fraction ``l0`` for plotting."""
     if rdmreg_cfg is None:
@@ -1168,10 +1180,8 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
             hi = max(hi, 1.0)
             xs = np.linspace(0.0, hi, 200)
             if pos.size > 0:
-                weights = np.full(pos.shape, (pos.size / max(e_all.size, 1)), dtype=np.float64)
-                counts_h, edges = np.histogram(pos, bins=40, range=(0.0, hi), weights=weights)
-                widths = np.diff(edges)
-                ax.bar(edges[:-1], counts_h / widths, width=widths, align="edge", alpha=0.55, color="C0",
+                edges, density = _active_density(e_all, hi)
+                ax.bar(edges[:-1], density, width=np.diff(edges), align="edge", alpha=0.55, color="C0",
                        label=f"empirical e > 0 (l0={collapse['e_l0']:.2f})")
             prior_info = _lp_target_pdf_and_l0(rdmreg_cfg, xs)
             if prior_info is not None:

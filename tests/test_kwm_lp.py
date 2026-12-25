@@ -216,6 +216,23 @@ def test_rdmreg_loss_defeats_collapse_and_handles_edge_cases():
     assert rdmreg_loss(torch.zeros(1, T, d)).item() == 0.0                    # B = 1 returns 0 (matches var_floor)
 
 
+def test_rankme_catches_redundancy_that_rdmreg_barely_penalizes():
+    """At B=32, d=128, copying 16 coordinates 8 times costs little RDMReg but drops RankMe from about 121 to 15."""
+    from kwm.suites.diagnostics import _rankme
+
+    gen = torch.Generator().manual_seed(0)
+    full = sample_rdmreg_target((2048, 128), generator=gen)                   # independent coordinates: the target itself
+    copied = sample_rdmreg_target((2048, 16), generator=gen).repeat(1, 8)     # right marginals, only 16 distinct coordinates
+
+    def _loss(e: torch.Tensor) -> float:
+        """Mean RDMReg loss over the 64 batches of 32 in ``e``."""
+        return rdmreg_loss(e.view(64, 32, 128).transpose(0, 1), generator=gen).item()
+
+    floor, redundant, collapsed = _loss(full), _loss(copied), _loss(torch.zeros_like(full))
+    assert floor < redundant < 0.25 * collapsed                               # ordered correctly, but redundancy is cheap
+    assert _rankme(full.numpy())[0] > 100.0 and _rankme(copied.numpy())[0] < 20.0
+
+
 # ---------------------------------------------- TargetEncoder & ObsHead
 
 
@@ -406,6 +423,8 @@ def test_kwm_lp_configure_perf_and_checkpoint_round_trip(tmp_path, monkeypatch):
 
 def test_kwm_lp_train_plot_plan_diagnostics_and_rollout_rejection(fake_pusht, fake_dino, tmp_path, monkeypatch):
     """End-to-end kwm_lp: train -> plot (--logy) -> plan -> viz -> diagnostics (rectified + dense) -> rollout error."""
+    from matplotlib.axes import Axes
+
     from kwm.eval import evaluate
     from kwm.plot import plot_runs
     from kwm.train import train
@@ -443,6 +462,15 @@ def test_kwm_lp_train_plot_plan_diagnostics_and_rollout_rejection(fake_pusht, fa
     assert viz_res["open_loop"]["video"].endswith(".mp4")
 
     # 4. suite=diagnostics runs on kwm_lp, produces Lp metrics + pose probes (H=obs_head.n_heads) + 4 PNGs.
+    bar_areas = []                                                            # total area of each bar chart drawn (only the e > 0 marginal)
+    draw_bar = Axes.bar
+
+    def _recording_bar(self, x, height, width, **kwargs):
+        """The real Axes.bar, keeping the drawn area."""
+        bar_areas.append(float(np.sum(height * width)))
+        return draw_bar(self, x, height, width=width, **kwargs)
+
+    monkeypatch.setattr(Axes, "bar", _recording_bar)
     diag_res = evaluate(compose_cfg("eval", [
         f"run={run_dir}", "suite=diagnostics", "suite.n_episodes=2", "suite.max_steps=6",
         "suite.open_loop_horizon=3", "suite.n_rollout_starts=2", "suite.probe_episodes=2",
@@ -450,6 +478,7 @@ def test_kwm_lp_train_plot_plan_diagnostics_and_rollout_rejection(fake_pusht, fa
         f"results_dir={tmp_path / 'diag_res'}", "device=cpu",
     ]))
     assert diag_res["grounding_mode"] == "lp"
+    assert bar_areas == [pytest.approx(diag_res["collapse"]["e_l0"], abs=0.02)]  # bars on the prior curve's scale (the top 0.5% is cut off)
     assert "L_obs_mean" in diag_res["closed_loop"] and "L_obs_post_mean" in diag_res["closed_loop"]
     assert "obs_mse" in diag_res["open_loop"] and "persist_obs_mse" in diag_res["open_loop"]
     assert "e_l0" in diag_res["collapse"] and "e_hat_l0" in diag_res["collapse"] and "e_rankme" in diag_res["collapse"]

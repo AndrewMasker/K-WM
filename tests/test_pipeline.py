@@ -26,6 +26,7 @@ from kwm.envs.base import make_env
 from kwm.envs.pusht import PushTEnv
 from kwm.data.pusht import PUSHT_STATS
 from kwm.models.dino_wm.encoder import DinoV2Encoder
+from kwm.models.kwm_patch import KWMPatch
 from kwm.suites.common import denormalize_actions, sample_goal_segments
 
 from .conftest import ROOT, FakeDino
@@ -779,6 +780,25 @@ def test_belief_eval_is_reproducible_across_viz_plan_and_mode_subsets(fake_pusht
                                  "train.device=cpu", *TINY_KWM_PATCH])
     train(tcfg)
 
+    # P's output layer starts at zero and two steps barely move it, so actions would hardly change K and all
+    # candidate costs would tie to about 1e-6. Rounding, which depends on the batch size (3 goals in plan, 1 in
+    # viz), would then pick the elites. Random output weights in the saved run make the costs clearly different.
+    last = run_dir / "checkpoints" / "last.pt"
+    payload = torch.load(last, weights_only=True)
+    key = "predictor.out_proj.weight"
+    payload["model"][key] = 0.2 * torch.randn(payload["model"][key].shape, generator=torch.Generator().manual_seed(0))
+    torch.save(payload, last)
+
+    costs = []                                                   # every (n,) cost tensor CEM ranks, from all three runs
+    goal_cost = KWMPatch.goal_cost
+
+    def _recording_goal_cost(self, *args, **kwargs):
+        """The real goal_cost, keeping a copy of what it returns."""
+        costs.append(goal_cost(self, *args, **kwargs))
+        return costs[-1]
+
+    monkeypatch.setattr(KWMPatch, "goal_cost", _recording_goal_cost)
+
     shared = [f"run={run_dir}", "planner=belief_cem", "suite.seed=17", "suite.max_replans=2", "device=cpu", *TINY_CEM]
     ovr = ["model.load_encoder=true", "model.decoder.n_plan_patches=16"]
 
@@ -791,6 +811,10 @@ def test_belief_eval_is_reproducible_across_viz_plan_and_mode_subsets(fake_pusht
     # 3. Viz suite on goal 2 in mpc-only mode (no open_loop run before it).
     viz_mpc = evaluate(compose_cfg("eval", [*shared, "suite=viz", "suite.goal_index=2", "suite.modes=[mpc]",
                                             f"results_dir={tmp_path / 'viz_mpc'}"]), overrides=ovr)
+
+    # Precondition: the last elite and the first non-elite (2 of 6 kept, TINY_CEM) are far apart next to float32 rounding.
+    ranked = torch.cat([c.reshape(-1, 6) for c in costs]).sort(dim=1).values
+    assert (ranked[:, 2] - ranked[:, 1]).min().item() > 1e-5, "CEM costs are nearly tied, so rounding picks the elites"
 
     for mode in ("open_loop", "mpc"):
         ep_plan = load_episode(Path(plan_res["episodes_dir"]) / f"goal02_{mode}.npz")
