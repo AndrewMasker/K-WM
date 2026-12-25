@@ -267,10 +267,31 @@ def main(cfg: DictConfig) -> None:
     """``python -m kwm.eval``: Hydra builds ``cfg`` from configs/eval.yaml and the command line."""
     # The raw command-line overrides, so model.* / data.* can follow a run= model (see run_overrides).
     task_overrides = list(HydraConfig.get().overrides.task)
-    if _INJECTED_MODEL_OVERRIDE is not None and task_overrides and task_overrides[0] == _INJECTED_MODEL_OVERRIDE:
-        task_overrides = task_overrides[1:]                    # strip the internal schema-matching override
+    if _INJECTED_MODEL_OVERRIDE is not None and _INJECTED_MODEL_OVERRIDE in task_overrides:
+        task_overrides.remove(_INJECTED_MODEL_OVERRIDE)        # strip the internal schema-matching override
     name_overridden = any(o.split("=", 1)[0].lstrip("+~") in ("name", "experiment") for o in task_overrides)
     evaluate(cfg, run_overrides(cfg.run, task_overrides), name_overridden=name_overridden)  # tests call evaluate() directly
+
+
+def _first_override_index(argv: Sequence[str]) -> int:
+    """Index in ``argv`` where Hydra's positional overrides begin (after any leading CLI flags)."""
+    from hydra._internal.utils import get_args_parser
+
+    actions = get_args_parser()._option_string_actions
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":                                        # explicit end of options
+            return i + 1
+        if not tok.startswith("-") or tok == "-":              # first positional override
+            return i
+        if "=" in tok:                                         # --flag=value occupies a single token
+            i += 1
+            continue
+        action = actions.get(tok)
+        step = 1 if (action is None or action.nargs == 0) else 2  # flags with an argument consume the next token too
+        i += step
+    return len(argv)
 
 
 def _cli_main() -> None:
@@ -280,7 +301,9 @@ def _cli_main() -> None:
     injected = _cli_run_model_arg(orig_argv[1:])
     _INJECTED_MODEL_OVERRIDE = injected
     if injected is not None:
-        sys.argv = [orig_argv[0], injected, *orig_argv[1:]]
+        args = list(orig_argv[1:])
+        idx = _first_override_index(args)                      # keep all Hydra CLI flags ahead of positional overrides
+        sys.argv = [orig_argv[0], *args[:idx], injected, *args[idx:]]
     try:
         main()
     finally:

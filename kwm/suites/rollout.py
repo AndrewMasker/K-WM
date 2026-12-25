@@ -294,8 +294,12 @@ def _evaluate_open_loop_visual(
         starts = sample_rollout_starts(t_len, horizon, n_starts)
         if not starts:
             continue
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)                              # flush prior work before timing context pass
         t_ctx = time.perf_counter()
         snapshots = _collect_belief_snapshots(model, ep, starts, context_mode, seed, device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)                              # keep context GPU work out of rollout_model_seconds
         context_seconds += time.perf_counter() - t_ctx
         tgt_viz_dev = ep.tgt_viz.to(device)                             # (T, P, D_v)
         actions_dev = ep.actions.unsqueeze(0).to(device)                # (1, T, A_chunk)
@@ -519,11 +523,11 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         "viz_target_layernorm": bool(s.viz_target_layernorm),
         "context_mode": str(s.context_mode),
         "seed": int(s.seed),
-        "n_episodes": int(s.n_episodes),
+        "n_episodes": int(len(val_episodes)),
         "max_steps": None if s.max_steps is None else int(s.max_steps),
         "open_loop_horizon": int(s.open_loop_horizon),
         "n_rollout_starts": int(s.n_rollout_starts),
-        "probe_episodes": int(s.probe_episodes),
+        "probe_episodes": int(len(train_patches)),
         "probe_dim": int(s.probe_dim),
         "probe_depth": int(s.probe_depth),
         "probe_heads": int(s.probe_heads),

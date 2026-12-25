@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import urllib.parse
@@ -210,8 +211,8 @@ def pick_pusht_member(names: list[str]) -> str:
     the candidates if that does not single one out.
     """
     names = [n for n in names if not is_mac_junk(n)]  # drop __MACOSX/ and ._ files first
-    # Loose match: "pusht" anywhere in the path (also catches e.g. pusht_old/).
-    hits = [n for n in names if n.endswith("model_latest.pth") and "pusht" in n.lower()]
+    # Loose match: exact basename model_latest.pth with "pusht" anywhere in the path.
+    hits = [n for n in names if n.rsplit("/", 1)[-1] == "model_latest.pth" and "pusht" in n.lower()]
     # Strict match: some folder on the path is named exactly "pusht".
     exact = [n for n in hits if "pusht" in n.lower().split("/")[:-1]]
     # Take the strict match if it is unique, else the loose one if that is unique.
@@ -240,46 +241,68 @@ def _layout_error(what: str, files: list[RemoteFile]) -> SystemExit:
 
 
 def extract_dataset(zip_path: Path, data_dir: Path) -> Path:
-    """Unzip so that <data_dir>/pusht_noise/{train,val} exist, whatever folder prefix the zip uses."""
+    """Unzip atomically so that <data_dir>/pusht_noise/{train,val} exist, whatever folder prefix the zip uses."""
     target = data_dir / "pusht_noise"                            # where train/ and val/ must end up
+    staging = data_dir / f".pusht_noise.tmp.{os.getpid()}"       # stage here so an interrupted unzip never looks complete
     with zipfile.ZipFile(zip_path) as z:                         # open the zip for reading
         names = [n for n in z.namelist() if not is_mac_junk(n)]  # every real member path
-        # Find the folder prefix by locating train/states.pth, whatever folders the zip wraps it in.
-        marker = next((n for n in names if n.endswith("train/states.pth")), None)
+        # Find the folder prefix by locating train/states.pth at a path boundary.
+        marker = next((n for n in names if n == "train/states.pth" or n.endswith("/train/states.pth")), None)
         if marker is None:                                       # not the dataset we expect
             raise SystemExit(f"{zip_path.name} has no train/states.pth; first entries: {names[:10]}")
         prefix = marker[: -len("train/states.pth")]              # e.g. "pusht_noise/" or "data/pusht_noise/"
         print(f"  extracting {zip_path.name} (prefix {prefix!r}) to {target}")
-        target_resolved = target.resolve()
-        for info in z.infolist():                                # every member, with its metadata
-            # Outside pusht_noise/, a folder entry, or junk
-            if not info.filename.startswith(prefix) or info.is_dir() or is_mac_junk(info.filename):
-                continue                                         # skip it
-            rel = info.filename[len(prefix):]                    # path inside pusht_noise/, e.g. "train/obses/episode_000.mp4"
-            if not rel:                                          # the prefix folder itself
-                continue                                         # nothing to write
-            out = (target / rel).resolve()                       # same relative path under data/pusht_noise/
-            if not out.is_relative_to(target_resolved):          # guard against Zip Slip ("../" traversal)
-                raise ValueError(f"refusing to extract zip entry outside {target}: {info.filename!r}")
-            out.parent.mkdir(parents=True, exist_ok=True)        # create train/obses/ etc. as needed
-            with z.open(info) as src, open(out, "wb") as dst:
-                shutil.copyfileobj(src, dst)                     # streams, so large members never sit in memory
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True, exist_ok=True)
+        staging_resolved = staging.resolve()
+        try:
+            for info in z.infolist():                            # every member, with its metadata
+                # Outside pusht_noise/, a folder entry, or junk
+                if not info.filename.startswith(prefix) or info.is_dir() or is_mac_junk(info.filename):
+                    continue                                     # skip it
+                rel = info.filename[len(prefix):]                # path inside pusht_noise/, e.g. "train/obses/episode_000.mp4"
+                if not rel:                                      # the prefix folder itself
+                    continue                                     # nothing to write
+                out = (staging / rel).resolve()                  # same relative path under staging dir
+                if not out.is_relative_to(staging_resolved):     # guard against Zip Slip ("../" traversal)
+                    raise ValueError(f"refusing to extract zip entry outside {target}: {info.filename!r}")
+                out.parent.mkdir(parents=True, exist_ok=True)    # create train/obses/ etc. as needed
+                with z.open(info) as src, open(out, "wb") as dst:
+                    shutil.copyfileobj(src, dst)                 # streams, so large members never sit in memory
+            if target.exists():                                  # replace any partial prior folder only once staging succeeded
+                shutil.rmtree(target)
+            staging.rename(target)
+        except BaseException:                                    # clean up partial staging dir on error or Ctrl-C
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
     return target
 
 
+def _extract_member_atomic(z: zipfile.ZipFile, member: str, dest: Path) -> None:
+    """Stream one zip member to a temporary sibling file and atomically replace ``dest``."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    try:
+        with z.open(member) as src, open(tmp, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def extract_checkpoint(zip_path: Path, dest: Path) -> Path:
-    """Pull the Push-T model_latest.pth (and its hydra.yaml, if any) out of a checkpoints zip."""
+    """Pull the Push-T model_latest.pth (and its hydra.yaml, if any) out of a checkpoints zip atomically."""
     with zipfile.ZipFile(zip_path) as z:                # the checkpoints zip
         member = pick_pusht_member(z.namelist())        # e.g. outputs/pusht/checkpoints/model_latest.pth
-        dest.parent.mkdir(parents=True, exist_ok=True)  # e.g. checkpoints/pusht/
-        with z.open(member) as src, open(dest, "wb") as dst:
-            shutil.copyfileobj(src, dst)                # stream the checkpoint out of the zip
+        _extract_member_atomic(z, member, dest)         # stream to temp file, then atomically replace dest
         # DINO-WM's training config sits next to the checkpoints folder:
         # outputs/pusht/checkpoints/model_latest.pth -> outputs/pusht/hydra.yaml.
         hydra = member.rsplit("/checkpoints/", 1)[0] + "/hydra.yaml"
         if hydra in z.namelist():                       # only if the zip has it
-            with z.open(hydra) as src, open(dest.parent / "hydra.yaml", "wb") as dst:
-                shutil.copyfileobj(src, dst)            # save it next to the checkpoint
+            _extract_member_atomic(z, hydra, dest.parent / "hydra.yaml")
     print(f"  extracted {member} to {dest}")
     return dest
 

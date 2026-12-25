@@ -542,7 +542,7 @@ def _compute_collapse_metrics(
         "z_glob_std": z_glob_sum,
         "K_rankme": rankme,
         "K_rankme_ratio": rankme_ratio,
-        "K_dim": int(len(sv)),
+        "K_dim": int(K_all.shape[-1]),
         "K_singular_values": [float(x) for x in sv],
         "K_token_cosine_sim": token_cos,
         "attn_n_kv": n_kv,
@@ -575,7 +575,7 @@ def _compute_collapse_metrics(
             "e_std": e_std_sum,
             "e_rankme": e_rankme,
             "e_rankme_ratio": e_rankme_ratio,
-            "e_dim": int(len(e_sv)),
+            "e_dim": int(e_all.shape[1]),
             "e_l0": float((e_all > 0).mean()),
             "e_hat_l0": float((e_hat_all > 0).mean()),
             "e_dead_l0_frac": float((e_l0_per_dim < 1e-3).mean()),
@@ -895,6 +895,25 @@ def _lp_target_pdf_and_l0(rdmreg_cfg: Any, xs: np.ndarray) -> tuple[np.ndarray, 
     return pdf, float(target_l0), label
 
 
+def _lp_target_pos_frac_and_std(rdmreg_cfg: Any) -> tuple[float, float] | None:
+    """Exact ``(P(X > 0), std(Y))`` of the resolved RDMReg target prior for diagnostic reference lines."""
+    if rdmreg_cfg is None:
+        return None
+    from kwm.models.kwm_lp.rdmreg import rectified_moments, resolve_rdmreg_params  # lazy: keeps diagnostics free of kwm_lp
+
+    prior = str(rdmreg_cfg.prior)
+    rectify = bool(rdmreg_cfg.rectify)
+    mu = float(rdmreg_cfg.mu)
+    scale = None if rdmreg_cfg.scale is None else float(rdmreg_cfg.scale)
+    eff_mu, eff_scale = resolve_rdmreg_params(prior, rectify, mu, scale)
+    if prior == "laplace":
+        pos_frac = 0.5 * math.exp(eff_mu / eff_scale) if eff_mu <= 0.0 else 1.0 - 0.5 * math.exp(-eff_mu / eff_scale)
+    else:
+        pos_frac = 0.5 * (1.0 + math.erf(eff_mu / (eff_scale * math.sqrt(2.0))))
+    _, var = rectified_moments(prior, rectify, eff_mu, eff_scale)
+    return float(pos_frac), float(math.sqrt(max(var, 0.0)))
+
+
 def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str, Any],
                  collapse: dict[str, Any], collapse_arrays: dict[str, np.ndarray],
                  probes: dict[str, Any] | None, probe_scatter: dict[str, Any] | None,
@@ -1064,7 +1083,7 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     sv = collapse_arrays["singular_values"]
     ax.plot(np.arange(1, len(sv) + 1), sv / max(sv[0], 1e-12), color="C3", linewidth=1.6)
     ax.set_yscale("log")
-    ax.set_title(f"K Singular Values (RankMe={collapse['K_rankme']:.1f}/{len(sv)}, cos={collapse['K_token_cosine_sim']:.2f})")
+    ax.set_title(f"K Singular Values (RankMe={collapse['K_rankme']:.1f}/{collapse['K_dim']}, cos={collapse['K_token_cosine_sim']:.2f})")
     ax.set_xlabel("Singular Value Index"); ax.set_ylabel("Normalized Singular Value")
     ax.grid(True, alpha=0.3)
 
@@ -1205,31 +1224,41 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
         ax.set_xlabel("Coordinate Value"); ax.set_ylabel("Density")
         ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
-        # [0, 1] Per-dimension active fraction l0 sorted across d_target coordinates.
+        # [0, 1] Per-dimension active (or positive, for dense priors) fraction sorted across d_target coordinates.
         ax = axes[0, 1]
-        ax.plot(np.arange(1, len(e_l0_dim) + 1), e_l0_dim, color="C1", linewidth=1.6,
-                label=f"e l0 (mean={collapse['e_l0']:.2f}, e_hat={collapse['e_hat_l0']:.2f})")
-        prior_ref = _lp_target_pdf_and_l0(rdmreg_cfg, np.array([0.0]))
-        if prior_ref is not None:
-            ax.axhline(prior_ref[1], color="grey", linestyle="--", label=f"target l0 ({prior_ref[1]:.2f})")
+        pos_std_ref = _lp_target_pos_frac_and_std(rdmreg_cfg)
+        if is_rect:
+            ax.plot(np.arange(1, len(e_l0_dim) + 1), e_l0_dim, color="C1", linewidth=1.6,
+                    label=f"e l0 (mean={collapse['e_l0']:.2f}, e_hat={collapse['e_hat_l0']:.2f})")
+            if pos_std_ref is not None:
+                ax.axhline(pos_std_ref[0], color="grey", linestyle="--", label=f"target l0 ({pos_std_ref[0]:.2f})")
+            ax.set_title(f"Per-Dimension Active Fraction (dead={collapse['e_dead_l0_frac']:.1%}, on={collapse['e_always_on_frac']:.1%})")
+            ax.set_ylabel("Fraction Active (e > 0)")
+        else:
+            ax.plot(np.arange(1, len(e_l0_dim) + 1), e_l0_dim, color="C1", linewidth=1.6,
+                    label=f"e > 0 (mean={collapse['e_l0']:.2f}, e_hat={collapse['e_hat_l0']:.2f})")
+            if pos_std_ref is not None:
+                ax.axhline(pos_std_ref[0], color="grey", linestyle="--", label=f"target P(e > 0) ({pos_std_ref[0]:.2f})")
+            ax.set_title(f"Per-Dimension Positive Fraction (<=0: {collapse['e_dead_l0_frac']:.1%}, >0: {collapse['e_always_on_frac']:.1%})")
+            ax.set_ylabel("Fraction Positive (e > 0)")
         ax.set_ylim(-0.03, 1.05)
-        ax.set_title(f"Per-Dimension Active Fraction (dead={collapse['e_dead_l0_frac']:.1%}, on={collapse['e_always_on_frac']:.1%})")
-        ax.set_xlabel("Sorted Target Dimension"); ax.set_ylabel("Fraction Active (e > 0)")
+        ax.set_xlabel("Sorted Target Dimension")
         ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
         # [1, 0] Normalized singular values of e (RankMe).
         ax = axes[1, 0]
         ax.plot(np.arange(1, len(e_sv) + 1), e_sv / max(e_sv[0], 1e-12), color="C3", linewidth=1.6)
         ax.set_yscale("log")
-        ax.set_title(f"Target e Singular Values (RankMe={collapse['e_rankme']:.1f}/{len(e_sv)})")
+        ax.set_title(f"Target e Singular Values (RankMe={collapse['e_rankme']:.1f}/{collapse['e_dim']})")
         ax.set_xlabel("Singular Value Index"); ax.set_ylabel("Normalized Singular Value")
         ax.grid(True, alpha=0.3)
 
-        # [1, 1] Sorted per-dimension std of e (against unit-variance reference when scale=None).
+        # [1, 1] Sorted per-dimension std of e against the exact resolved prior std (1.0 when scale=None).
         ax = axes[1, 1]
         ax.plot(np.linspace(0, 100, len(e_std_vec)), e_std_vec, color="C4", linewidth=1.6,
                 label=f"e std (mean={collapse['e_std']['mean']:.2f}, min={collapse['e_std']['min']:.2f})")
-        ax.axhline(1.0, color="grey", linestyle="--", label="unit std (1.0)")
+        target_std = 1.0 if pos_std_ref is None else pos_std_ref[1]
+        ax.axhline(target_std, color="grey", linestyle="--", label=f"target std ({target_std:.2f})")
         ax.set_title("Target e Sorted Per-Dimension Std")
         ax.set_xlabel("Feature Percentile (%)"); ax.set_ylabel("Std Across States")
         ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
@@ -1370,13 +1399,13 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     if grounding_mode == "patch":
         log(f"[diagnostics] closed-loop L_rec_viz={collapse['L_rec_viz_mean']:.4f} "
             f"(baseline={collapse['mean_patch_baseline_mse']:.4f}, ratio={collapse['L_rec_viz_over_baseline']:.3f}), "
-            f"RankMe={collapse['K_rankme']:.1f}/{len(collapse_arrays['singular_values'])}, "
+            f"RankMe={collapse['K_rankme']:.1f}/{collapse['K_dim']}, "
             f"attn_ent_norm={collapse['attn_entropy_normalized']:.3f}")
     else:
         log(f"[diagnostics] closed-loop L_obs={collapse['L_obs_mean']:.4f} "
             f"(baseline={collapse['mean_target_baseline_mse']:.4f}, ratio={collapse['L_obs_over_baseline']:.3f}), "
             f"e_l0={collapse['e_l0']:.2f} (e_hat_l0={collapse['e_hat_l0']:.2f}), "
-            f"RankMe(K)={collapse['K_rankme']:.1f}/{len(collapse_arrays['singular_values'])}, "
+            f"RankMe(K)={collapse['K_rankme']:.1f}/{collapse['K_dim']}, "
             f"RankMe(e)={collapse['e_rankme']:.1f}/{collapse['e_dim']}, "
             f"attn_ent_norm={collapse['attn_entropy_normalized']:.3f}")
     if probes is not None:

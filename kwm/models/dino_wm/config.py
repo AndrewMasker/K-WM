@@ -103,3 +103,5 @@ class CEMConfig:
             raise ValueError(f"num_samples ({self.num_samples}) must be >= topk ({self.topk})")
         if self.var_scale <= 0:
             raise ValueError(f"var_scale must be > 0, got {self.var_scale}")
+        if self.alpha < 0:
+            raise ValueError(f"alpha must be >= 0, got {self.alpha}")

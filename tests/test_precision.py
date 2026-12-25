@@ -138,3 +138,29 @@ def test_goal_cost_is_float32_under_bf16_autocast(name, alpha):
             costs[amp] = model.goal_cost(model.predict(belief, action), model.encode_goal(goal_obs), alpha=alpha)
     assert costs[True].dtype == torch.float32 and costs[True].shape == (6,)
     assert torch.allclose(costs[True], costs[False], rtol=0.05, atol=0.01)
+
+
+@pytest.mark.parametrize("name", ("kwm_patch", "kwm_lp"))
+def test_rollout_steps_zero_sphericalnorm_losses_stay_float32_under_bf16_autocast(name):
+    """Disabled Stage-2 zero tensors stay float32 under sphericalnorm + bf16 autocast (no bf16 zeros)."""
+    from dataclasses import replace
+
+    model = MODELS[name]()
+    cfg = replace(model.cfg, K_norm="sphericalnorm", loss=replace(model.cfg.loss, rollout_steps=0))
+    model = type(model)(cfg, load_encoder=False).eval()
+    batch = _random_window(model)
+    with _bf16_autocast():
+        total, parts = model.loss(batch)
+    assert total.dtype == torch.float32
+    assert {k: v.dtype for k, v in parts.items() if v.dtype != torch.float32} == {}
+
+
+def test_dino_wm_objective_last_is_float32_on_bf16_inputs():
+    """objective_last casts inputs to float32 so bf16 predictions never truncate candidate rankings."""
+    from kwm.models.dino_wm.planning import objective_last
+
+    pred = {"visual": torch.randn(4, 2, 16, 8, dtype=torch.bfloat16), "proprio": torch.randn(4, 2, 4, dtype=torch.bfloat16)}
+    goal = {"visual": torch.randn(4, 1, 16, 8, dtype=torch.bfloat16), "proprio": torch.randn(4, 1, 4, dtype=torch.bfloat16)}
+    with _bf16_autocast():
+        cost = objective_last(pred, goal, alpha=1.0)
+    assert cost.dtype == torch.float32 and cost.shape == (4,)

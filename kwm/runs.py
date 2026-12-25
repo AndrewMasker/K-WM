@@ -135,12 +135,30 @@ def load_checkpoint(path: str | Path, model: torch.nn.Module, optimizers: Sequen
         if len(payload["optimizers"]) != len(optimizers):
             raise RuntimeError(f"checkpoint {path} has {len(payload['optimizers'])} optimizers, model has {len(optimizers)}")
         for opt, state in zip(optimizers, payload["optimizers"], strict=True):
-            # Keep the active machine's perf.fused_optimizer choice instead of letting the saved state overwrite it.
+            # Apply the active machine's perf.fused_optimizer choice *before* load_state_dict so PyTorch
+            # places optimizer state tensors according to the active fused flag, not the checkpoint's.
             orig_fused = [g.get("fused") for g in opt.param_groups]
-            opt.load_state_dict(state)
-            for g, fused in zip(opt.param_groups, orig_fused, strict=True):
-                if fused is not None:
-                    g["fused"] = fused
+            patched = dict(state)
+            if "param_groups" in state and len(state["param_groups"]) == len(orig_fused):
+                patched["param_groups"] = [
+                    ({**sg, "fused": fused} if fused is not None else dict(sg))
+                    for sg, fused in zip(state["param_groups"], orig_fused, strict=True)
+                ]
+            opt.load_state_dict(patched)
+            # Align Adam/AdamW scalar step tensors with fused/capturable rules: on param.device when
+            # fused or capturable, and on CPU otherwise (avoids per-param CUDA syncs or device crashes).
+            for g in opt.param_groups:
+                need_param_dev = bool(g.get("fused") or g.get("capturable"))
+                for p in g["params"]:
+                    st = opt.state.get(p)
+                    if not isinstance(st, dict) or not isinstance(st.get("step"), torch.Tensor):
+                        continue
+                    step_t = st["step"]
+                    if need_param_dev:
+                        if step_t.device != p.device or step_t.dtype != torch.float32:
+                            st["step"] = step_t.to(device=p.device, dtype=torch.float32)
+                    elif step_t.device.type != "cpu":
+                        st["step"] = step_t.cpu()
     best_raw = payload.get("best_val_loss")
     val_raw = payload.get("val_total_loss")
     return CheckpointState(

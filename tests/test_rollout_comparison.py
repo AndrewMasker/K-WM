@@ -349,3 +349,25 @@ def test_rollout_suite_and_plotter_fail_loudly_on_mismatches(fake_pusht, fake_di
     not_rollout.write_text(json.dumps({"suite": "plan"}))
     with pytest.raises(ValueError, match="suite='rollout'"):
         load_rollout_result(not_rollout)
+
+    # 6. Missing protocol keys (including max_steps=None) or mismatched horizons on secondary runs fail loudly.
+    from kwm.plot_rollout import RolloutRun, check_compatible_protocols
+
+    r1 = load_rollout_result(d_ln)
+    bad_missing = RolloutRun(
+        label="missing_max_steps", path=r1.path,
+        protocol={k: v for k, v in r1.protocol.items() if k != "max_steps"},
+        rollout=dict(r1.rollout), probe=dict(r1.probe),
+        model_visual_space=r1.model_visual_space, post_layernorm_applied=r1.post_layernorm_applied,
+    )
+    with pytest.raises(ValueError, match="missing protocol field 'max_steps'"):
+        check_compatible_protocols([r1, bad_missing])
+
+    bad_horizons = RolloutRun(
+        label="short_horizons", path=r1.path,
+        protocol=dict(r1.protocol),
+        rollout={**r1.rollout, "horizons": [0, 1]}, probe=dict(r1.probe),
+        model_visual_space=r1.model_visual_space, post_layernorm_applied=r1.post_layernorm_applied,
+    )
+    with pytest.raises(ValueError, match="horizons"):
+        check_compatible_protocols([r1, bad_horizons])

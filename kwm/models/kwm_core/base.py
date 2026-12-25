@@ -405,7 +405,7 @@ class KWMBase(nn.Module):
             K_roll = None
             target_index = None
             obs_roll = None
-            L_roll_match = Ks.new_zeros(())
+            L_roll_match = Ks.new_zeros(() , dtype=torch.float32)
 
         core_loss = (
             w.l_dyn        * L_dyn        +

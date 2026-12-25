@@ -60,6 +60,8 @@ class SerialBatchEnv:
 
     def __init__(self, make_one, n: int):
         """Build ``n`` independent envs with ``make_one()``; see the class docstring."""
+        if n < 1:                                   # empty batch env has no elements to stack or score
+            raise ValueError(f"n must be >= 1; got {n}")
         self.envs = [make_one() for _ in range(n)]  # one simulator per episode
         self.n = n                                  # B
 
@@ -82,6 +84,8 @@ class SerialBatchEnv:
 
     def step(self, actions):
         """Continue each episode with its own actions (B, T, A); see ``BatchEnv.step``."""
+        if len(actions) > 0 and len(actions[0]) == 0:            # step() returns T frames after stepping; T=0 has no obs template
+            raise ValueError("actions must have at least 1 step (T >= 1), got T=0")
         obs_all, states_all = [], []                             # one entry per episode
         for env, acts in zip(self.envs, actions, strict=True):   # episode i with its own (T, A) actions
             obs, states = [], []                                 # this episode, one entry per step

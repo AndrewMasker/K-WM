@@ -178,7 +178,13 @@ def _goal_metadata(results_data: Mapping[str, Any], goal_idx: int, mode: str) ->
     dist_list = mode_data.get("state_dist")
     if not (isinstance(succ_list, list) and isinstance(dist_list, list) and 0 <= pos < len(succ_list) and pos < len(dist_list)):
         return None
-    return {"success": bool(succ_list[pos]), "state_dist": float(dist_list[pos]), "env_steps": None}
+    counts = mode_data.get("counts")
+    env_steps = counts.get("executed_env_steps_per_goal") if isinstance(counts, Mapping) else None
+    return {
+        "success": bool(succ_list[pos]),
+        "state_dist": float(dist_list[pos]),
+        "env_steps": (None if env_steps is None else int(env_steps)),
+    }
 
 
 def _make_output_dir(results_dir: Path, out: str | Path | None = None, prefix: str = "panels",
@@ -250,19 +256,22 @@ def _draw_corner_badge(frame: np.ndarray, text: str, color: tuple[int, int, int]
     box_w = tw + 2 * pad_x
     box_h = th + baseline + 2 * pad_y
     if corner.endswith("left"):
-        x0, x1 = margin, min(w, margin + box_w)
+        x0, x1 = min(w, margin), min(w, margin + box_w)
     else:
-        x1, x0 = w - margin, max(0, w - margin - box_w)
+        x1 = max(0, w - margin)
+        x0 = max(0, x1 - box_w)
     if corner.startswith("top"):
-        y0, y1 = margin, min(h, margin + box_h)
+        y0, y1 = min(h, margin), min(h, margin + box_h)
     else:
-        y1, y0 = h - margin, max(0, h - margin - box_h)
+        y1 = max(0, h - margin)
+        y0 = max(0, y1 - box_h)
 
     out = frame.copy()                                       # never modify the caller's frame in place
-    alpha = 0.78                                             # dark backing keeps white/green/red legible over the board
-    roi = out[y0:y1, x0:x1].astype(np.float32)
-    out[y0:y1, x0:x1] = np.clip(roi * (1.0 - alpha) + 25.0 * alpha, 0, 255).astype(np.uint8)
-    cv2.putText(out, text, (x0 + pad_x, y0 + pad_y + th), font, font_scale, color, thickness, cv2.LINE_AA)
+    if x1 > x0 and y1 > y0:                                  # guard against tiny panels where margin exceeds frame size
+        alpha = 0.78                                         # dark backing keeps white/green/red legible over the board
+        roi = out[y0:y1, x0:x1].astype(np.float32)
+        out[y0:y1, x0:x1] = np.clip(roi * (1.0 - alpha) + 25.0 * alpha, 0, 255).astype(np.uint8)
+        cv2.putText(out, text, (x0 + pad_x, y0 + pad_y + th), font, font_scale, color, thickness, cv2.LINE_AA)
     return out
 
 

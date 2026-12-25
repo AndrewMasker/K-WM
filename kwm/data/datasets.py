@@ -70,10 +70,13 @@ def read_video(path: str | Path, frames: Sequence[int] | np.ndarray | None = Non
 
     with av.open(str(path)) as container:                   # closes the file when done
         if frames is None:
-            return np.stack([f.to_ndarray(format="rgb24") for f in container.decode(video=0)])
+            decoded = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+            if not decoded:
+                raise ValueError(f"{path}: video contains no frames")
+            return np.stack(decoded)
         indices = [int(i) for i in frames]
         if not indices:
-            return np.empty((0,), dtype=np.uint8)
+            return np.empty((0, 0, 0, 3), dtype=np.uint8)
         want = set(indices)                                 # O(1) membership test per decoded frame
         last = max(want)                                    # stop decoding right after this frame
         picked: dict[int, np.ndarray] = {}
@@ -186,7 +189,7 @@ class PushTTrajectories:
                 continue
             try:
                 n_frames = np.load(path, mmap_mode="r").shape[0]         # reads the header, not the tokens
-            except (OSError, ValueError):                                # truncated or not a .npy file
+            except (OSError, ValueError, EOFError, IndexError):          # empty, 0-D, truncated, or corrupt .npy file
                 unreadable.append(idx)
                 continue
             if n_frames < length:                                        # windows near the end would read past it

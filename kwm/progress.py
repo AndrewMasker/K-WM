@@ -39,6 +39,8 @@ def fmt_time(seconds: float) -> str:
 
 def fmt_rate(sec_per_unit: float, unit: str = "it") -> str:
     """Seconds per unit -> "2.3s/it" (when >= 1s) or "4.2it/s" (when faster)."""
+    if sec_per_unit <= 0.0:                                 # guard against zero/negative durations
+        return f"--{unit}/s"
     if sec_per_unit >= 1.0:
         return f"{sec_per_unit:.1f}s/{unit}"
     return f"{1.0 / sec_per_unit:.1f}{unit}/s"
@@ -65,7 +67,13 @@ def stage(msg: str, stream: TextIO | None = None) -> Iterator[None]:
     else:
         log(f"{msg} ...", stream)
     t0 = time.time()
-    yield
+    try:
+        yield
+    except BaseException:                                   # end the partial TTY line before any traceback prints
+        if tty:
+            stream.write("\n")
+            stream.flush()
+        raise
     took = fmt_time(time.time() - t0)
     log(f"done in {took}" if tty else f"{msg}: done in {took}", stream)
 
@@ -119,9 +127,13 @@ class Progress:
         if self.warmup > 0:
             if done < self.warmup:
                 return
-            if self._warm_done is None or (self._sec_per_unit is None and done > self._warm_done and now - self._warm_t < 1e-3):
+            if self._warm_done is None:
                 self._warm_done = self._prev_done = done
                 self._warm_t = self._prev_t = now
+                return
+            # Keep _warm_t anchored so sub-millisecond updates still accumulate past 1 ms and exit warmup.
+            if self._sec_per_unit is None and done > self._warm_done and now - self._warm_t < 1e-3:
+                self._warm_done = self._prev_done = done
                 return
         if self._prev_done is None or self._prev_t is None:
             return

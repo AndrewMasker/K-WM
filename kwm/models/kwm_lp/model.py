@@ -253,7 +253,7 @@ class KWMLp(KWMBase):
             e_hat_open = self.predict_target(r.K_open)                        # (B, n_chunks, rollout_steps, d_target)
             L_roll_obs = self.target_dist(e_hat_open, e_open).mean()
         else:                                                                 # rollout_steps == 0: Stage 2 disabled
-            L_roll_obs = r.K_closed.new_zeros(())
+            L_roll_obs = r.K_closed.new_zeros((), dtype=torch.float32)
 
         w = self.cfg.loss
         total_loss = (
