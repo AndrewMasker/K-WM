@@ -39,7 +39,7 @@ In `KWMBase._init_K` / `init_belief` ([`kwm/models/kwm_core/base.py`](../../kwm/
 
 ## Reading values out
 
-Because **K** is an unordered set, any readout (**D**\_vis in `kwm_patch/decoder.py`, **D**\_prop / `ProprioReadout` in `kwm_patch/proprio.py`, or planned **H** in `kwm_lp`) finds its values via learned content queries that cross-attend over **K** (see [decoder.md](decoder.md)).
+Because **K** is an unordered set, any readout (**D**\_vis in `kwm_patch/decoder.py`, **D**\_prop / `ProprioReadout` in `kwm_patch/proprio.py`, or **H** / `ObsHead` in `kwm_lp/obs_head.py`) finds its values via learned content queries that cross-attend over **K** (see [decoder.md](decoder.md)).
 
 ## Interface
 

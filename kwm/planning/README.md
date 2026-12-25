@@ -1,6 +1,6 @@
 # `kwm/planning`
 
-Model-agnostic belief-based planning for K-WM variants (`kwm_patch`, future `kwm_lp`) and any other model implementing the `BeliefModel` protocol (including `DinoWM` via its belief adapter). See [`docs/subsystems/planning.md`](../../docs/subsystems/planning.md).
+Model-agnostic belief-based planning for K-WM variants (`kwm_patch`, `kwm_lp`) and any other model implementing the `BeliefModel` protocol (including `DinoWM` via its belief adapter). See [`docs/subsystems/planning.md`](../../docs/subsystems/planning.md).
 
 ## Contents
 

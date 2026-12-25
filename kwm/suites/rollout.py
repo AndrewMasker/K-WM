@@ -91,8 +91,13 @@ def _validate_inputs(cfg, model) -> tuple[RolloutSuiteConfig, str, bool, int, in
     """Check the model contract, visual-target compatibility, and suite settings; fail loudly on mismatches."""
     missing = [a for a in REQUIRED_MODEL_ATTRS if not hasattr(model, a)]
     if missing:
+        hint = (
+            "; suite=rollout currently evaluates visual-patch-decoding models (such as dino_wm and kwm_patch) — "
+            "use suite=diagnostics or suite=plan for models without a patch decoder"
+            if "decode" in missing else ""
+        )
         raise ValueError(
-            f"suite=rollout requires a belief model implementing {list(REQUIRED_MODEL_ATTRS)} (missing {missing!r})"
+            f"suite=rollout requires a belief model implementing {list(REQUIRED_MODEL_ATTRS)} (missing {missing!r}){hint}"
         )
     suite_cfg: RolloutSuiteConfig = OmegaConf.to_object(
         OmegaConf.merge(OmegaConf.structured(RolloutSuiteConfig), OmegaConf.to_container(cfg.suite, resolve=True))

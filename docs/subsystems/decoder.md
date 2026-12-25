@@ -5,7 +5,7 @@ This doc covers the heads that read targets out of the unordered knowledge set *
 - **Multimodal observation decoder D (`kwm_patch`)**: mirrors **R** by decoding **all modalities** of **O** from **K** through per-modality sub-heads (exposed together via `KWMPatch.decode`):
   - **Visual patch head D\_vis** (`Decoder` in `kwm/models/kwm_patch/decoder.py`): predicts the frozen visual encoder patch tokens **O**\_vis (`L_rec_viz`, `L_roll_rec_viz`).
   - **Proprioception head D\_prop** (`ProprioReadout` in `kwm/models/kwm_patch/proprio.py`): predicts the robot's measured state **o**\_prop (`L_prop`, `L_roll_prop`).
-- **$L_p$ observation grounding E & H** (planned in `kwm/models/kwm_lp/`, detailed in [lp_grounding.md](lp_grounding.md)): stateless RDMReg-regularized multimodal target encoder **E** over all modalities of **O** and content-query prediction head **H** (`L_obs`, `L_roll_obs`, `L_rdmreg`), with no observation decoder **D** (neither **D**\_vis nor **D**\_prop).
+- **$L_p$ observation grounding E & H** (implemented in [`kwm/models/kwm_lp/`](../../kwm/models/kwm_lp/README.md), detailed in [lp_grounding.md](lp_grounding.md)): stateless RDMReg-regularized multimodal target encoder **E** (`TargetEncoder`) over all modalities of **O** and content-query prediction head **H** (`ObsHead`) (`L_obs`, `L_roll_obs`, `L_rdmreg`), with no observation decoder **D** (neither **D**\_vis nor **D**\_prop).
 
 ## Multimodal observation decoder D (`kwm_patch`)
 
@@ -44,19 +44,20 @@ Implemented in [`kwm/models/kwm_patch/proprio.py`](../../kwm/models/kwm_patch/pr
 - Permutation-invariant over **K**.
 - Serves as the proprioceptive sub-head **D**\_prop of `kwm_patch`'s multimodal observation decoder **D** (`L_prop` and `L_roll_prop` in `KWMPatch.loss`), keeping `kwm_core` free of observation-decoding heads.
 
-## Planned Lp observation grounding (`kwm_lp`)
+## Lp observation grounding E & H (`kwm_lp`)
 
-See [lp_grounding.md](lp_grounding.md) for the full intuition and derivation, and [../method_overview.md](../method_overview.md#variant-2-learned-target-lp-grounding-kwm_lp-planned-next) for the summary:
+Implemented in [`kwm/models/kwm_lp/`](../../kwm/models/kwm_lp/README.md) (configured by `TargetEncoderConfig`, `ObsHeadConfig`, and `RDMRegConfig` in [`kwm/models/kwm_lp/config.py`](../../kwm/models/kwm_lp/config.py)). See [lp_grounding.md](lp_grounding.md) for the full intuition and derivation, and [../method_overview.md](../method_overview.md#variant-2-learned-target-lp-grounding-kwm_lp) for the summary:
 
-- **Stateless multimodal target encoder E** (`O_{t+1} → e_{t+1}`): embeds all modalities of **O**ₜ₊₁ (cached DINOv2 visual patches and normalized proprioception tokens on Push-T), pools via learned attention + MLP + `RepReLU`, and is regularized per timestep across the batch with **RDMReg** (sliced 2-Wasserstein matching to Rectified Laplace). Because **E** never sees **K** or `a`, **P** and **C** cannot cheat by ignoring observations.
-- **Observation-embedding predictor head H** (`K → e_hat`): content-query cross-attention head over **K** (matching **D**\_prop's pattern, ending with `RepReLU`), supervised on `K_hat_closed` (`L_obs`) and `K_open` (`L_roll_obs`).
-- **Drops all of D:** `kwm_lp` subclasses `KWMBase` with no observation decoder **D** (neither **D**\_vis nor **D**\_prop), relying on **E**(**O**) + RDMReg to ground every modality.
+- **Stateless multimodal target encoder E (`TargetEncoder`, `kwm/models/kwm_lp/target_encoder.py`):** embeds all modalities of **O**ₜ₊₁ with its own `VisualEmbedding` + `Vec2TokensEmbedding`, pools via `target_encoder.n_queries` learned queries cross-attending through a `Transformer` (no self-attention among queries), flattens and projects through a 2-layer MLP (`Linear -> LayerNorm -> GELU -> Linear`, no dropout in the projector) to `d_target`, and applies `RepReLU` when `rdmreg.rectify=True`. Regularized per timestep across the batch with **RDMReg** (unit-variance sliced 2-Wasserstein matching). Because **E** never sees **K** or `a`, **P** and **C** cannot cheat by ignoring observations.
+- **Observation-embedding predictor head H (`ObsHead`, `kwm/models/kwm_lp/obs_head.py`):** holds `obs_head.n_queries` learned queries cross-attending into **K** through a pre-norm `Transformer` (permutation-invariant over **K**), flattens, applies a single `Linear` projection (no dropout) to `d_target`, and applies `RepReLU` when `rdmreg.rectify=True`. Supervised on `K_hat_closed` (`L_obs`) and `K_open` (`L_roll_obs`) via elementwise MSE `KWMLp.target_dist`.
+- **Drops all of D:** `KWMLp` subclasses `KWMBase` with no observation decoder **D** (neither **D**\_vis nor **D**\_prop), relying on **E**(**O**) + RDMReg to ground every modality.
 
 ## Other readout heads
 
 | Head | Target | Trains K? |
 | --- | --- | --- |
 | **D**\_prop / `ProprioReadout` (`L_prop`, `L_roll_prop`) | Proprioceptive component of **O** (agent position and velocity on Push-T), part of **D** in `kwm_patch` | Yes (when `l_prop > 0`) |
+| **H** / `ObsHead` (`L_obs`, `L_roll_obs`) | Jointly learned multimodal target **e** = **E**(**O**) in `kwm_lp` | Yes (through **K̂** and **K**_open) |
 | Probes | T-block pose, pusher pose | No: stop-gradient on K, linear/cross-attention heads, for diagnostics only |
 | Goal head (later) | Steps to goal | Open |
 
@@ -73,10 +74,18 @@ class ProprioReadout(nn.Module):          # kwm/models/kwm_patch/proprio.py (pro
 
 # Combined multimodal decoder D in KWMPatch.decode(belief, patch_idx):
 #   -> {"visual": D_vis(belief.K, patch_idx), "proprio": D_prop(belief.K)}
+
+class TargetEncoder(nn.Module):           # kwm/models/kwm_lp/target_encoder.py (stateless E)
+    def forward(self, obs: dict[str, Tensor]) -> Tensor:
+        """Returns (B, d_target) (supports arbitrary leading batch/time dims)."""
+
+class ObsHead(nn.Module):                 # kwm/models/kwm_lp/obs_head.py (readout H)
+    def forward(self, K: Tensor) -> Tensor:
+        """Returns (..., d_target)."""
 ```
 
 ## Open questions
 
 - Full `visual_dim` targets vs. fixed PCA (64 vs. 128), and whether 2×2 pooling is needed in **D**\_vis (`kwm_patch`).
 - Proprioception ablations: `kwm_patch` with `l_prop = l_roll_prop = 0` (visual-only **D**\_vis), and whether an auxiliary **D**\_prop head helps `kwm_lp` over multimodal **E**(**O**) alone.
-- Target width `d_target`, RDMReg exponent `p` (sparse Rectified Laplace vs. dense Gaussian), and `λ_RDMReg` for `kwm_lp`.
+- Target geometry and capacity ablations for `kwm_lp` (`d_target`, `rdmreg.prior`, `rdmreg.rectify`, `rdmreg.mu`, `rdmreg.rep_relu_surrogate`, `loss.l_rdmreg`).

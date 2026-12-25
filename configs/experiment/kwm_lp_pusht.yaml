@@ -1,0 +1,10 @@
+# @package _global_
+# Learned-target Lp K-WM on Push-T: swaps the model group to kwm_lp and names the run.
+#   python -m kwm.train experiment=kwm_lp_pusht                                               # train from videos (default, runs DINOv2)
+#   python -m kwm.train experiment=kwm_lp_pusht data.use_cache=true model.load_encoder=false  # optional: from cached tokens
+#   python -m kwm.eval run=runs/kwm_lp_pusht/<time> planner=belief_cem                        # plan suite
+#   python -m kwm.eval run=runs/kwm_lp_pusht/<time> suite=viz suite.goal_index=7 planner=belief_cem
+#   python -m kwm.eval run=runs/kwm_lp_pusht/<time> suite=diagnostics
+defaults:
+  - override /model: kwm_lp
+name: kwm_lp_pusht

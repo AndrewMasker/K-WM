@@ -44,6 +44,18 @@ TINY_KWM_PATCH = ["model.visual_dim=8", "model.n_K=4", "model.d_K=16", "model.in
                 "model.proprio_readout.d_prop=16", "model.proprio_readout.depth=1", "model.proprio_readout.n_heads=2",
                 "model.decoder.d_dec=16", "model.decoder.depth=1", "model.decoder.n_heads=2", "model.decoder.d_pos=8",
                 "model.loss.window_len=5", "model.loss.rollout_steps=2", "model.loss.n_rec_patches=4"]
+# The same for K-WM-Lp: 4 knowledge tokens of width 16, d_target=12, 2 pooling queries, and 16 RDMReg slices.
+TINY_KWM_LP = ["model.visual_dim=8", "model.n_K=4", "model.d_K=16", "model.d_target=12", "model.init_belief_steps=1",
+               "model.perception.d_obs=16", "model.perception.n_glob=2", "model.perception.n_heads=2",
+               "model.perception.d_pos=8", "model.perception.n_proprio=2",
+               "model.predictor.depth=1", "model.predictor.n_heads=2",
+               "model.corrector.depth=1", "model.corrector.n_heads=2",
+               "model.target_encoder.d_obs=16", "model.target_encoder.d_pos=8", "model.target_encoder.n_proprio=2",
+               "model.target_encoder.n_queries=2", "model.target_encoder.d_enc=16", "model.target_encoder.depth=1",
+               "model.target_encoder.n_heads=2", "model.target_encoder.d_proj=24",
+               "model.obs_head.n_queries=2", "model.obs_head.d_head=16", "model.obs_head.depth=1",
+               "model.obs_head.n_heads=2", "model.rdmreg.n_slices=16",
+               "model.loss.window_len=5", "model.loss.rollout_steps=2"]
 # A CEM with 6 candidates, 2 elites and 2 iterations: checks the plumbing, not the plans.
 TINY_CEM = ["planner.num_samples=6", "planner.topk=2", "planner.opt_steps=2"]
 
