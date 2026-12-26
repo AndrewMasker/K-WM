@@ -193,3 +193,68 @@ def test_progress_smoothing_zero_uses_cumulative_average(monkeypatch):
     assert "ETA 28s (4.0s/it)" in lines[2]
 
 
+def test_fmt_rate_guards_zero_and_stage_finishes_tty_line_on_error():
+    """fmt_rate never divides by zero on <= 0 durations, and stage() ends a partial TTY line on exception."""
+    import pytest
+
+    assert fmt_rate(0.0, "it") == "--it/s"
+    assert fmt_rate(-0.5, "goal") == "--goal/s"
+
+    class FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    buf = FakeTTY()
+    with pytest.raises(RuntimeError, match="boom"):
+        with stage("[t] work", stream=buf):
+            raise RuntimeError("boom")
+    assert buf.getvalue() == "[t] work ... \n"
+
+
+def test_progress_fast_sub_ms_ticks_exit_warmup_and_show_eta(monkeypatch):
+    """Consecutive < 1 ms ticks after warmup accumulate elapsed time instead of resetting _warm_t forever."""
+    now = [10.0]
+    monkeypatch.setattr("kwm.progress.time.time", lambda: now[0])
+    out = io.StringIO()
+    bar = Progress("[t] fast", total=20, every=0.0, stream=out, warmup=1)
+
+    for done in range(1, 10):                             # 0.4 ms per tick -> crosses 1 ms by tick 4
+        now[0] += 0.0004
+        bar.update(done, f"step {done}")
+
+    assert bar._sec_per_unit is not None and bar._sec_per_unit > 0.0
+    assert "ETA" in out.getvalue().splitlines()[-1]
+
+
+def test_plan_reporter_excludes_early_stop_sim_pause_from_plan_seconds(monkeypatch):
+    """record_early_stop_pause keeps simulator early-stop checks out of CEM iter_seconds and plan_seconds."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pytest
+
+    from kwm.models.dino_wm.config import CEMConfig
+    from kwm.suites.common import summarize_plan_timing
+
+    now = [100.0]
+    monkeypatch.setattr("kwm.suites.common.time.perf_counter", lambda: now[0])
+    rep = PlanReporter("[t] open_loop")
+    rep({"start": True, "iters": 2, "goals": 1})
+    now[0] += 1.0                                         # iter 1: 1.0s pure CEM
+    rep({"iter": 1, "iters": 2, "goal": 1, "goals": 1, "best": 0.5, "prev_cost": None})
+    now[0] += 5.0                                         # 5.0s simulator early_stop check (returns False)
+    rep.record_early_stop_pause(5.0)
+    now[0] += 1.0                                         # iter 2: 1.0s pure CEM
+    rep({"iter": 2, "iters": 2, "goal": 1, "goals": 1, "best": 0.2, "prev_cost": 0.5})
+    rep.close()
+
+    runner = SimpleNamespace(
+        actions=np.zeros((1, 5, 2)), sim_seconds=0.5, early_stop_sim_seconds=5.0,
+        sim_calls=2, sim_env_steps_replayed=10,
+    )
+    _, timing = summarize_plan_timing("open_loop", 7.6, rep, runner, 1, 1, CEMConfig(opt_steps=2), 5, 5)
+    assert rep.plans[0]["iter_seconds"] == pytest.approx([1.0, 1.0], abs=1e-6)
+    assert timing["plan_seconds"] == pytest.approx(2.0, abs=1e-6)
+    assert timing["overhead_seconds"] == pytest.approx(0.1, abs=1e-6)
+
+

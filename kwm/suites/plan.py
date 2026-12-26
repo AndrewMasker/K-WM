@@ -42,6 +42,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from kwm.config.schema import PlanSuiteConfig
 from kwm.progress import fmt_time, log, stage
 from kwm.suites.common import GoalSet, ReplayFromStart, cem_config, out_stem, run_mode, save_episodes, setup_goals
 from kwm.suites.viz import write_goal_media
@@ -56,17 +57,12 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     breakdowns, action stats, CEM cost curves, work counts, seconds, and
     detailed per-plan/per-step timing}. kwm/eval.py writes it to results.json.
     """
-    s, p = cfg.suite, cfg.planner                           # configs/suite/plan.yaml and configs/planner/{dino_wm_cem,belief_cem}.yaml
+    s = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(PlanSuiteConfig), cfg.suite))  # runs __post_init__
+    p = cfg.planner                                         # configs/planner/{dino_wm_cem,belief_cem}.yaml
     valid = ("open_loop", "mpc")
     bad = [m for m in s.modes if m not in valid]
     if bad:                                                 # fail loudly on typos like suite.modes=[openloop]
         raise ValueError(f"unknown planning mode(s) {bad}; expected a subset of {list(valid)}")
-    if int(s.n_goals) < 1:                                  # must evaluate at least one goal
-        raise ValueError(f"suite.n_goals must be >= 1, got {s.n_goals}")
-    if s.max_replans is not None and int(s.max_replans) < 1:  # 0 replans would skip execution and leave runner.states None
-        raise ValueError(f"suite.max_replans must be >= 1 or null, got {s.max_replans}")
-    if int(s.chunks_per_replan) < 1:                        # each replan must execute at least one chunk
-        raise ValueError(f"suite.chunks_per_replan must be >= 1, got {s.chunks_per_replan}")
     cem = cem_config(p, model)                              # checks the planner and model contract before the slow setup
     if "mpc" in s.modes and int(s.chunks_per_replan) > cem.horizon:
         raise ValueError(f"suite.chunks_per_replan ({s.chunks_per_replan}) must be <= planner.horizon ({cem.horizon})")

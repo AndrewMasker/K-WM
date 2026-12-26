@@ -9,6 +9,7 @@ All commands run from the repository root through `uv run`. Every setting and it
 - `planner=belief_cem`: [`kwm/planning/config.py`](../kwm/planning/config.py)
 - Shared K-WM filter (`kwm_core`): [`kwm/models/kwm_core/config.py`](../kwm/models/kwm_core/config.py)
 - `model=kwm_patch`: [`kwm/models/kwm_patch/config.py`](../kwm/models/kwm_patch/config.py)
+- `model=kwm_lp`: [`kwm/models/kwm_lp/config.py`](../kwm/models/kwm_lp/config.py)
 
 ---
 
@@ -16,8 +17,8 @@ All commands run from the repository root through `uv run`. Every setting and it
 
 Hydra overrides come in two forms:
 
-- **Swap a config group (`group=choice`):** picks a YAML under `configs/<group>/<choice>.yaml`, e.g. `model=kwm_patch`, `planner=belief_cem`, `suite=viz`, `experiment=kwm_patch_pusht`.
-- **Override a single field (`group.key=value`):** edits one field on the active dataclass, e.g. `suite.seed=7`, `planner.opt_steps=4`, `model.decoder.n_plan_patches=64`.
+- **Swap a config group (`group=choice`):** picks a YAML under `configs/<group>/<choice>.yaml`, e.g. `model=kwm_patch`, `model=kwm_lp`, `planner=belief_cem`, `suite=viz`, `experiment=kwm_patch_pusht`, `experiment=kwm_lp_pusht`.
+- **Override a single field (`group.key=value`):** edits one field on the active dataclass, e.g. `suite.seed=7`, `planner.opt_steps=4`, `model.decoder.n_plan_patches=64`, `model.rdmreg.prior=gaussian`.
 
 Misspelled keys or wrong types fail immediately at startup. To inspect the exact resolved config of **any** command without running it, append `--cfg job --resolve`:
 
@@ -33,14 +34,15 @@ By default (`configs/train.yaml` and `configs/eval.yaml`), the active experiment
 
 ### Evaluate a trained run (`run=...`)
 
-Point `run=` at any run folder written by `kwm.train`. [`load_run`](../kwm/runs.py) reads `<run>/config.yaml` and loads `<run>/checkpoints/last.pt`, so the saved run decides whether it builds `dino_wm` or `kwm_patch`:
+Point `run=` at any run folder written by `kwm.train`. [`load_run`](../kwm/runs.py) reads `<run>/config.yaml` and loads `<run>/checkpoints/last.pt`, so the saved run decides whether it builds `dino_wm`, `kwm_patch`, or `kwm_lp`:
 
 ```bash
 # Trained DINO-WM run (defaults to planner=dino_wm_cem, suite=plan):
 uv run python -m kwm.eval run=runs/dino_wm_pusht/<time>
 
-# Trained K-WM-Patch run (requires planner=belief_cem):
+# Trained K-WM-Patch or K-WM-Lp run (requires planner=belief_cem):
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem
+uv run python -m kwm.eval run=runs/kwm_lp_pusht/<time> planner=belief_cem
 
 # Evaluate an earlier snapshot instead of last.pt:
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> checkpoint=epoch_50.pt planner=belief_cem
@@ -63,8 +65,9 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth
 # Random-weight DINO-WM (smoke test):
 uv run python -m kwm.eval
 
-# Random-weight K-WM-Patch (smoke test; experiment= also sets name=kwm_patch_pusht):
+# Random-weight K-WM-Patch or K-WM-Lp (smoke test):
 uv run python -m kwm.eval experiment=kwm_patch_pusht planner=belief_cem
+uv run python -m kwm.eval experiment=kwm_lp_pusht planner=belief_cem
 ```
 
 ---
@@ -76,7 +79,7 @@ Two planners exist under [`configs/planner/`](../configs/planner/README.md):
 | Planner | Works with | What it does |
 | --- | --- | --- |
 | `planner=dino_wm_cem` | `dino_wm` only | Port of upstream DINO-WM's CEM and stateless MPC (`kwm/models/dino_wm/planning.py`). |
-| `planner=belief_cem` | `kwm_patch`, `dino_wm`, future `kwm_lp` | Shared belief CEM and predict/correct MPC (`kwm/planning/belief_cem.py`). Uses `DinoWM.rollout_belief` (KV cache + query trim) automatically on `dino_wm`. |
+| `planner=belief_cem` | `kwm_patch`, `kwm_lp`, `dino_wm` | Shared belief CEM and predict/correct MPC (`kwm/planning/belief_cem.py`). Uses `DinoWM.rollout_belief` (KV cache + query trim) automatically on `dino_wm`. Note: `kwm_lp` uses a single unified multimodal target and rejects `planner.alpha != 1.0`. |
 
 ```bash
 # Run DINO-WM through the shared belief planner for a matched comparison:

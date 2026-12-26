@@ -85,9 +85,9 @@ def objective_last(z_obs_pred: Mapping[str, torch.Tensor], z_obs_goal: Mapping[s
     not how it gets there).
     """
     def mse(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Squared error between a (n, ...) and b (n, ...), averaged per row: returns (n,)."""
+        """Squared error between a (n, ...) and b (n, ...), averaged per row in float32: returns (n,)."""
         # Mean over every axis except the batch axis 0, so one number per candidate.
-        return ((a - b) ** 2).mean(dim=tuple(range(1, a.dim())))
+        return ((a.float() - b.float()) ** 2).mean(dim=tuple(range(1, a.dim())))
 
     # [:, -1:] keeps the time axis (size 1) so it lines up with the goal's T = 1.
     loss_visual = mse(z_obs_pred["visual"][:, -1:], z_obs_goal["visual"])
@@ -357,6 +357,10 @@ def plan_mpc(
     plan suite saves it so a figure can show what was intended.
     """
     cfg = cfg or CEMConfig()                          # same defaults as plan_cem
+    if not 1 <= n_taken_actions <= cfg.horizon:       # must execute at least one chunk and at most the full plan
+        raise ValueError(f"n_taken_actions ({n_taken_actions}) must be in [1, {cfg.horizon}]")
+    if max_replans is not None and max_replans < 1:   # 0 replans would execute nothing
+        raise ValueError(f"max_replans must be >= 1 or None, got {max_replans}")
     n_evals = obs_0["proprio"].shape[0]               # B, the number of episodes
     is_success = np.zeros(n_evals, dtype=bool)        # nobody has succeeded yet
     # inf = "has not succeeded"; replaced by the replan count when it does

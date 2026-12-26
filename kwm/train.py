@@ -292,7 +292,8 @@ def evaluate(model, loader, device: torch.device, amp: dict[str, Any], max_batch
     model.eval()                                            # dropout off
     totals: dict[str, float] = {}                           # running sum of total_loss and each loss part
     n = 0                                                   # batches seen
-    fork_devices = [device.index or 0] if device.type == "cuda" else []
+    # torch.manual_seed reseeds every visible CUDA device, so fork all of them to prevent RNG leaks.
+    fork_devices = list(range(torch.cuda.device_count())) if device.type == "cuda" else []
     with torch.random.fork_rng(devices=fork_devices, enabled=seed is not None):
         if seed is not None:
             torch.manual_seed(seed)                         # repeatable K_0 and patch subsets every epoch

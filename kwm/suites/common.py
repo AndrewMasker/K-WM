@@ -303,9 +303,17 @@ def run_mode(mode: str, cfg, model, g: GoalSet, cem: CEMConfig | BeliefCEMConfig
         raise ValueError(f"unknown planning mode {mode!r}; expected open_loop or mpc")
     b, tag = len(g.seeds), f"[{s.name}]"
     runner = ReplayFromStart(g.env, g.seeds, g.init_states, g.goal_states, model.cfg.frameskip, device)
-    # Off by default: it uses the simulator's ground truth
-    early = runner.early_stop if s.sim_early_stop else None
     report = PlanReporter(f"{tag} {mode}", s.max_replans if mode == "mpc" else None)
+
+    def _early_stop(mu: torch.Tensor) -> bool:
+        """Run simulator early-stop check and exclude its wall time from CEM iteration timing."""
+        t0 = time.perf_counter()
+        done = runner.early_stop(mu)
+        report.record_early_stop_pause(time.perf_counter() - t0)
+        return done
+
+    # Off by default: it uses the simulator's ground truth
+    early = _early_stop if s.sim_early_stop else None
     rollouts = cem.opt_steps * cem.num_samples * b
     log(f"{tag} {mode}: CEM {cem.opt_steps} iters x {cem.num_samples} samples x {b} goal(s) = {rollouts:,} "
         f"imagined rollouts of {cem.horizon} steps" + (" per replan" if mode == "mpc" else "")
@@ -471,6 +479,11 @@ class PlanReporter:
             if prev is not None:                       # how the goals' mean best cost has moved so far
                 text += f" | mean cost {prev:.4f}" if prev == self.first_cost else f" | mean cost {self.first_cost:.4f} -> {prev:.4f}"
             self.bar.update((d["iter"] - 1) * d["goals"] + d["goal"], text)
+
+    def record_early_stop_pause(self, seconds: float) -> None:
+        """Advance the current iteration clock by simulator early-stop check time so it is not charged to CEM."""
+        if self._cur is not None and seconds > 0.0:
+            self._cur["t_iter_start"] += seconds
 
     def close(self, text: str = "") -> None:
         """End the current status line, if one is open."""
@@ -658,7 +671,7 @@ def summarize_plan_timing(
     imagined_rollouts = total_cem_iters * n_goals * int(cem.num_samples)
     imagined_model_steps = imagined_rollouts * int(cem.horizon)
 
-    replan_plan_seconds = [float(p["t_cem_end"] - p["t_start"]) for p in report.plans]
+    replan_plan_seconds = [float(sum(p["iter_seconds"])) for p in report.plans]  # excludes simulator early_stop pauses
     plan_seconds = float(sum(replan_plan_seconds))
     sim_seconds = float(runner.sim_seconds)
     early_stop_sim_seconds = float(runner.early_stop_sim_seconds)

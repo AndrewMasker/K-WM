@@ -16,7 +16,7 @@ Having the planner call `encode_goal(obs)` and `goal_cost(belief, goal, alpha)` 
 
 - **`kwm_patch`:** `encode_goal` encodes the goal observation (visual frame via `DinoV2Encoder` + `visual_target`, plus normalized goal proprio) into `PatchGoal`. When `decoder.n_plan_patches` is `None` (default), all `n_patches` are kept for DINO-WM parity; setting `decoder.n_plan_patches` samples one shared 1D `patch_idx` subset. `goal_cost` decodes the terminal belief with the multimodal decoder **D**—visual MSE via **D**\_vis(`K_final`, `goal.patch_idx`) + `alpha` × proprio MSE via **D**\_prop(`K_final`) (skipping **D**\_prop when `alpha == 0`).
 - **`dino_wm`:** `encode_goal` returns `DinoWMGoal` (visual tokens + proprio embedding) and `goal_cost` computes the same terminal MSE as `objective_last`.
-- **`kwm_lp` (planned):** `encode_goal` runs the stateless multimodal target encoder **E** once over all modalities of the goal observation (image + proprio) to produce `e_g = E(O_g)`. `goal_cost` scores `||H(K_final) - e_g||_2`, with no decoder **D** inside CEM.
+- **`kwm_lp`:** `encode_goal` runs the stateless multimodal target encoder **E** once over all modalities of the goal observation (image + proprio) to produce `LpGoal(target=E(O_g))`. `goal_cost` scores elementwise MSE `KWMLp.target_dist(H(K_final), goal.target)` with no decoder **D** inside CEM, and raises `ValueError` if `alpha != 1.0` (since there is no separate proprio head).
 
 Known limits: a goal image also fixes the pusher's final position, and a terminal-only cost is myopic when Push-T requires going around the T first. Short horizons with replanning cover much of the second; a learned distance-to-goal head is the real fix.
 

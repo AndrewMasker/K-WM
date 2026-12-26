@@ -284,3 +284,24 @@ def test_extract_dataset_rejects_zip_slip(tmp_path):
     with pytest.raises(ValueError, match="refusing to extract"):
         dl.extract_dataset(bad_zip, tmp_path / "data")
     assert not (tmp_path / "escaped.txt").exists()
+    assert not (tmp_path / "data" / "pusht_noise").exists()       # failed atomic extraction leaves no partial dataset
+    assert not list((tmp_path / "data").glob(".pusht_noise.tmp.*"))
+
+
+def test_exact_member_matching_ignores_substring_lookalikes(tmp_path):
+    """pick_pusht_member ignores old_model_latest.pth, and extract_dataset ignores pretrain/states.pth."""
+    picked = dl.pick_pusht_member([
+        "outputs/pusht/checkpoints/old_model_latest.pth",
+        "outputs/pusht/checkpoints/model_latest.pth",
+    ])
+    assert picked == "outputs/pusht/checkpoints/model_latest.pth"
+
+    ds_zip = tmp_path / "ds.zip"
+    ds_zip.write_bytes(make_zip({
+        "pretrain/states.pth": b"wrong",
+        "pusht_noise/train/states.pth": b"right-train",
+        "pusht_noise/val/states.pth": b"right-val",
+    }))
+    root = dl.extract_dataset(ds_zip, tmp_path / "data")
+    assert (root / "train/states.pth").read_bytes() == b"right-train"
+    assert (root / "val/states.pth").read_bytes() == b"right-val"

@@ -343,3 +343,25 @@ def test_split_panels_validation_fails_loudly_without_leaving_empty_folders(fake
     with pytest.raises(ValueError, match="scale"):
         split_panels(res_dir, scale=0)
     assert set(res_dir.iterdir()) == before                       # failed calls never leave empty folders behind
+
+
+def test_goal_metadata_reads_plan_env_steps_and_tiny_badge_does_not_wrap():
+    """suite=plan metadata reads executed_env_steps_per_goal, and _draw_corner_badge stays in-bounds on 4x4 frames."""
+    from kwm.split_panels import _draw_corner_badge, _goal_metadata
+
+    plan_json = {
+        "suite": "plan",
+        "goal_indices": [3, 7],
+        "open_loop": {
+            "success": [False, True],
+            "state_dist": [42.0, 10.5],
+            "counts": {"executed_env_steps_per_goal": 25},
+        },
+    }
+    meta = _goal_metadata(plan_json, 7, "open_loop")
+    assert meta == {"success": True, "state_dist": 10.5, "env_steps": 25}
+
+    tiny = np.full((4, 4, 3), 200, dtype=np.uint8)
+    for corner in ("top-left", "top-right", "bottom-left", "bottom-right"):
+        out = _draw_corner_badge(tiny, "d=12.3px", (255, 255, 255), corner=corner)
+        assert np.array_equal(out, tiny)                          # margin > frame size: clean no-op, no wraparound

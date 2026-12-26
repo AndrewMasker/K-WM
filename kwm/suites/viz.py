@@ -40,6 +40,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from kwm.config.schema import VizSuiteConfig
 from kwm.progress import log, stage
 from kwm.suites.common import cem_config, out_stem, run_mode, save_episodes, setup_goals
 
@@ -51,18 +52,12 @@ RED = (230, 70, 70)      # header text on failure
 
 def run(cfg, model, device: torch.device) -> dict[str, Any]:
     """Plan goal ``suite.goal_index`` in each of ``suite.modes`` and write a video and a summary image per mode."""
-    s = cfg.suite                                            # configs/suite/viz.yaml
+    s = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(VizSuiteConfig), cfg.suite))  # runs __post_init__
     i = int(s.goal_index)
-    if i < 0:
-        raise ValueError(f"suite.goal_index must be >= 0, got {i}")
     valid = ("open_loop", "mpc")
     bad = [m for m in s.modes if m not in valid]
     if bad:                                                  # fail loudly before replaying goals
         raise ValueError(f"unknown planning mode(s) {bad}; expected a subset of {list(valid)}")
-    if s.max_replans is not None and int(s.max_replans) < 1:  # 0 replans would execute nothing and leave runner.last_obs None
-        raise ValueError(f"suite.max_replans must be >= 1 or null, got {s.max_replans}")
-    if int(s.chunks_per_replan) < 1:
-        raise ValueError(f"suite.chunks_per_replan must be >= 1, got {s.chunks_per_replan}")
     cem = cem_config(cfg.planner, model)                     # checks the planner and model contract before the slow setup
     if "mpc" in s.modes and int(s.chunks_per_replan) > cem.horizon:
         raise ValueError(f"suite.chunks_per_replan ({s.chunks_per_replan}) must be <= planner.horizon ({cem.horizon})")

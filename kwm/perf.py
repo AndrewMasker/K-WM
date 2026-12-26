@@ -58,7 +58,8 @@ def _cuda_bf16_supported(device: torch.device) -> bool:
     """True on CUDA GPUs with native bfloat16 Tensor Cores (Ampere / sm_80 and newer)."""
     if device.type != "cuda" or not torch.cuda.is_available():
         return False
-    return bool(torch.cuda.is_bf16_supported())
+    with torch.cuda.device(device):                         # query the requested GPU, not always cuda:0
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
 
 
 def configure_precision(precision: str, device: torch.device) -> tuple[str, dict[str, Any]]:
@@ -73,7 +74,9 @@ def configure_precision(precision: str, device: torch.device) -> tuple[str, dict
 
     if precision == "auto":                                 # highest precision speedup supported on this device
         resolved = "bf16" if _cuda_bf16_supported(device) else "fp32"
-    elif precision == "bf16" and device.type == "cuda" and not _cuda_bf16_supported(device):
+    elif precision == "bf16" and device.type != "cuda":     # CPU runs fp32 so GPU configs still run cleanly in tests
+        resolved = "fp32"
+    elif precision == "bf16" and not _cuda_bf16_supported(device):
         raise RuntimeError("perf.precision=bf16 was requested, but this CUDA GPU does not support native bfloat16; "
                            "use perf.precision=auto or perf.precision=fp32")
     else:
@@ -87,7 +90,7 @@ def configure_precision(precision: str, device: torch.device) -> tuple[str, dict
     amp = {
         "device_type": device.type,
         "dtype": torch.bfloat16,
-        # On CPU, bf16 autocast stays off so configs copied from GPU still run cleanly in tests.
+        # On CPU, resolved is already "fp32" above so logs and results.json match actual execution.
         "enabled": resolved == "bf16" and device.type == "cuda",
     }
     return resolved, amp

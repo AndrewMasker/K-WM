@@ -1,40 +1,46 @@
 """The diagnostics suite: closed-loop stability, open-loop horizon error, collapse signals, and pose probes.
 
     python -m kwm.eval run=runs/kwm_patch_pusht/<time> suite=diagnostics
+    python -m kwm.eval run=runs/kwm_lp_pusht/<time> suite=diagnostics
     python -m kwm.eval experiment=kwm_patch_pusht suite=diagnostics suite.n_episodes=4
 
 kwm/registry.py calls ``run`` for ``suite=diagnostics`` (see
 docs/subsystems/diagnostics.md). Unlike ``suite=plan`` and ``suite=viz`` (which
-roll out CEM inside the simulator), this suite evaluates a K-WM belief model on
-recorded trajectories from ``cfg.data`` (either cached DINOv2 tokens or raw
-videos, matching how the model was configured):
+roll out CEM inside the simulator), this suite evaluates any K-WM belief model
+(``kwm_patch`` or ``kwm_lp``, detected via duck-typed capabilities) on recorded
+trajectories from ``cfg.data`` (either cached DINOv2 tokens or raw videos,
+matching how the model was configured):
 
 1. **Long-horizon closed-loop stability** over full validation episodes (well
-   past the training window): ``delta_K_norm(t)``, ``L_rec_viz(t)``,
-   ``L_prop(t)``, ``d_dyn(t)``, token norms ``||K_t||`` / ``||K_hat_t||``, and
-   perception readout attention entropy.
-2. **Open-loop rollout error vs. horizon** ``h = 1..H``: visual and proprio
-   error, token norm drift, and latent divergence ``d(K_open, K_closed)``
-   compared against two baselines: predicting the dataset mean observation and
+   past the training window): ``delta_K_norm(t)``, grounding error
+   (``L_rec_viz(t)`` & ``L_prop(t)`` for ``kwm_patch``; ``L_obs(t)`` &
+   ``L_obs_post(t)`` for ``kwm_lp``), ``d_dyn(t)``, token norms ``||K_t||`` /
+   ``||K_hat_t||``, and perception readout attention entropy.
+2. **Open-loop rollout error vs. horizon** ``h = 1..H``: observation grounding
+   error (visual & proprio MSE for ``kwm_patch``; target embedding MSE for
+   ``kwm_lp``), token norm drift, and latent divergence ``d(K_open, K_closed)``
+   compared against two baselines: predicting the dataset mean target and
    predicting "nothing changes" (the last real observation).
 3. **Collapse & readout health:** per-dimension std of ``K``, ``z_obs``, and
    ``z_glob``, effective rank (RankMe) and intra-state token cosine similarity
    of ``K``, perception readout attention entropy against
-   ``log(n_patches + n_proprio)``, and spatial per-patch error maps overlaid on
-   sample frames.
+   ``log(n_patches + n_proprio)``, plus spatial per-patch error maps
+   (``kwm_patch``) or target-space sparsity ``l0``, per-dim std, and RankMe of
+   ``e = E(O)`` (``kwm_lp``).
 4. **Stop-gradient pose probes (pooled ridge + cross-attention):** both a
    closed-form pooled ridge probe (``[mean, max, min, std]`` over ``K``) and a
-   1-layer multi-head cross-attention probe (tracking the decoder's head count
-   by default) are fit on frozen training-split ``K`` states and evaluated on
-   validation closed-loop and open-loop states for pusher position, T-block
-   position, and T-block orientation (in board pixels and degrees). Comparing
-   the two separates globally linear readability from content-addressable slot
-   specialization.
+   1-layer multi-head cross-attention probe (tracking the grounding head's head
+   count by default) are fit on frozen training-split ``K`` states and
+   evaluated on validation closed-loop and open-loop states for pusher
+   position, T-block position, and T-block orientation (in board pixels and
+   degrees). Comparing the two separates globally linear readability from
+   content-addressable slot specialization.
 
 When ``suite.visualize=true``, four PNG figures are written into
 ``results/<name>_diagnostics_<time>/`` alongside ``results.json`` and
 ``config.yaml``: ``closed_loop.png``, ``open_loop.png``,
-``collapse_and_probes.png``, and ``patch_error_map.png``.
+``collapse_and_probes.png``, and either ``patch_error_map.png`` (``kwm_patch``)
+or ``lp_target_health.png`` (``kwm_lp``).
 """
 
 from __future__ import annotations
@@ -65,17 +71,15 @@ from kwm.suites.probes import (
 )
 from kwm.train import derive_seed
 
-REQUIRED_MODEL_ATTRS = (
+REQUIRED_CORE_ATTRS = (
     "init_belief",
     "predict",
     "correct",
     "open_loop_rollout",
-    "decode",
-    "visual_target",
     "encode_obs",
     "train_window",
     "token_dist",
-)  # duck-typed K-WM belief interface required by this suite
+)  # duck-typed K-WM filter interface shared by every KWMBase variant
 
 
 @dataclass
@@ -85,13 +89,17 @@ class _EpisodeData:
     ep_idx: int
     env_frames: np.ndarray            # (T,) int64 env step indices for each model step
     K_closed: torch.Tensor            # (T, n_K, d_K) float32 on CPU
-    tgt_viz: torch.Tensor             # (T, P, D_v) float32 on CPU (visual_target space)
-    tgt_prop: torch.Tensor            # (T, D_p) float32 on CPU (z-scored proprio)
+    tgt_viz: torch.Tensor | None      # (T, P, D_v) float32 on CPU (patch-decoding models only)
+    tgt_prop: torch.Tensor | None     # (T, D_p) float32 on CPU (patch-decoding models only)
+    tgt_e: torch.Tensor | None        # (T, d_target) float32 on CPU (learned-target Lp models only)
+    pred_e_hat: np.ndarray | None     # (T - 1, d_target) float32 H(K_hat_closed) (Lp models, val only)
     actions: torch.Tensor             # (T, model_action_dim) float32 on CPU
     states: np.ndarray                # (T, 7) float32 raw board state [ax, ay, bx, by, angle, vx, vy]
-    patch_mse: np.ndarray | None      # (T, P) float32 per-patch visual MSE (val episodes only)
-    L_rec_viz: np.ndarray | None      # (T,) float32
-    L_prop: np.ndarray | None         # (T,) float32
+    patch_mse: np.ndarray | None      # (T, P) float32 per-patch visual MSE (patch models, val only)
+    L_rec_viz: np.ndarray | None      # (T,) float32 (patch models only)
+    L_prop: np.ndarray | None         # (T,) float32 (patch models only)
+    L_obs: np.ndarray | None          # (T - 1,) float32 target_dist(H(K_hat_closed), E(O[1:])) (Lp models only)
+    L_obs_post: np.ndarray | None     # (T,) float32 target_dist(H(K_closed), E(O)) (Lp models only)
     K_norm: np.ndarray | None         # (T,) float32
     K_hat_norm: np.ndarray | None     # (T - 1,) float32 for steps 1..T-1
     delta_K_norm: np.ndarray | None   # (T - 1,) float32 for steps 1..T-1
@@ -107,19 +115,32 @@ class _EpisodeData:
 # ----------------------------------------------------------- data loading
 
 
-def _validate_inputs(cfg, model) -> DiagnosticsSuiteConfig:
+def _grounding_mode(model) -> str:
+    """Detect whether ``model`` uses multimodal patch decoding (``'patch'``) or learned Lp targets (``'lp'``)."""
+    if hasattr(model, "decode") and hasattr(model, "visual_target"):
+        return "patch"
+    if hasattr(model, "encode_target") and hasattr(model, "predict_target") and hasattr(model, "target_dist"):
+        return "lp"
+    raise ValueError(
+        "suite=diagnostics requires a K-WM belief model with either multimodal decoding "
+        "(decode + visual_target) or learned Lp grounding (encode_target + predict_target + target_dist)"
+    )
+
+
+def _validate_inputs(cfg, model) -> tuple[DiagnosticsSuiteConfig, str]:
     """Check the model interface and suite settings; fail loudly on bad arguments."""
-    missing = [a for a in REQUIRED_MODEL_ATTRS if not hasattr(model, a)]
+    missing = [a for a in REQUIRED_CORE_ATTRS if not hasattr(model, a)]
     if missing:
         raise ValueError(f"suite=diagnostics requires a K-WM belief model (missing {missing!r}); "
-                         "run with a K-WM run or experiment=kwm_patch_pusht")
+                         "run with a K-WM run or experiment=kwm_patch_pusht / experiment=kwm_lp_pusht")
+    grounding_mode = _grounding_mode(model)
     # Validate every suite.* setting against DiagnosticsSuiteConfig.__post_init__.
     suite_cfg: DiagnosticsSuiteConfig = OmegaConf.to_object(
         OmegaConf.merge(OmegaConf.structured(DiagnosticsSuiteConfig), OmegaConf.to_container(cfg.suite, resolve=True))
     )
     if cfg.data.name != "pusht":
         raise ValueError(f"suite=diagnostics supports data.name='pusht'; got {cfg.data.name!r}")
-    return suite_cfg
+    return suite_cfg, grounding_mode
 
 
 # ----------------------------------------------------------- closed loop
@@ -127,7 +148,7 @@ def _validate_inputs(cfg, model) -> DiagnosticsSuiteConfig:
 
 def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frameskip: int,
                              max_steps: int | None, device: torch.device, seed: int,
-                             split: str, collect_details: bool) -> _EpisodeData | None:
+                             split: str, collect_details: bool, grounding_mode: str) -> _EpisodeData | None:
     """Run the predict/correct filter over one full episode (returns None if shorter than 2 model steps)."""
     raw_len = trajs.seq_lengths[ep_idx]
     n_steps = raw_len // frameskip                                # full model steps with complete action chunks
@@ -145,8 +166,12 @@ def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frame
 
     # Encode all T frames in one batch so video mode runs DINOv2 once per episode instead of per step.
     obs_enc = model.encode_obs({"visual": visual, "proprio": proprio})
-    tgt_viz = model.visual_target(obs_enc["visual"])[0]           # (T, P, D_v)
-    tgt_prop = obs_enc["proprio"][0]                              # (T, D_p)
+    tgt_viz = model.visual_target(obs_enc["visual"])[0] if (collect_details and grounding_mode == "patch") else None
+    tgt_prop = obs_enc["proprio"][0] if (collect_details and grounding_mode == "patch") else None
+    tgt_e = (
+        model.encode_target({"visual": obs_enc["visual"][0], "proprio": obs_enc["proprio"][0]})
+        if (collect_details and grounding_mode == "lp") else None
+    )                                                             # (T, d_target) stateless E(O_0..O_{T-1})
 
     gen = torch.Generator(device=device).manual_seed(derive_seed(seed, split, ep_idx))
     frame_0 = {"visual": obs_enc["visual"][:, 0:1], "proprio": obs_enc["proprio"][:, 0:1]}
@@ -189,25 +214,37 @@ def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frame
     if not collect_details:
         return _EpisodeData(
             ep_idx=ep_idx, env_frames=env_frames, K_closed=K_closed.float().cpu(),
-            tgt_viz=tgt_viz.float().cpu(), tgt_prop=tgt_prop.float().cpu(),
+            tgt_viz=None, tgt_prop=None, tgt_e=None, pred_e_hat=None,
             actions=actions[0].float().cpu(), states=states,
-            patch_mse=None, L_rec_viz=None, L_prop=None, K_norm=None, K_hat_norm=None,
-            delta_K_norm=None, d_dyn=None, attn_ent=None, attn_ent_k=None, attn_ent_glob=None,
-            z_obs=None, z_glob=None, n_kv=0,
+            patch_mse=None, L_rec_viz=None, L_prop=None, L_obs=None, L_obs_post=None,
+            K_norm=None, K_hat_norm=None, delta_K_norm=None, d_dyn=None,
+            attn_ent=None, attn_ent_k=None, attn_ent_glob=None, z_obs=None, z_glob=None, n_kv=0,
         )
 
-    # Decode every closed-loop state in one batched forward pass (all patches, patch_idx=None).
-    dec = model.decode(belief_cls(K=K_closed))
-    patch_mse = ((dec["visual"].float() - tgt_viz.float()) ** 2).mean(dim=-1)  # (T, P)
-    L_rec_viz = patch_mse.mean(dim=-1)                            # (T,)
-    L_prop = ((dec["proprio"].float() - tgt_prop.float()) ** 2).mean(dim=-1)   # (T,)
     K_norm = K_closed.float().norm(dim=-1).mean(dim=-1)           # (T,)
-
-    K_hat = torch.stack(K_hat_list, dim=0).float()                # (T - 1, n_K, d_K)
+    K_hat_dev = torch.stack(K_hat_list, dim=0)                    # (T - 1, n_K, d_K)
+    K_hat = K_hat_dev.float()
     delta_Ks = torch.stack(delta_K_list, dim=0).float()           # (T - 1, n_K, d_K)
     K_hat_norm = K_hat.norm(dim=-1).mean(dim=-1)                  # (T - 1,)
     delta_K_norm = delta_Ks.norm(dim=-1).mean(dim=-1)             # (T - 1,)
     d_dyn = model.token_dist(K_hat, K_closed[1:].float())         # (T - 1,)
+
+    patch_mse_arr = L_rec_viz_arr = L_prop_arr = None
+    L_obs_arr = L_obs_post_arr = pred_e_hat_arr = None
+    if grounding_mode == "patch":
+        # Decode every closed-loop state in one batched forward pass (all patches, patch_idx=None).
+        dec = model.decode(belief_cls(K=K_closed))
+        patch_mse = ((dec["visual"].float() - tgt_viz.float()) ** 2).mean(dim=-1)  # (T, P)
+        L_rec_viz_arr = patch_mse.mean(dim=-1).cpu().numpy()      # (T,)
+        L_prop_arr = ((dec["proprio"].float() - tgt_prop.float()) ** 2).mean(dim=-1).cpu().numpy()  # (T,)
+        patch_mse_arr = patch_mse.cpu().numpy()
+    else:
+        # Evaluate H(K_hat_closed) against stateless E(O[1:]) (matching training) plus H(K_closed) vs. E(O).
+        pred_e_hat = model.predict_target(K_hat_dev)              # (T - 1, d_target)
+        pred_e_post = model.predict_target(K_closed)              # (T, d_target)
+        L_obs_arr = model.target_dist(pred_e_hat, tgt_e[1:]).cpu().numpy()  # (T - 1,)
+        L_obs_post_arr = model.target_dist(pred_e_post, tgt_e).cpu().numpy()  # (T,)
+        pred_e_hat_arr = pred_e_hat.float().cpu().numpy()
 
     z_obs_arr = torch.stack(z_obs_list, dim=0).float().cpu().numpy()
     z_glob_arr = torch.stack(z_glob_list, dim=0).float().cpu().numpy() if z_glob_list else None
@@ -215,18 +252,22 @@ def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frame
 
     return _EpisodeData(
         ep_idx=ep_idx, env_frames=env_frames, K_closed=K_closed.float().cpu(),
-        tgt_viz=tgt_viz.float().cpu(), tgt_prop=tgt_prop.float().cpu(),
+        tgt_viz=(None if tgt_viz is None else tgt_viz.float().cpu()),
+        tgt_prop=(None if tgt_prop is None else tgt_prop.float().cpu()),
+        tgt_e=(None if tgt_e is None else tgt_e.float().cpu()),
+        pred_e_hat=pred_e_hat_arr,
         actions=actions[0].float().cpu(), states=states,
-        patch_mse=patch_mse.cpu().numpy(), L_rec_viz=L_rec_viz.cpu().numpy(),
-        L_prop=L_prop.cpu().numpy(), K_norm=K_norm.cpu().numpy(),
-        K_hat_norm=K_hat_norm.cpu().numpy(), delta_K_norm=delta_K_norm.cpu().numpy(),
-        d_dyn=d_dyn.cpu().numpy(), attn_ent=np.array(ent_all_list, dtype=np.float32),
+        patch_mse=patch_mse_arr, L_rec_viz=L_rec_viz_arr, L_prop=L_prop_arr,
+        L_obs=L_obs_arr, L_obs_post=L_obs_post_arr,
+        K_norm=K_norm.cpu().numpy(), K_hat_norm=K_hat_norm.cpu().numpy(),
+        delta_K_norm=delta_K_norm.cpu().numpy(), d_dyn=d_dyn.cpu().numpy(),
+        attn_ent=np.array(ent_all_list, dtype=np.float32),
         attn_ent_k=np.array(ent_k_list, dtype=np.float32), attn_ent_glob=ent_glob_arr,
         z_obs=z_obs_arr, z_glob=z_glob_arr, n_kv=n_kv,
     )
 
 
-def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int) -> dict[str, Any]:
+def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int, grounding_mode: str) -> dict[str, Any]:
     """Aggregate per-step closed-loop metrics across variable-length episodes."""
     max_T = max(ep.K_closed.shape[0] for ep in episodes)
     max_ent = math.log(max(episodes[0].n_kv, 1))
@@ -246,10 +287,7 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int) 
             stds.append(float(np.std(vals)))
         return counts, means, stds
 
-    c0, rec_m, rec_s = _agg([ep.L_rec_viz for ep in episodes], offset=0)
-    _, prop_m, prop_s = _agg([ep.L_prop for ep in episodes], offset=0)
-    _, kn_m, kn_s = _agg([ep.K_norm for ep in episodes], offset=0)
-
+    c0, kn_m, kn_s = _agg([ep.K_norm for ep in episodes], offset=0)
     c1, dk_m, dk_s = _agg([ep.delta_K_norm for ep in episodes], offset=1)
     _, khn_m, khn_s = _agg([ep.K_hat_norm for ep in episodes], offset=1)
     _, ddyn_m, ddyn_s = _agg([ep.d_dyn for ep in episodes], offset=1)
@@ -261,17 +299,11 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int) 
         ex_w = [v for i, v in enumerate(vals) if i + offset >= train_window_len]
         return (float(np.mean(in_w)) if in_w else None), (float(np.mean(ex_w)) if ex_w else None)
 
-    rec_in, rec_ex = _split_window(rec_m, 0)
     dk_in, dk_ex = _split_window(dk_m, 1)
-    prop_in, prop_ex = _split_window(prop_m, 0)
 
-    return {
+    out: dict[str, Any] = {
         "steps": list(range(len(c0))),
         "count": c0,
-        "L_rec_viz_mean": rec_m,
-        "L_rec_viz_std": rec_s,
-        "L_prop_mean": prop_m,
-        "L_prop_std": prop_s,
         "K_norm_mean": kn_m,
         "K_norm_std": kn_s,
         "transition_steps": list(range(1, 1 + len(c1))),
@@ -284,43 +316,82 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int) 
         "d_dyn_std": ddyn_s,
         "attn_entropy_norm_mean": ent_m,
         "attn_entropy_norm_std": ent_s,
-        "summary": {
-            "L_rec_viz_in_window": rec_in,
-            "L_rec_viz_extrap": rec_ex,
-            "L_prop_in_window": prop_in,
-            "L_prop_extrap": prop_ex,
-            "delta_K_norm_in_window": dk_in,
-            "delta_K_norm_extrap": dk_ex,
-        },
     }
+    if grounding_mode == "patch":
+        _, rec_m, rec_s = _agg([ep.L_rec_viz for ep in episodes], offset=0)
+        _, prop_m, prop_s = _agg([ep.L_prop for ep in episodes], offset=0)
+        rec_in, rec_ex = _split_window(rec_m, 0)
+        prop_in, prop_ex = _split_window(prop_m, 0)
+        out.update({
+            "L_rec_viz_mean": rec_m,
+            "L_rec_viz_std": rec_s,
+            "L_prop_mean": prop_m,
+            "L_prop_std": prop_s,
+            "summary": {
+                "L_rec_viz_in_window": rec_in,
+                "L_rec_viz_extrap": rec_ex,
+                "L_prop_in_window": prop_in,
+                "L_prop_extrap": prop_ex,
+                "delta_K_norm_in_window": dk_in,
+                "delta_K_norm_extrap": dk_ex,
+            },
+        })
+    else:
+        _, obs_m, obs_s = _agg([ep.L_obs for ep in episodes], offset=1)
+        _, post_m, post_s = _agg([ep.L_obs_post for ep in episodes], offset=0)
+        obs_in, obs_ex = _split_window(obs_m, 1)
+        post_in, post_ex = _split_window(post_m, 0)
+        out.update({
+            "L_obs_mean": obs_m,
+            "L_obs_std": obs_s,
+            "L_obs_post_mean": post_m,
+            "L_obs_post_std": post_s,
+            "summary": {
+                "L_obs_in_window": obs_in,
+                "L_obs_extrap": obs_ex,
+                "L_obs_post_in_window": post_in,
+                "L_obs_post_extrap": post_ex,
+                "delta_K_norm_in_window": dk_in,
+                "delta_K_norm_extrap": dk_ex,
+            },
+        })
+    return out
 
 
 # ----------------------------------------------------------- open loop
 
 
 def _evaluate_open_loop(model, episodes: list[_EpisodeData], horizon: int, n_starts: int,
-                        device: torch.device) -> tuple[dict[str, Any], dict[int, list[tuple[np.ndarray, np.ndarray]]], float]:
+                        device: torch.device, grounding_mode: str) -> tuple[dict[str, Any], dict[int, list[tuple[np.ndarray, np.ndarray]]], float]:
     """Roll P open-loop from real closed-loop beliefs and compare against persistence and mean-obs baselines."""
-    all_viz = torch.cat([ep.tgt_viz for ep in episodes], dim=0)   # (N_frames, P, D_v)
-    all_prop = torch.cat([ep.tgt_prop for ep in episodes], dim=0) # (N_frames, D_p)
-    mean_viz = all_viz.mean(dim=0)                                # (P, D_v) dataset mean visual target
-    mean_prop = all_prop.mean(dim=0)                              # (D_p,) dataset mean proprio target
-    mean_patch_baseline = float(((all_viz - mean_viz) ** 2).mean().item())
+    if grounding_mode == "patch":
+        all_viz = torch.cat([ep.tgt_viz for ep in episodes], dim=0)   # (N_frames, P, D_v)
+        all_prop = torch.cat([ep.tgt_prop for ep in episodes], dim=0) # (N_frames, D_p)
+        mean_viz_dev = all_viz.mean(dim=0).to(device)                 # (P, D_v) dataset mean visual target
+        mean_prop_dev = all_prop.mean(dim=0).to(device)               # (D_p,) dataset mean proprio target
+        mean_baseline = float(((all_viz - all_viz.mean(dim=0)) ** 2).mean().item())
+        bucket_keys = (
+            "visual_mse", "proprio_mse", "persist_visual_mse", "persist_proprio_mse",
+            "mean_visual_mse", "mean_proprio_mse", "K_norm", "K_drift",
+        )
+        primary_key = "visual_mse"
+    else:
+        all_e = torch.cat([ep.tgt_e for ep in episodes], dim=0)       # (N_frames, d_target)
+        mean_e = all_e.mean(dim=0)                                    # (d_target,) dataset mean target embedding
+        mean_e_dev = mean_e.to(device)
+        mean_baseline = float(model.target_dist(mean_e.unsqueeze(0), all_e).mean().item())
+        bucket_keys = ("obs_mse", "persist_obs_mse", "mean_obs_mse", "K_norm", "K_drift")
+        primary_key = "obs_mse"
 
-    # Get the concrete belief wrapper class from a dummy belief-like type check via init_belief's return type
-    # isn't needed: KWMBelief is duck-typed with `.K`, so a tiny wrapper works for any KWMBase subclass.
+    # KWMBelief is duck-typed with `.K`, so a tiny wrapper works for any KWMBase subclass.
     @dataclass
     class _KView:
         K: torch.Tensor
 
     buckets: dict[str, dict[int, list[float]]] = {
-        k: {h: [] for h in range(1, horizon + 1)}
-        for k in ("visual_mse", "proprio_mse", "persist_visual_mse", "persist_proprio_mse",
-                  "mean_visual_mse", "mean_proprio_mse", "K_norm", "K_drift")
+        k: {h: [] for h in range(1, horizon + 1)} for k in bucket_keys
     }
     probe_pairs: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {h: [] for h in range(1, horizon + 1)}
-    mean_viz_dev = mean_viz.to(device)
-    mean_prop_dev = mean_prop.to(device)
 
     for ep in episodes:
         T = ep.K_closed.shape[0]
@@ -328,55 +399,74 @@ def _evaluate_open_loop(model, episodes: list[_EpisodeData], horizon: int, n_sta
         if not starts:
             continue
         K_closed_dev = ep.K_closed.to(device)
-        tgt_viz_dev = ep.tgt_viz.to(device)
-        tgt_prop_dev = ep.tgt_prop.to(device)
         actions_dev = ep.actions.to(device)
+        if grounding_mode == "patch":
+            tgt_viz_dev = ep.tgt_viz.to(device)
+            tgt_prop_dev = ep.tgt_prop.to(device)
+        else:
+            tgt_e_dev = ep.tgt_e.to(device)
 
         for s in starts:
             h_eff = min(horizon, T - 1 - s)
             K_open = model.open_loop_rollout(
                 K_closed_dev[s : s + 1], actions_dev[s : s + h_eff].unsqueeze(0)
             )[0]                                                  # (h_eff, n_K, d_K)
-            dec = model.decode(_KView(K=K_open))
-            tv = tgt_viz_dev[s + 1 : s + 1 + h_eff].float()       # (h_eff, P, D_v)
-            tp = tgt_prop_dev[s + 1 : s + 1 + h_eff].float()      # (h_eff, D_p)
-            pv = dec["visual"].float()
-            pp = dec["proprio"].float()
-
-            viz_err = ((pv - tv) ** 2).mean(dim=(1, 2)).tolist()
-            prop_err = ((pp - tp) ** 2).mean(dim=1).tolist()
-            # Baseline 1: persistence ("nothing changes" from last real frame s).
-            per_viz = ((tgt_viz_dev[s : s + 1].float() - tv) ** 2).mean(dim=(1, 2)).tolist()
-            per_prop = ((tgt_prop_dev[s : s + 1].float() - tp) ** 2).mean(dim=1).tolist()
-            # Baseline 2: constant dataset mean observation.
-            mn_viz = ((mean_viz_dev.unsqueeze(0).float() - tv) ** 2).mean(dim=(1, 2)).tolist()
-            mn_prop = ((mean_prop_dev.unsqueeze(0).float() - tp) ** 2).mean(dim=1).tolist()
-
             k_norm = K_open.float().norm(dim=-1).mean(dim=-1).tolist()
             k_drift = model.token_dist(K_open.float(), K_closed_dev[s + 1 : s + 1 + h_eff].float()).tolist()
             K_open_cpu = K_open.float().cpu().numpy()
 
-            for j in range(h_eff):
-                h = j + 1
-                buckets["visual_mse"][h].append(viz_err[j])
-                buckets["proprio_mse"][h].append(prop_err[j])
-                buckets["persist_visual_mse"][h].append(per_viz[j])
-                buckets["persist_proprio_mse"][h].append(per_prop[j])
-                buckets["mean_visual_mse"][h].append(mn_viz[j])
-                buckets["mean_proprio_mse"][h].append(mn_prop[j])
-                buckets["K_norm"][h].append(k_norm[j])
-                buckets["K_drift"][h].append(k_drift[j])
-                probe_pairs[h].append((K_open_cpu[j], ep.states[s + h]))
+            if grounding_mode == "patch":
+                dec = model.decode(_KView(K=K_open))
+                tv = tgt_viz_dev[s + 1 : s + 1 + h_eff].float()   # (h_eff, P, D_v)
+                tp = tgt_prop_dev[s + 1 : s + 1 + h_eff].float()  # (h_eff, D_p)
+                pv = dec["visual"].float()
+                pp = dec["proprio"].float()
 
-    horizons = [h for h in range(1, horizon + 1) if buckets["visual_mse"][h]]
+                viz_err = ((pv - tv) ** 2).mean(dim=(1, 2)).tolist()
+                prop_err = ((pp - tp) ** 2).mean(dim=1).tolist()
+                # Baseline 1: persistence ("nothing changes" from last real frame s).
+                per_viz = ((tgt_viz_dev[s : s + 1].float() - tv) ** 2).mean(dim=(1, 2)).tolist()
+                per_prop = ((tgt_prop_dev[s : s + 1].float() - tp) ** 2).mean(dim=1).tolist()
+                # Baseline 2: constant dataset mean observation.
+                mn_viz = ((mean_viz_dev.unsqueeze(0).float() - tv) ** 2).mean(dim=(1, 2)).tolist()
+                mn_prop = ((mean_prop_dev.unsqueeze(0).float() - tp) ** 2).mean(dim=1).tolist()
+
+                for j in range(h_eff):
+                    h = j + 1
+                    buckets["visual_mse"][h].append(viz_err[j])
+                    buckets["proprio_mse"][h].append(prop_err[j])
+                    buckets["persist_visual_mse"][h].append(per_viz[j])
+                    buckets["persist_proprio_mse"][h].append(per_prop[j])
+                    buckets["mean_visual_mse"][h].append(mn_viz[j])
+                    buckets["mean_proprio_mse"][h].append(mn_prop[j])
+                    buckets["K_norm"][h].append(k_norm[j])
+                    buckets["K_drift"][h].append(k_drift[j])
+                    probe_pairs[h].append((K_open_cpu[j], ep.states[s + h]))
+            else:
+                te = tgt_e_dev[s + 1 : s + 1 + h_eff]             # (h_eff, d_target)
+                pe = model.predict_target(K_open)                 # (h_eff, d_target)
+                obs_err = model.target_dist(pe, te).tolist()
+                per_obs = model.target_dist(tgt_e_dev[s : s + 1].expand_as(te), te).tolist()
+                mn_obs = model.target_dist(mean_e_dev.unsqueeze(0).expand_as(te), te).tolist()
+
+                for j in range(h_eff):
+                    h = j + 1
+                    buckets["obs_mse"][h].append(obs_err[j])
+                    buckets["persist_obs_mse"][h].append(per_obs[j])
+                    buckets["mean_obs_mse"][h].append(mn_obs[j])
+                    buckets["K_norm"][h].append(k_norm[j])
+                    buckets["K_drift"][h].append(k_drift[j])
+                    probe_pairs[h].append((K_open_cpu[j], ep.states[s + h]))
+
+    horizons = [h for h in range(1, horizon + 1) if buckets[primary_key][h]]
     out: dict[str, Any] = {
         "horizons": horizons,
-        "count": [len(buckets["visual_mse"][h]) for h in horizons],
+        "count": [len(buckets[primary_key][h]) for h in horizons],
     }
     for k, per_h in buckets.items():
         out[k] = [float(np.mean(per_h[h])) for h in horizons]
         out[f"{k}_std"] = [float(np.std(per_h[h])) for h in horizons]
-    return out, probe_pairs, mean_patch_baseline
+    return out, probe_pairs, mean_baseline
 
 
 # ------------------------------------------------------------ collapse
@@ -420,7 +510,9 @@ def _mean_token_cosine_sim(K_all: np.ndarray) -> float:
     return float(gram[:, mask].mean())
 
 
-def _compute_collapse_metrics(episodes: list[_EpisodeData], mean_patch_baseline: float) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+def _compute_collapse_metrics(
+    episodes: list[_EpisodeData], mean_baseline: float, grounding_mode: str,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Compute collapse and readout-health signals from collected closed-loop states."""
     K_all = np.concatenate([ep.K_closed.numpy() for ep in episodes], axis=0)   # (N_frames, n_K, d_K)
     z_obs_all = np.concatenate([ep.z_obs for ep in episodes], axis=0)          # (N_trans, n_K, d_K)
@@ -444,16 +536,13 @@ def _compute_collapse_metrics(episodes: list[_EpisodeData], mean_patch_baseline:
     ent_glob_parts = [ep.attn_ent_glob for ep in episodes if ep.attn_ent_glob is not None]
     ent_glob = np.concatenate(ent_glob_parts, axis=0) if ent_glob_parts else None
 
-    rec_all = np.concatenate([ep.L_rec_viz for ep in episodes], axis=0)
-    rec_mean = float(rec_all.mean())
-
     summary: dict[str, Any] = {
         "K_std": K_std_sum,
         "z_obs_std": z_obs_sum,
         "z_glob_std": z_glob_sum,
         "K_rankme": rankme,
         "K_rankme_ratio": rankme_ratio,
-        "K_dim": int(len(sv)),
+        "K_dim": int(K_all.shape[-1]),
         "K_singular_values": [float(x) for x in sv],
         "K_token_cosine_sim": token_cos,
         "attn_n_kv": n_kv,
@@ -462,13 +551,45 @@ def _compute_collapse_metrics(episodes: list[_EpisodeData], mean_patch_baseline:
         "attn_entropy_normalized": float(ent_all.mean() / max_ent),
         "attn_k_entropy_normalized": float(ent_k.mean() / max_ent),
         "attn_glob_entropy_normalized": float(ent_glob.mean() / max_ent) if ent_glob is not None else None,
-        "L_rec_viz_mean": rec_mean,
-        "mean_patch_baseline_mse": mean_patch_baseline,
-        "L_rec_viz_over_baseline": float(rec_mean / max(mean_patch_baseline, 1e-12)),
     }
-    arrays = {"K_std": K_std_vec, "z_obs_std": z_obs_vec, "singular_values": sv}
+    arrays: dict[str, np.ndarray] = {"K_std": K_std_vec, "z_obs_std": z_obs_vec, "singular_values": sv}
     if z_glob_vec is not None:
         arrays["z_glob_std"] = z_glob_vec
+
+    if grounding_mode == "patch":
+        rec_all = np.concatenate([ep.L_rec_viz for ep in episodes], axis=0)
+        rec_mean = float(rec_all.mean())
+        summary.update({
+            "L_rec_viz_mean": rec_mean,
+            "mean_patch_baseline_mse": mean_baseline,
+            "L_rec_viz_over_baseline": float(rec_mean / max(mean_baseline, 1e-12)),
+        })
+    else:
+        e_all = np.concatenate([ep.tgt_e.numpy() for ep in episodes], axis=0)      # (N_frames, d_target)
+        e_hat_all = np.concatenate([ep.pred_e_hat for ep in episodes], axis=0)     # (N_trans, d_target)
+        e_std_sum, e_std_vec = _per_dim_std_stats(e_all)
+        e_rankme, e_rankme_ratio, e_sv = _rankme(e_all)
+        e_l0_per_dim = (e_all > 0).mean(axis=0).astype(np.float64)                 # (d_target,)
+        obs_mean = float(np.concatenate([ep.L_obs for ep in episodes], axis=0).mean())
+        summary.update({
+            "e_std": e_std_sum,
+            "e_rankme": e_rankme,
+            "e_rankme_ratio": e_rankme_ratio,
+            "e_dim": int(e_all.shape[1]),
+            "e_l0": float((e_all > 0).mean()),
+            "e_hat_l0": float((e_hat_all > 0).mean()),
+            "e_dead_l0_frac": float((e_l0_per_dim < 1e-3).mean()),
+            "e_always_on_frac": float((e_l0_per_dim > 0.999).mean()),
+            "L_obs_mean": obs_mean,
+            "mean_target_baseline_mse": mean_baseline,
+            "L_obs_over_baseline": float(obs_mean / max(mean_baseline, 1e-12)),
+        })
+        arrays.update({
+            "e_all": e_all,
+            "e_std": e_std_vec,
+            "e_singular_values": e_sv,
+            "e_l0_per_dim": e_l0_per_dim,
+        })
     return summary, arrays
 
 
@@ -549,17 +670,18 @@ def _evaluate_pose_probes(
 
 
 def _resolve_probe_attn_heads(model: Any, override: int | None) -> int:
-    """Choose the cross-attention probe head count: explicit override, else model's decoder/readout ``n_heads``.
+    """Choose the cross-attention probe head count: explicit override, else model's grounding/readout ``n_heads``.
 
-    Tracks ``model.cfg.decoder.n_heads`` on ``kwm_patch`` so the probe matches
-    the decoder's content-addressing capacity, falling back to
-    ``proprio_readout.n_heads``, ``corrector.n_heads``, or ``4`` on models
-    without a patch decoder (e.g. future ``kwm_lp``). ``0`` disables the probe.
+    Tracks ``model.cfg.decoder.n_heads`` on ``kwm_patch`` and
+    ``model.cfg.obs_head.n_heads`` on ``kwm_lp`` so the probe matches the
+    grounding head's content-addressing capacity, falling back to
+    ``proprio_readout.n_heads``, ``corrector.n_heads``, or ``4``. ``0``
+    disables the probe.
     """
     if override is not None:
         return int(override)
     cfg = getattr(model, "cfg", None)
-    for attr in ("decoder", "proprio_readout", "corrector"):
+    for attr in ("decoder", "obs_head", "proprio_readout", "corrector"):
         n_heads = getattr(getattr(cfg, attr, None), "n_heads", None)
         if isinstance(n_heads, int) and n_heads >= 1:
             return n_heads
@@ -736,11 +858,68 @@ def _evaluate_cross_attn_probes(
 # ------------------------------------------------------------ plotting
 
 
+def _active_density(e_all: np.ndarray, hi: float, bins: int = 40) -> tuple[np.ndarray, np.ndarray]:
+    """Histogram density of the active coordinates ``0 < e <= hi`` -> ``(edges (bins + 1,), density (bins,))``.
+
+    Normalized by *all* coordinates, zeros included, so the bars' total area is
+    the active fraction ``l0`` rather than 1. That is the scale of the
+    un-rescaled positive tail ``_lp_target_pdf_and_l0`` returns, so the two can
+    share one axis.
+    """
+    counts, edges = np.histogram(e_all[e_all > 0], bins=bins, range=(0.0, hi))
+    return edges, counts / (max(e_all.size, 1) * np.diff(edges))  # count -> fraction of all coordinates -> per unit value
+
+
+def _lp_target_pdf_and_l0(rdmreg_cfg: Any, xs: np.ndarray) -> tuple[np.ndarray, float, str] | None:
+    """Analytical positive-tail (or full) target PDF on ``xs`` and expected active fraction ``l0`` for plotting."""
+    if rdmreg_cfg is None:
+        return None
+    from kwm.models.kwm_lp.rdmreg import resolve_rdmreg_params  # lazy: keeps diagnostics free of kwm_lp for kwm_patch
+
+    prior = str(rdmreg_cfg.prior)
+    rectify = bool(rdmreg_cfg.rectify)
+    mu = float(rdmreg_cfg.mu)
+    scale = None if rdmreg_cfg.scale is None else float(rdmreg_cfg.scale)
+    eff_mu, eff_scale = resolve_rdmreg_params(prior, rectify, mu, scale)
+
+    if prior == "laplace":
+        pdf = (0.5 / eff_scale) * np.exp(-np.abs(xs - eff_mu) / eff_scale)
+        target_l0 = (0.5 * math.exp(eff_mu / eff_scale) if eff_mu <= 0.0 else 1.0 - 0.5 * math.exp(-eff_mu / eff_scale))
+        label = f"{'Rectified ' if rectify else ''}Laplace(mu={eff_mu:.2f}, b={eff_scale:.2f})"
+    else:
+        pdf = np.exp(-0.5 * ((xs - eff_mu) / eff_scale) ** 2) / (eff_scale * math.sqrt(2.0 * math.pi))
+        target_l0 = 0.5 * (1.0 + math.erf(eff_mu / (eff_scale * math.sqrt(2.0))))
+        label = f"{'Rectified ' if rectify else ''}Gaussian(mu={eff_mu:.2f}, s={eff_scale:.2f})"
+    if not rectify:
+        target_l0 = 1.0
+    return pdf, float(target_l0), label
+
+
+def _lp_target_pos_frac_and_std(rdmreg_cfg: Any) -> tuple[float, float] | None:
+    """Exact ``(P(X > 0), std(Y))`` of the resolved RDMReg target prior for diagnostic reference lines."""
+    if rdmreg_cfg is None:
+        return None
+    from kwm.models.kwm_lp.rdmreg import rectified_moments, resolve_rdmreg_params  # lazy: keeps diagnostics free of kwm_lp
+
+    prior = str(rdmreg_cfg.prior)
+    rectify = bool(rdmreg_cfg.rectify)
+    mu = float(rdmreg_cfg.mu)
+    scale = None if rdmreg_cfg.scale is None else float(rdmreg_cfg.scale)
+    eff_mu, eff_scale = resolve_rdmreg_params(prior, rectify, mu, scale)
+    if prior == "laplace":
+        pos_frac = 0.5 * math.exp(eff_mu / eff_scale) if eff_mu <= 0.0 else 1.0 - 0.5 * math.exp(-eff_mu / eff_scale)
+    else:
+        pos_frac = 0.5 * (1.0 + math.erf(eff_mu / (eff_scale * math.sqrt(2.0))))
+    _, var = rectified_moments(prior, rectify, eff_mu, eff_scale)
+    return float(pos_frac), float(math.sqrt(max(var, 0.0)))
+
+
 def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str, Any],
                  collapse: dict[str, Any], collapse_arrays: dict[str, np.ndarray],
                  probes: dict[str, Any] | None, probe_scatter: dict[str, Any] | None,
                  episodes: list[_EpisodeData], val_trajs: PushTTrajectories,
-                 train_window_len: int, rollout_steps: int, n_error_maps: int) -> dict[str, str]:
+                 train_window_len: int, rollout_steps: int, n_error_maps: int,
+                 grounding_mode: str, rdmreg_cfg: Any = None) -> dict[str, str]:
     """Write the four diagnostic PNG figures into ``out_dir`` and return their paths."""
     import matplotlib                                           # imported lazily so non-plotting code stays light
     matplotlib.use("Agg")                                       # headless backend for servers and CI
@@ -767,10 +946,15 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
     ax = axes[0, 1]
-    _band(ax, s0, closed_loop["L_rec_viz_mean"], closed_loop["L_rec_viz_std"], "L_rec_viz", "C1")
-    _band(ax, s0, closed_loop["L_prop_mean"], closed_loop["L_prop_std"], "L_prop", "C2")
+    if grounding_mode == "patch":
+        _band(ax, s0, closed_loop["L_rec_viz_mean"], closed_loop["L_rec_viz_std"], "L_rec_viz", "C1")
+        _band(ax, s0, closed_loop["L_prop_mean"], closed_loop["L_prop_std"], "L_prop", "C2")
+        ax.set_title("Closed-Loop Reconstruction Error vs. Step")
+    else:
+        _band(ax, s1, closed_loop["L_obs_mean"], closed_loop["L_obs_std"], "L_obs (H(K_hat) vs E(O))", "C1")
+        _band(ax, s0, closed_loop["L_obs_post_mean"], closed_loop["L_obs_post_std"], "L_obs_post (H(K) vs E(O))", "C2")
+        ax.set_title("Closed-Loop Target Grounding Error vs. Step")
     ax.axvline(train_window_len - 1, color="grey", linestyle="--")
-    ax.set_title("Closed-Loop Reconstruction Error vs. Step")
     ax.set_xlabel("Model Step t")
     ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
@@ -800,25 +984,49 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     fig, axes = plt.subplots(2, 2, figsize=(12, 8))
     hs = np.array(open_loop["horizons"])
 
-    ax = axes[0, 0]
-    _band(ax, hs, open_loop["visual_mse"], open_loop["visual_mse_std"], "K-WM open-loop", "C0")
-    ax.plot(hs, open_loop["persist_visual_mse"], "--", color="C1", label="persistence (last obs)")
-    ax.plot(hs, open_loop["mean_visual_mse"], ":", color="grey", label="mean obs baseline")
-    if rollout_steps > 0:
-        ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7, label=f"train rollout ({rollout_steps})")
-    ax.set_title("Open-Loop Visual Error vs. Horizon")
-    ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Visual MSE")
-    ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+    if grounding_mode == "patch":
+        ax = axes[0, 0]
+        _band(ax, hs, open_loop["visual_mse"], open_loop["visual_mse_std"], "K-WM open-loop", "C0")
+        ax.plot(hs, open_loop["persist_visual_mse"], "--", color="C1", label="persistence (last obs)")
+        ax.plot(hs, open_loop["mean_visual_mse"], ":", color="grey", label="mean obs baseline")
+        if rollout_steps > 0:
+            ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7, label=f"train rollout ({rollout_steps})")
+        ax.set_title("Open-Loop Visual Error vs. Horizon")
+        ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Visual MSE")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
-    ax = axes[0, 1]
-    _band(ax, hs, open_loop["proprio_mse"], open_loop["proprio_mse_std"], "K-WM open-loop", "C0")
-    ax.plot(hs, open_loop["persist_proprio_mse"], "--", color="C1", label="persistence (last obs)")
-    ax.plot(hs, open_loop["mean_proprio_mse"], ":", color="grey", label="mean obs baseline")
-    if rollout_steps > 0:
-        ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7)
-    ax.set_title("Open-Loop Proprioception Error vs. Horizon")
-    ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Proprio MSE")
-    ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+        ax = axes[0, 1]
+        _band(ax, hs, open_loop["proprio_mse"], open_loop["proprio_mse_std"], "K-WM open-loop", "C0")
+        ax.plot(hs, open_loop["persist_proprio_mse"], "--", color="C1", label="persistence (last obs)")
+        ax.plot(hs, open_loop["mean_proprio_mse"], ":", color="grey", label="mean obs baseline")
+        if rollout_steps > 0:
+            ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7)
+        ax.set_title("Open-Loop Proprioception Error vs. Horizon")
+        ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Proprio MSE")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+    else:
+        ax = axes[0, 0]
+        _band(ax, hs, open_loop["obs_mse"], open_loop["obs_mse_std"], "K-WM-Lp open-loop", "C0")
+        ax.plot(hs, open_loop["persist_obs_mse"], "--", color="C1", label="persistence (last E(O))")
+        ax.plot(hs, open_loop["mean_obs_mse"], ":", color="grey", label="mean target baseline")
+        if rollout_steps > 0:
+            ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7, label=f"train rollout ({rollout_steps})")
+        ax.set_title("Open-Loop Target Error (H(K_open) vs. E(O))")
+        ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Target MSE")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+
+        ax = axes[0, 1]
+        obs_arr = np.array(open_loop["obs_mse"], dtype=np.float64)
+        mean_arr = np.maximum(np.array(open_loop["mean_obs_mse"], dtype=np.float64), 1e-12)
+        per_arr = np.maximum(np.array(open_loop["persist_obs_mse"], dtype=np.float64), 1e-12)
+        ax.plot(hs, obs_arr / mean_arr, "-o", markersize=3.2, color="C0", label="obs_mse / mean baseline")
+        ax.plot(hs, obs_arr / per_arr, "--s", markersize=3.2, color="C1", label="obs_mse / persistence")
+        ax.axhline(1.0, color="grey", linestyle=":", linewidth=1.0)
+        if rollout_steps > 0:
+            ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7)
+        ax.set_title("Normalized Open-Loop Target Error Ratio (< 1 Beats Baseline)")
+        ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Error Ratio")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
     ax = axes[1, 0]
     _band(ax, hs, open_loop["K_drift"], open_loop["K_drift_std"], "d(K_open, K_closed)", "C3")
@@ -863,7 +1071,7 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     # 3. Collapse signals & pose probes (pooled ridge + 1-layer cross-attention).
     fig, axes = plt.subplots(2, 2, figsize=(12, 8.2))
     ax = axes[0, 0]
-    for name, color in (("K_std", "C0"), ("z_obs_std", "C1"), ("z_glob_std", "C2")):
+    for name, color in (("K_std", "C0"), ("z_obs_std", "C1"), ("z_glob_std", "C2"), ("e_std", "C4")):
         if name in collapse_arrays:
             vals = np.sort(collapse_arrays[name])
             ax.plot(np.linspace(0, 100, len(vals)), vals, label=name.removesuffix("_std"), color=color, linewidth=1.6)
@@ -875,7 +1083,7 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     sv = collapse_arrays["singular_values"]
     ax.plot(np.arange(1, len(sv) + 1), sv / max(sv[0], 1e-12), color="C3", linewidth=1.6)
     ax.set_yscale("log")
-    ax.set_title(f"K Singular Values (RankMe={collapse['K_rankme']:.1f}/{len(sv)}, cos={collapse['K_token_cosine_sim']:.2f})")
+    ax.set_title(f"K Singular Values (RankMe={collapse['K_rankme']:.1f}/{collapse['K_dim']}, cos={collapse['K_token_cosine_sim']:.2f})")
     ax.set_xlabel("Singular Value Index"); ax.set_ylabel("Normalized Singular Value")
     ax.grid(True, alpha=0.3)
 
@@ -921,59 +1129,145 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     fig.savefig(p_col, dpi=150); plt.close(fig)
     written["collapse_and_probes"] = str(p_col)
 
-    # 4. Spatial patch error map: mean across all val frames plus up to n_error_maps individual frames.
-    all_pmse = np.concatenate([ep.patch_mse for ep in episodes], axis=0)  # (N_frames, P)
-    n_patches = all_pmse.shape[1]
-    side = int(round(math.sqrt(n_patches)))
-    if side * side == n_patches:
-        samples: list[tuple[str, np.ndarray, np.ndarray | None]] = [
-            ("Mean Val Patch MSE", all_pmse.mean(axis=0).reshape(side, side), None)
-        ]
-        # Pick up to n_error_maps evenly spaced frames across the evaluated validation episodes.
-        if n_error_maps > 0:
-            flat_refs = [(ep, t) for ep in episodes for t in range(ep.patch_mse.shape[0])]
-            picks = np.linspace(0, len(flat_refs) - 1, min(n_error_maps, len(flat_refs)), dtype=int)
-            for idx in picks:
-                ep, t = flat_refs[int(idx)]
-                grid = ep.patch_mse[t].reshape(side, side)
-                rgb = None
-                vp = val_trajs.video_path(ep.ep_idx)
-                if vp.exists():
-                    rgb = read_video(vp, frames=[int(ep.env_frames[t])])[0]
-                samples.append((f"ep {ep.ep_idx} step {t}", grid, rgb))
+    # 4. Variant-specific grounding health figure: patch error maps (kwm_patch) or Lp target health (kwm_lp).
+    if grounding_mode == "patch":
+        all_pmse = np.concatenate([ep.patch_mse for ep in episodes], axis=0)  # (N_frames, P)
+        n_patches = all_pmse.shape[1]
+        side = int(round(math.sqrt(n_patches)))
+        if side * side == n_patches:
+            samples: list[tuple[str, np.ndarray, np.ndarray | None]] = [
+                ("Mean Val Patch MSE", all_pmse.mean(axis=0).reshape(side, side), None)
+            ]
+            # Pick up to n_error_maps evenly spaced frames across the evaluated validation episodes.
+            if n_error_maps > 0:
+                flat_refs = [(ep, t) for ep in episodes for t in range(ep.patch_mse.shape[0])]
+                picks = np.linspace(0, len(flat_refs) - 1, min(n_error_maps, len(flat_refs)), dtype=int)
+                for idx in picks:
+                    ep, t = flat_refs[int(idx)]
+                    grid = ep.patch_mse[t].reshape(side, side)
+                    rgb = None
+                    vp = val_trajs.video_path(ep.ep_idx)
+                    if vp.exists():
+                        rgb = read_video(vp, frames=[int(ep.env_frames[t])])[0]
+                    samples.append((f"ep {ep.ep_idx} step {t}", grid, rgb))
 
-        n_rows = len(samples)
-        has_rgb = any(rgb is not None for _, _, rgb in samples)
-        n_cols = 3 if has_rgb else 1
-        fig, axes = plt.subplots(n_rows, n_cols, figsize=(4.0 * n_cols, 3.6 * n_rows), squeeze=False)
-        for r, (title, grid, rgb) in enumerate(samples):
-            if n_cols == 1:
-                im = axes[r, 0].imshow(grid, cmap="inferno")
-                axes[r, 0].set_title(title); axes[r, 0].axis("off")
-                fig.colorbar(im, ax=axes[r, 0], fraction=0.046, pad=0.04)
-            else:
-                if rgb is not None:
-                    axes[r, 0].imshow(rgb); axes[r, 0].set_title(f"{title} (RGB)")
-                    axes[r, 0].axis("off")
-                    im = axes[r, 1].imshow(grid, cmap="inferno")
-                    axes[r, 1].set_title("Patch MSE"); axes[r, 1].axis("off")
-                    fig.colorbar(im, ax=axes[r, 1], fraction=0.046, pad=0.04)
-                    # Upsample patch grid to RGB resolution and overlay to show where error sits on the board.
-                    up = cv2.resize(grid.astype(np.float32), (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
-                    axes[r, 2].imshow(rgb)
-                    axes[r, 2].imshow(up, cmap="inferno", alpha=0.55)
-                    axes[r, 2].set_title("Overlay"); axes[r, 2].axis("off")
+            n_rows = len(samples)
+            has_rgb = any(rgb is not None for _, _, rgb in samples)
+            n_cols = 3 if has_rgb else 1
+            fig, axes = plt.subplots(n_rows, n_cols, figsize=(4.0 * n_cols, 3.6 * n_rows), squeeze=False)
+            for r, (title, grid, rgb) in enumerate(samples):
+                if n_cols == 1:
+                    im = axes[r, 0].imshow(grid, cmap="inferno")
+                    axes[r, 0].set_title(title); axes[r, 0].axis("off")
+                    fig.colorbar(im, ax=axes[r, 0], fraction=0.046, pad=0.04)
                 else:
-                    axes[r, 0].axis("off")
-                    im = axes[r, 1].imshow(grid, cmap="inferno")
-                    axes[r, 1].set_title(title); axes[r, 1].axis("off")
-                    fig.colorbar(im, ax=axes[r, 1], fraction=0.046, pad=0.04)
-                    axes[r, 2].axis("off")
-        fig.suptitle("Spatial Patch Reconstruction Error Maps", fontsize=12)
+                    if rgb is not None:
+                        axes[r, 0].imshow(rgb); axes[r, 0].set_title(f"{title} (RGB)")
+                        axes[r, 0].axis("off")
+                        im = axes[r, 1].imshow(grid, cmap="inferno")
+                        axes[r, 1].set_title("Patch MSE"); axes[r, 1].axis("off")
+                        fig.colorbar(im, ax=axes[r, 1], fraction=0.046, pad=0.04)
+                        # Upsample patch grid to RGB resolution and overlay to show where error sits on the board.
+                        up = cv2.resize(grid.astype(np.float32), (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+                        axes[r, 2].imshow(rgb)
+                        axes[r, 2].imshow(up, cmap="inferno", alpha=0.55)
+                        axes[r, 2].set_title("Overlay"); axes[r, 2].axis("off")
+                    else:
+                        axes[r, 0].axis("off")
+                        im = axes[r, 1].imshow(grid, cmap="inferno")
+                        axes[r, 1].set_title(title); axes[r, 1].axis("off")
+                        fig.colorbar(im, ax=axes[r, 1], fraction=0.046, pad=0.04)
+                        axes[r, 2].axis("off")
+            fig.suptitle("Spatial Patch Reconstruction Error Maps", fontsize=12)
+            fig.tight_layout(rect=(0, 0, 1, 0.96))
+            p_map = out_dir / "patch_error_map.png"
+            fig.savefig(p_map, dpi=150); plt.close(fig)
+            written["patch_error_map"] = str(p_map)
+    else:
+        e_all = collapse_arrays["e_all"].reshape(-1)
+        e_l0_dim = np.sort(collapse_arrays["e_l0_per_dim"])
+        e_sv = collapse_arrays["e_singular_values"]
+        e_std_vec = np.sort(collapse_arrays["e_std"])
+
+        fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+        # [0, 0] Empirical marginal of e overlaid with the analytical target prior.
+        ax = axes[0, 0]
+        is_rect = bool(getattr(rdmreg_cfg, "rectify", True))
+        if is_rect:
+            pos = e_all[e_all > 0]
+            hi = float(np.percentile(pos, 99.5)) if pos.size > 0 else 4.0
+            hi = max(hi, 1.0)
+            xs = np.linspace(0.0, hi, 200)
+            if pos.size > 0:
+                edges, density = _active_density(e_all, hi)
+                ax.bar(edges[:-1], density, width=np.diff(edges), align="edge", alpha=0.55, color="C0",
+                       label=f"empirical e > 0 (l0={collapse['e_l0']:.2f})")
+            prior_info = _lp_target_pdf_and_l0(rdmreg_cfg, xs)
+            if prior_info is not None:
+                pdf, target_l0, label = prior_info
+                ax.plot(xs, pdf, color="C3", linewidth=1.8, label=label)
+                ax.set_title(f"Target Marginal e > 0 (zero mass={1.0 - collapse['e_l0']:.2f}, target={1.0 - target_l0:.2f})")
+            else:
+                ax.set_title(f"Target Marginal e > 0 (zero mass={1.0 - collapse['e_l0']:.2f})")
+        else:
+            lo = float(np.percentile(e_all, 0.5))
+            hi = float(np.percentile(e_all, 99.5))
+            if hi <= lo:
+                lo, hi = lo - 1.0, hi + 1.0
+            xs = np.linspace(lo, hi, 200)
+            ax.hist(e_all, bins=50, range=(lo, hi), density=True, alpha=0.55, color="C0", label="empirical e")
+            prior_info = _lp_target_pdf_and_l0(rdmreg_cfg, xs)
+            if prior_info is not None:
+                pdf, _, label = prior_info
+                ax.plot(xs, pdf, color="C3", linewidth=1.8, label=label)
+            ax.set_title("Target Marginal Distribution e")
+        ax.set_xlabel("Coordinate Value"); ax.set_ylabel("Density")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+
+        # [0, 1] Per-dimension active (or positive, for dense priors) fraction sorted across d_target coordinates.
+        ax = axes[0, 1]
+        pos_std_ref = _lp_target_pos_frac_and_std(rdmreg_cfg)
+        if is_rect:
+            ax.plot(np.arange(1, len(e_l0_dim) + 1), e_l0_dim, color="C1", linewidth=1.6,
+                    label=f"e l0 (mean={collapse['e_l0']:.2f}, e_hat={collapse['e_hat_l0']:.2f})")
+            if pos_std_ref is not None:
+                ax.axhline(pos_std_ref[0], color="grey", linestyle="--", label=f"target l0 ({pos_std_ref[0]:.2f})")
+            ax.set_title(f"Per-Dimension Active Fraction (dead={collapse['e_dead_l0_frac']:.1%}, on={collapse['e_always_on_frac']:.1%})")
+            ax.set_ylabel("Fraction Active (e > 0)")
+        else:
+            ax.plot(np.arange(1, len(e_l0_dim) + 1), e_l0_dim, color="C1", linewidth=1.6,
+                    label=f"e > 0 (mean={collapse['e_l0']:.2f}, e_hat={collapse['e_hat_l0']:.2f})")
+            if pos_std_ref is not None:
+                ax.axhline(pos_std_ref[0], color="grey", linestyle="--", label=f"target P(e > 0) ({pos_std_ref[0]:.2f})")
+            ax.set_title(f"Per-Dimension Positive Fraction (<=0: {collapse['e_dead_l0_frac']:.1%}, >0: {collapse['e_always_on_frac']:.1%})")
+            ax.set_ylabel("Fraction Positive (e > 0)")
+        ax.set_ylim(-0.03, 1.05)
+        ax.set_xlabel("Sorted Target Dimension")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+
+        # [1, 0] Normalized singular values of e (RankMe).
+        ax = axes[1, 0]
+        ax.plot(np.arange(1, len(e_sv) + 1), e_sv / max(e_sv[0], 1e-12), color="C3", linewidth=1.6)
+        ax.set_yscale("log")
+        ax.set_title(f"Target e Singular Values (RankMe={collapse['e_rankme']:.1f}/{collapse['e_dim']})")
+        ax.set_xlabel("Singular Value Index"); ax.set_ylabel("Normalized Singular Value")
+        ax.grid(True, alpha=0.3)
+
+        # [1, 1] Sorted per-dimension std of e against the exact resolved prior std (1.0 when scale=None).
+        ax = axes[1, 1]
+        ax.plot(np.linspace(0, 100, len(e_std_vec)), e_std_vec, color="C4", linewidth=1.6,
+                label=f"e std (mean={collapse['e_std']['mean']:.2f}, min={collapse['e_std']['min']:.2f})")
+        target_std = 1.0 if pos_std_ref is None else pos_std_ref[1]
+        ax.axhline(target_std, color="grey", linestyle="--", label=f"target std ({target_std:.2f})")
+        ax.set_title("Target e Sorted Per-Dimension Std")
+        ax.set_xlabel("Feature Percentile (%)"); ax.set_ylabel("Std Across States")
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+
+        fig.suptitle("Lp Target Space Health (E(O) vs. RDMReg Prior)", fontsize=12)
         fig.tight_layout(rect=(0, 0, 1, 0.96))
-        p_map = out_dir / "patch_error_map.png"
-        fig.savefig(p_map, dpi=150); plt.close(fig)
-        written["patch_error_map"] = str(p_map)
+        p_lp = out_dir / "lp_target_health.png"
+        fig.savefig(p_lp, dpi=150); plt.close(fig)
+        written["lp_target_health"] = str(p_lp)
 
     return written
 
@@ -984,11 +1278,12 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
 def run(cfg, model, device: torch.device) -> dict[str, Any]:
     """Run all K-WM diagnostics on held-out episodes, write PNGs when enabled, and return the results dict."""
     t_total = time.perf_counter()
-    s = _validate_inputs(cfg, model)
+    s, grounding_mode = _validate_inputs(cfg, model)
     model.eval()                                                  # dropout and train-time noise off
 
     train_window_len, frameskip = model.train_window()
     rollout_steps = int(getattr(getattr(model, "cfg", None), "loss", None).rollout_steps) if hasattr(getattr(model, "cfg", None), "loss") else 0
+    rdmreg_cfg = getattr(getattr(model, "cfg", None), "rdmreg", None)
 
     t_load = time.perf_counter()
     with stage("[diagnostics] loading validation trajectories"):
@@ -1000,7 +1295,8 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         val_episodes: list[_EpisodeData] = []
         for i in range(len(val_trajs)):
             ep = _run_closed_loop_episode(
-                model, val_trajs, i, frameskip, s.max_steps, device, s.seed, "val", collect_details=True,
+                model, val_trajs, i, frameskip, s.max_steps, device, s.seed, "val",
+                collect_details=True, grounding_mode=grounding_mode,
             )
             if ep is not None:
                 val_episodes.append(ep)
@@ -1008,17 +1304,17 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     if not val_episodes:
         raise ValueError(f"no validation episodes had at least 2 model steps (frameskip={frameskip})")
 
-    closed_loop = _aggregate_step_curves(val_episodes, train_window_len)
+    closed_loop = _aggregate_step_curves(val_episodes, train_window_len, grounding_mode)
 
     t_ol = time.perf_counter()
     with stage(f"[diagnostics] open-loop rollouts (horizon={s.open_loop_horizon})"):
-        open_loop, open_loop_pairs, mean_patch_baseline = _evaluate_open_loop(
-            model, val_episodes, s.open_loop_horizon, s.n_rollout_starts, device,
+        open_loop, open_loop_pairs, mean_baseline = _evaluate_open_loop(
+            model, val_episodes, s.open_loop_horizon, s.n_rollout_starts, device, grounding_mode,
         )
     open_loop_seconds = time.perf_counter() - t_ol
 
     t_col = time.perf_counter()
-    collapse, collapse_arrays = _compute_collapse_metrics(val_episodes, mean_patch_baseline)
+    collapse, collapse_arrays = _compute_collapse_metrics(val_episodes, mean_baseline, grounding_mode)
     collapse_seconds = time.perf_counter() - t_col
 
     probes = None
@@ -1032,7 +1328,8 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
             train_episodes: list[_EpisodeData] = []
             for i in range(len(train_trajs)):
                 ep = _run_closed_loop_episode(
-                    model, train_trajs, i, frameskip, s.max_steps, device, s.seed, "train", collect_details=False,
+                    model, train_trajs, i, frameskip, s.max_steps, device, s.seed, "train",
+                    collect_details=False, grounding_mode=grounding_mode,
                 )
                 if ep is not None:
                     train_episodes.append(ep)
@@ -1066,6 +1363,7 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
             plots = _write_plots(
                 out_dir, closed_loop, open_loop, collapse, collapse_arrays, probes, probe_scatter,
                 val_episodes, val_trajs, train_window_len, rollout_steps, s.n_error_maps,
+                grounding_mode=grounding_mode, rdmreg_cfg=rdmreg_cfg,
             )
         plot_seconds = time.perf_counter() - t_plot
 
@@ -1098,10 +1396,18 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
         "sec_per_open_loop_step": float(open_loop_seconds / n_ol_steps) if n_ol_steps > 0 else None,
     }
 
-    log(f"[diagnostics] closed-loop L_rec_viz={collapse['L_rec_viz_mean']:.4f} "
-        f"(baseline={collapse['mean_patch_baseline_mse']:.4f}, ratio={collapse['L_rec_viz_over_baseline']:.3f}), "
-        f"RankMe={collapse['K_rankme']:.1f}/{len(collapse_arrays['singular_values'])}, "
-        f"attn_ent_norm={collapse['attn_entropy_normalized']:.3f}")
+    if grounding_mode == "patch":
+        log(f"[diagnostics] closed-loop L_rec_viz={collapse['L_rec_viz_mean']:.4f} "
+            f"(baseline={collapse['mean_patch_baseline_mse']:.4f}, ratio={collapse['L_rec_viz_over_baseline']:.3f}), "
+            f"RankMe={collapse['K_rankme']:.1f}/{collapse['K_dim']}, "
+            f"attn_ent_norm={collapse['attn_entropy_normalized']:.3f}")
+    else:
+        log(f"[diagnostics] closed-loop L_obs={collapse['L_obs_mean']:.4f} "
+            f"(baseline={collapse['mean_target_baseline_mse']:.4f}, ratio={collapse['L_obs_over_baseline']:.3f}), "
+            f"e_l0={collapse['e_l0']:.2f} (e_hat_l0={collapse['e_hat_l0']:.2f}), "
+            f"RankMe(K)={collapse['K_rankme']:.1f}/{collapse['K_dim']}, "
+            f"RankMe(e)={collapse['e_rankme']:.1f}/{collapse['e_dim']}, "
+            f"attn_ent_norm={collapse['attn_entropy_normalized']:.3f}")
     if probes is not None:
         log(f"[diagnostics] val pose probes (ridge): pusher RMSE={probes['pusher_pos']['rmse_px']:.1f}px "
             f"(R2={probes['pusher_pos']['r2']:.3f}), block RMSE={probes['block_pos']['rmse_px']:.1f}px "
@@ -1114,6 +1420,7 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
                 f"angle MAE={ca['block_angle']['mae_deg']:.1f}deg, slot_overlap={ca['pusher_block_attn_overlap']:.2f}")
 
     return {
+        "grounding_mode": grounding_mode,
         "n_val_episodes": len(val_episodes),
         "val_episode_indices": [int(ep.ep_idx) for ep in val_episodes],
         "max_closed_loop_steps": len(closed_loop["steps"]),

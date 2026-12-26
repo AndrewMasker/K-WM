@@ -26,6 +26,7 @@ from kwm.envs.base import make_env
 from kwm.envs.pusht import PushTEnv
 from kwm.data.pusht import PUSHT_STATS
 from kwm.models.dino_wm.encoder import DinoV2Encoder
+from kwm.models.kwm_patch import KWMPatch
 from kwm.suites.common import denormalize_actions, sample_goal_segments
 
 from .conftest import ROOT, FakeDino
@@ -44,6 +45,18 @@ TINY_KWM_PATCH = ["model.visual_dim=8", "model.n_K=4", "model.d_K=16", "model.in
                 "model.proprio_readout.d_prop=16", "model.proprio_readout.depth=1", "model.proprio_readout.n_heads=2",
                 "model.decoder.d_dec=16", "model.decoder.depth=1", "model.decoder.n_heads=2", "model.decoder.d_pos=8",
                 "model.loss.window_len=5", "model.loss.rollout_steps=2", "model.loss.n_rec_patches=4"]
+# The same for K-WM-Lp: 4 knowledge tokens of width 16, d_target=12, 2 pooling queries, and 16 RDMReg slices.
+TINY_KWM_LP = ["model.visual_dim=8", "model.n_K=4", "model.d_K=16", "model.d_target=12", "model.init_belief_steps=1",
+               "model.perception.d_obs=16", "model.perception.n_glob=2", "model.perception.n_heads=2",
+               "model.perception.d_pos=8", "model.perception.n_proprio=2",
+               "model.predictor.depth=1", "model.predictor.n_heads=2",
+               "model.corrector.depth=1", "model.corrector.n_heads=2",
+               "model.target_encoder.d_obs=16", "model.target_encoder.d_pos=8", "model.target_encoder.n_proprio=2",
+               "model.target_encoder.n_queries=2", "model.target_encoder.d_enc=16", "model.target_encoder.depth=1",
+               "model.target_encoder.n_heads=2", "model.target_encoder.d_proj=24",
+               "model.obs_head.n_queries=2", "model.obs_head.d_head=16", "model.obs_head.depth=1",
+               "model.obs_head.n_heads=2", "model.rdmreg.n_slices=16",
+               "model.loss.window_len=5", "model.loss.rollout_steps=2"]
 # A CEM with 6 candidates, 2 elites and 2 iterations: checks the plumbing, not the plans.
 TINY_CEM = ["planner.num_samples=6", "planner.topk=2", "planner.opt_steps=2"]
 
@@ -767,6 +780,25 @@ def test_belief_eval_is_reproducible_across_viz_plan_and_mode_subsets(fake_pusht
                                  "train.device=cpu", *TINY_KWM_PATCH])
     train(tcfg)
 
+    # P's output layer starts at zero and two steps barely move it, so actions would hardly change K and all
+    # candidate costs would tie to about 1e-6. Rounding, which depends on the batch size (3 goals in plan, 1 in
+    # viz), would then pick the elites. Random output weights in the saved run make the costs clearly different.
+    last = run_dir / "checkpoints" / "last.pt"
+    payload = torch.load(last, weights_only=True)
+    key = "predictor.out_proj.weight"
+    payload["model"][key] = 0.2 * torch.randn(payload["model"][key].shape, generator=torch.Generator().manual_seed(0))
+    torch.save(payload, last)
+
+    costs = []                                                   # every (n,) cost tensor CEM ranks, from all three runs
+    goal_cost = KWMPatch.goal_cost
+
+    def _recording_goal_cost(self, *args, **kwargs):
+        """The real goal_cost, keeping a copy of what it returns."""
+        costs.append(goal_cost(self, *args, **kwargs))
+        return costs[-1]
+
+    monkeypatch.setattr(KWMPatch, "goal_cost", _recording_goal_cost)
+
     shared = [f"run={run_dir}", "planner=belief_cem", "suite.seed=17", "suite.max_replans=2", "device=cpu", *TINY_CEM]
     ovr = ["model.load_encoder=true", "model.decoder.n_plan_patches=16"]
 
@@ -779,6 +811,10 @@ def test_belief_eval_is_reproducible_across_viz_plan_and_mode_subsets(fake_pusht
     # 3. Viz suite on goal 2 in mpc-only mode (no open_loop run before it).
     viz_mpc = evaluate(compose_cfg("eval", [*shared, "suite=viz", "suite.goal_index=2", "suite.modes=[mpc]",
                                             f"results_dir={tmp_path / 'viz_mpc'}"]), overrides=ovr)
+
+    # Precondition: the last elite and the first non-elite (2 of 6 kept, TINY_CEM) are far apart next to float32 rounding.
+    ranked = torch.cat([c.reshape(-1, 6) for c in costs]).sort(dim=1).values
+    assert (ranked[:, 2] - ranked[:, 1]).min().item() > 1e-5, "CEM costs are nearly tied, so rounding picks the elites"
 
     for mode in ("open_loop", "mpc"):
         ep_plan = load_episode(Path(plan_res["episodes_dir"]) / f"goal02_{mode}.npz")
@@ -1256,3 +1292,87 @@ def test_eval_results_include_metadata_timing_and_error_breakdowns(fake_pusht, f
         assert np.isfinite(rv["pos_error_px"]) and np.isfinite(rv["block_angle_error_deg"])
         assert np.isfinite(rv["best_state_dist"]) and rv["best_state_dist"] <= rv["state_dist"] + 1e-6
     assert plan_res["open_loop"]["seconds"] == pytest.approx(loaded["open_loop"]["seconds"])
+
+
+def test_eval_cli_flag_insertion_perf_cpu_bf16_and_fused_resume(tmp_path):
+    """eval._first_override_index keeps Hydra flags first, perf resolves CPU bf16 to fp32, and load_checkpoint aligns fused step tensors."""
+    from kwm.eval import _first_override_index
+    from kwm.perf import configure_precision
+    from kwm.runs import load_checkpoint, save_checkpoint
+
+    # 1. Hydra CLI flags stay ahead of positional overrides when run= injects model=<name>.
+    assert _first_override_index(["--cfg", "job", "run=runs/x"]) == 2
+    assert _first_override_index(["-m", "run=runs/x", "suite.seed=1,2"]) == 1
+    assert _first_override_index(["--config-dir=/tmp", "--resolve", "run=runs/x"]) == 2
+    assert _first_override_index(["run=runs/x", "suite=diagnostics"]) == 0
+
+    # 2. Explicit perf.precision=bf16 on CPU resolves honestly to fp32 with autocast disabled.
+    resolved, amp = configure_precision("bf16", torch.device("cpu"))
+    assert resolved == "fp32" and not amp["enabled"]
+
+    # 3. load_checkpoint applies active fused flag before load_state_dict and keeps step on CPU for unfused AdamW.
+    m1 = torch.nn.Linear(4, 2)
+    opt1 = torch.optim.AdamW(m1.parameters(), lr=1e-3, fused=True)
+    m1(torch.randn(2, 4)).sum().backward()
+    opt1.step()
+    ckpt = save_checkpoint(tmp_path, m1, [opt1], epoch=1, step=1)
+
+    m2 = torch.nn.Linear(4, 2)
+    opt2 = torch.optim.AdamW(m2.parameters(), lr=1e-3, fused=False)
+    load_checkpoint(ckpt, m2, [opt2], map_location="cpu")
+    assert opt2.param_groups[0]["fused"] is False
+    for p in m2.parameters():
+        assert opt2.state[p]["step"].device.type == "cpu"
+    m2(torch.randn(2, 4)).sum().backward()
+    opt2.step()
+
+
+def test_plan_viz_schema_cache_corrupt_env_and_dino_wm_mpc_validation(fake_pusht, fake_dino, tmp_path):
+    """Plan/viz enforce __post_init__, check_cache catches EOFError/IndexError, SerialBatchEnv checks n/T, and dino_wm validates alpha/MPC."""
+    from kwm.data.datasets import PushTTrajectories, read_video
+    from kwm.envs.base import SerialBatchEnv
+    from kwm.eval import evaluate
+    from kwm.models.dino_wm import CEMConfig, DinoWM
+    from kwm.models.dino_wm.planning import plan_mpc
+
+    # 1. PlanSuiteConfig / VizSuiteConfig __post_init__ catches bad media settings at startup.
+    for suite, bad_ovr, match in (
+        ("plan", "suite.scale=0", "scale"),
+        ("plan", "suite.fps=0", "fps"),
+        ("viz", "suite.hold_seconds=-1", "hold_seconds"),
+    ):
+        cfg = compose_cfg("eval", [
+            f"data.root={fake_pusht}", f"suite={suite}", bad_ovr,
+            f"results_dir={tmp_path / 'bad_suite'}", "device=cpu", *TINY_MODEL, *TINY_CEM,
+        ])
+        with pytest.raises(ValueError, match=match):
+            evaluate(cfg)
+
+    # 2. check_cache catches 0-byte (EOFError) and 0-D (IndexError) .npy files as unreadable; read_video([]) is 4D.
+    cache_dir = tmp_path / "corrupt_cache"
+    split_cache = cache_dir / "val"
+    split_cache.mkdir(parents=True)
+    (split_cache / "episode_00000.npy").write_bytes(b"")             # 0-byte -> EOFError
+    np.save(split_cache / "episode_00001.npy", np.array(1.0))        # 0-D -> IndexError on .shape[0]
+    with pytest.raises(FileNotFoundError, match="2 unreadable"):
+        PushTTrajectories(fake_pusht / "val", cache_dir=cache_dir, n_episodes=2)
+    empty_vid = read_video(fake_pusht / "val" / "obses" / "episode_000.mp4", frames=[])
+    assert empty_vid.shape == (0, 0, 0, 3)
+
+    # 3. SerialBatchEnv rejects n < 1 and step() with T = 0.
+    with pytest.raises(ValueError, match="n must be >= 1"):
+        SerialBatchEnv(PushTEnv, 0)
+    benv = SerialBatchEnv(PushTEnv, 1)
+    with pytest.raises(ValueError, match="T=0"):
+        benv.step(np.zeros((1, 0, 2), dtype=np.float32))
+
+    # 4. CEMConfig rejects alpha < 0, and dino_wm plan_mpc validates n_taken_actions / max_replans.
+    with pytest.raises(ValueError, match="alpha"):
+        CEMConfig(alpha=-0.1)
+    dm = DinoWM.from_config({"name": "dino_wm", "load_encoder": False, "visual_dim": 8, "depth": 1, "heads": 2,
+                             "dim_head": 4, "mlp_dim": 16})
+    dummy_obs = {"visual": torch.zeros(1, 1, 196, 8), "proprio": torch.zeros(1, 1, 4)}
+    with pytest.raises(ValueError, match="n_taken_actions"):
+        plan_mpc(dm, None, dummy_obs, dummy_obs, CEMConfig(horizon=5, topk=2, num_samples=4, opt_steps=1), n_taken_actions=0)
+    with pytest.raises(ValueError, match="max_replans"):
+        plan_mpc(dm, None, dummy_obs, dummy_obs, CEMConfig(horizon=5, topk=2, num_samples=4, opt_steps=1), max_replans=0)

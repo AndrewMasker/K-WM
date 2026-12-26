@@ -24,7 +24,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -35,13 +35,16 @@ META_KEYS = frozenset({"time", "epoch", "step"})                # non-metric met
 # Panels with no present metrics are omitted; unknown keys fall through to "Other Metrics".
 PANEL_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Total Loss", ("total_loss",)),
-    ("Visual & Proprio Grounding", ("L_rec_viz", "L_prop", "z_loss", "z_visual_loss", "z_proprio_loss", "decoder_loss")),
+    ("Observation Grounding", ("L_rec_viz", "L_prop", "L_obs", "L_rdmreg", "z_loss", "z_visual_loss", "z_proprio_loss", "decoder_loss")),
     ("Dynamics & Representation", ("L_dyn", "L_rep", "d_dyn", "d_rep")),
-    ("Open-Loop Rollout", ("L_roll_match", "L_roll_rec_viz", "L_roll_prop")),
+    ("Open-Loop Rollout", ("L_roll_match", "L_roll_rec_viz", "L_roll_prop", "L_roll_obs")),
     ("Correction & Variance", ("delta_K_norm", "L_var")),
+    ("Target Sparsity", ("e_l0", "e_hat_l0")),
     ("Gradient Norm", ("grad_norm",)),
     ("Learning Rate", ("lr",)),
 )
+NO_LOGY_PANELS = frozenset({"Learning Rate", "Target Sparsity"})  # panels whose scales are not suited to --logy
+NO_LOGY_METRICS = frozenset({"lr", "e_l0", "e_hat_l0"})           # individual multi-run metrics excluded from --logy
 
 
 @dataclass
@@ -86,8 +89,7 @@ def load_metrics(path: str | Path, label: str | None = None, x_axis: str = "step
     if not metrics_file.exists():
         raise FileNotFoundError(f"metrics file not found at {metrics_file}")
 
-    raw_train: dict[str, list[tuple[float, float, float | None]]] = {}
-    raw_val: dict[str, list[tuple[float, float]]] = {}
+    records: list[dict[str, Any]] = []
     with open(metrics_file) as f:
         for line_no, raw in enumerate(f, start=1):
             raw = raw.strip()
@@ -99,18 +101,46 @@ def load_metrics(path: str | Path, label: str | None = None, x_axis: str = "step
                 raise ValueError(f"{metrics_file}:{line_no}: invalid JSON ({exc})") from exc
             if x_axis not in rec:
                 raise ValueError(f"{metrics_file}:{line_no}: missing x_axis field {x_axis!r}")
+            records.append(rec)
+
+    # For --x-axis epoch, multiple mid-epoch log flushes share one integer epoch. Turn them into
+    # monotonic fractional epochs using step progress within each epoch so curves never zigzag,
+    # while epoch-end and single-record-per-epoch logs still land on exact integers (1.0, 2.0, ...).
+    epoch_bounds: dict[int, tuple[float, float]] = {}
+    if x_axis == "epoch" and records and all(isinstance(r.get("step"), (int, float)) for r in records):
+        max_step_by_epoch: dict[int, float] = {}
+        for r in records:
+            ep = int(r["epoch"])
+            st = float(r["step"])
+            if ep not in max_step_by_epoch or st > max_step_by_epoch[ep]:
+                max_step_by_epoch[ep] = st
+        prev_max = 0.0
+        for ep in sorted(max_step_by_epoch):
+            hi = max_step_by_epoch[ep]
+            epoch_bounds[ep] = (prev_max, hi)
+            prev_max = hi
+
+    raw_train: dict[str, list[tuple[float, float, float | None]]] = {}
+    raw_val: dict[str, list[tuple[float, float]]] = {}
+    for rec in records:
+        if x_axis == "epoch" and epoch_bounds:
+            ep = int(rec["epoch"])
+            lo, hi = epoch_bounds[ep]
+            span = hi - lo
+            x = float(ep) if span <= 0.0 else (ep - 1.0) + (float(rec["step"]) - lo) / span
+        else:
             x = float(rec[x_axis])
-            for k, v in rec.items():
-                if k in META_KEYS or not isinstance(v, (int, float)):
-                    continue
-                if k.startswith("val_"):                        # epoch-end validation scalar
-                    raw_val.setdefault(k.removeprefix("val_"), []).append((x, float(v)))
-                elif k.endswith("_std"):                        # paired with its base train metric below
-                    continue
-                else:
-                    std_val = rec.get(f"{k}_std")
-                    std_f = float(std_val) if isinstance(std_val, (int, float)) else None
-                    raw_train.setdefault(k, []).append((x, float(v), std_f))
+        for k, v in rec.items():
+            if k in META_KEYS or not isinstance(v, (int, float)):
+                continue
+            if k.startswith("val_"):                            # validation scalar
+                raw_val.setdefault(k.removeprefix("val_"), []).append((x, float(v)))
+            elif k.endswith("_std"):                            # paired with its base train metric below
+                continue
+            else:
+                std_val = rec.get(f"{k}_std")
+                std_f = float(std_val) if isinstance(std_val, (int, float)) else None
+                raw_train.setdefault(k, []).append((x, float(v), std_f))
 
     if not raw_train and not raw_val:
         raise ValueError(f"{metrics_file}: no metric records found")
@@ -146,30 +176,31 @@ def _ordered_panels(runs: Sequence[RunMetrics]) -> list[tuple[str, list[str]]]:
         known.update(keys)
         if kept:
             panels.append((title, kept))
-    extras = sorted(present - known)                            # future metrics (e.g. kwm_lp) never get dropped
+    extras = sorted(present - known)                            # any additional model metrics never get dropped
     if extras:
         panels.append(("Other Metrics", extras))
     return panels
 
 
+def _can_logy(values: Sequence[np.ndarray]) -> bool:
+    """True when at least one series is plotted and every plotted mean value is strictly positive."""
+    non_empty = [v for v in values if v.size > 0]
+    return bool(non_empty) and all(np.all(v > 0) for v in non_empty)
+
+
 def _plot_series(ax, series: Series, *, color, label: str, linestyle: str = "-",
-                 marker: str | None = None, show_std: bool = True, logy: bool = False) -> None:
+                 marker: str | None = None, show_std: bool = True, logy_floor: float | None = None) -> None:
     """Draw one curve plus an optional translucent ``mean +/- std`` band on ``ax``."""
-    ax.plot(series.x, series.mean, color=color, linestyle=linestyle, marker=marker,
-            markersize=3.5 if marker else None, linewidth=1.6, label=label)
+    eff_marker = "o" if (marker is None and series.x.size == 1) else marker  # keep 1-point runs visible
+    ax.plot(series.x, series.mean, color=color, linestyle=linestyle, marker=eff_marker,
+            markersize=3.5 if eff_marker else None, linewidth=1.6, label=label)
     if show_std and series.std is not None and np.any(series.std > 0):
         lo = series.mean - series.std
         hi = series.mean + series.std
-        if logy:                                                # keep shaded bands valid on positive log axes
-            lo = np.maximum(lo, 1e-12)
-            hi = np.maximum(hi, 1e-12)
+        if logy_floor is not None:                              # clamp only on log-scaled panels without crushing y-axis
+            lo = np.maximum(lo, logy_floor)
+            hi = np.maximum(hi, logy_floor)
         ax.fill_between(series.x, lo, hi, color=color, alpha=0.18, linewidth=0)
-
-
-def _apply_logy(ax, values: Sequence[np.ndarray]) -> None:
-    """Enable log y-scale when every plotted value on ``ax`` is strictly positive."""
-    if values and all(np.all(v > 0) for v in values if v.size > 0):
-        ax.set_yscale("log")
 
 
 def plot_runs(runs: Sequence[str | Path], out: str | Path | None = None, *,
@@ -198,6 +229,7 @@ def plot_runs(runs: Sequence[str | Path], out: str | Path | None = None, *,
     import matplotlib                                           # imported lazily so non-plotting code stays light
     matplotlib.use("Agg")                                       # headless backend for servers and CI
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
     cmap = plt.get_cmap("tab10")
     x_label = "Optimizer Step" if x_axis == "step" else "Epoch"
@@ -211,18 +243,20 @@ def plot_runs(runs: Sequence[str | Path], out: str | Path | None = None, *,
         fig, axes = plt.subplots(n_rows, n_cols, figsize=(6.5 * n_cols, 3.6 * n_rows), squeeze=False)
         for idx, (title, keys) in enumerate(panels):
             ax = axes[idx // n_cols, idx % n_cols]
-            plotted_y: list[np.ndarray] = []
+            plotted_y = [
+                s.mean for k in keys for s in (run.train.get(k), run.val.get(k)) if s is not None
+            ]
+            use_logy = logy and title not in NO_LOGY_PANELS and _can_logy(plotted_y)
+            logy_floor = (0.5 * min(float(v.min()) for v in plotted_y if v.size > 0)) if use_logy else None
             for ci, k in enumerate(keys):
                 color = cmap(ci % 10)
                 if k in run.train:
-                    _plot_series(ax, run.train[k], color=color, label=k, show_std=show_std, logy=logy)
-                    plotted_y.append(run.train[k].mean)
+                    _plot_series(ax, run.train[k], color=color, label=k, show_std=show_std, logy_floor=logy_floor)
                 if k in run.val:
                     _plot_series(ax, run.val[k], color=color, label=f"{k} (val)",
-                                 linestyle="--", marker="o", show_std=False, logy=logy)
-                    plotted_y.append(run.val[k].mean)
-            if logy and title != "Learning Rate":
-                _apply_logy(ax, plotted_y)
+                                 linestyle="--", marker="o", show_std=False, logy_floor=logy_floor)
+            if use_logy:
+                ax.set_yscale("log")
             ax.set_title(title)
             ax.set_xlabel(x_label)
             ax.grid(True, alpha=0.3)
@@ -230,6 +264,7 @@ def plot_runs(runs: Sequence[str | Path], out: str | Path | None = None, *,
         for idx in range(n_panels, n_rows * n_cols):            # hide unused grid cells
             axes[idx // n_cols, idx % n_cols].set_visible(False)
         fig.suptitle(f"Training Curves — {run.label}", fontsize=12)
+        fig.tight_layout(rect=(0, 0, 1, 0.96))
     else:
         # Multiple runs: one subplot per metric so each color maps 1-to-1 to a run.
         metrics = [k for _, keys in panels for k in keys]
@@ -239,28 +274,31 @@ def plot_runs(runs: Sequence[str | Path], out: str | Path | None = None, *,
         fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.2 * n_cols, 3.3 * n_rows), squeeze=False)
         for idx, k in enumerate(metrics):
             ax = axes[idx // n_cols, idx % n_cols]
-            plotted_y = []
+            plotted_y = [
+                s.mean for run in parsed for s in (run.train.get(k), run.val.get(k)) if s is not None
+            ]
+            use_logy = logy and k not in NO_LOGY_METRICS and _can_logy(plotted_y)
+            logy_floor = (0.5 * min(float(v.min()) for v in plotted_y if v.size > 0)) if use_logy else None
             for ri, run in enumerate(parsed):
                 color = cmap(ri % 10)
                 if k in run.train:
-                    _plot_series(ax, run.train[k], color=color, label=run.label, show_std=show_std, logy=logy)
-                    plotted_y.append(run.train[k].mean)
+                    _plot_series(ax, run.train[k], color=color, label=run.label, show_std=show_std, logy_floor=logy_floor)
                 if k in run.val:
                     _plot_series(ax, run.val[k], color=color, label=f"{run.label} (val)",
-                                 linestyle="--", marker="o", show_std=False, logy=logy)
-                    plotted_y.append(run.val[k].mean)
-            if logy and k != "lr":
-                _apply_logy(ax, plotted_y)
+                                 linestyle="--", marker="o", show_std=False, logy_floor=logy_floor)
+            if use_logy:
+                ax.set_yscale("log")
             ax.set_title(k)
             ax.set_xlabel(x_label)
             ax.grid(True, alpha=0.3)
-            if idx == 0:                                        # single legend on first panel keeps multi-run grids clean
-                ax.legend(fontsize=7.5, loc="best")
         for idx in range(n_metrics, n_rows * n_cols):
             axes[idx // n_cols, idx % n_cols].set_visible(False)
+        # Figure-level legend lists every run regardless of whether it logged metrics[0].
+        handles = [Line2D([0], [0], color=cmap(ri % 10), linewidth=2.0, label=run.label) for ri, run in enumerate(parsed)]
+        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.955),
+                   ncol=min(len(handles), 5), fontsize=8.5, frameon=False)
         fig.suptitle("Training Comparison (solid = train, dashed = val)", fontsize=12)
-
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
+        fig.tight_layout(rect=(0, 0, 1, 0.92))
 
     if out is not None:
         out_path = Path(out)

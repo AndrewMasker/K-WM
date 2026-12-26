@@ -254,6 +254,42 @@ def test_rankme_and_ridge_math_sanity():
     assert np.all(np.abs(m_dead.predict(X_val_shift)) < 50.0)
 
 
+@pytest.mark.parametrize(("prior", "rectify", "mu"), [
+    ("laplace", True, 0.0), ("laplace", True, -0.7), ("laplace", True, 0.5),
+    ("gaussian", True, 0.0), ("gaussian", True, -0.5),
+    ("laplace", False, 0.0), ("gaussian", False, 0.0),
+])
+def test_lp_target_density_and_histogram_share_one_scale(prior, rectify, mu):
+    """The prior curve integrates to its l0, and the histogram of draws from that prior lands on the curve."""
+    from kwm.models.kwm_lp import RDMRegConfig, sample_rdmreg_target
+    from kwm.suites.diagnostics import _active_density, _lp_target_pdf_and_l0
+
+    cfg = RDMRegConfig(prior=prior, rectify=rectify, mu=mu)
+    xs = np.linspace(0.0 if rectify else -30.0, 30.0, 60_001)
+    pdf, l0, _ = _lp_target_pdf_and_l0(cfg, xs)
+    area = np.sum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(xs))          # trapezoid rule
+    assert area == pytest.approx(l0, abs=1e-3)                       # area = active fraction (1 for a dense prior)
+    if not rectify:                                                  # the dense figure uses matplotlib's own density=True
+        return
+
+    e = sample_rdmreg_target((400_000,), prior=prior, rectify=True, mu=mu,
+                             generator=torch.Generator().manual_seed(0)).numpy()
+    assert (e > 0).mean() == pytest.approx(l0, abs=5e-3)
+    edges, density = _active_density(e, hi=float(e.max()))
+    assert (density * np.diff(edges)).sum() == pytest.approx((e > 0).mean(), abs=1e-6)  # bars' area = active fraction
+    edges, density = _active_density(e, hi=3.0)                      # narrow bins, so a bin's mean density is near its center's
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    assert np.allclose(density, _lp_target_pdf_and_l0(cfg, centers)[0], atol=0.02)
+
+
+def test_active_density_handles_all_zero_embeddings():
+    """A fully collapsed embedding has no active coordinates: zero density everywhere, no division by zero."""
+    from kwm.suites.diagnostics import _active_density
+
+    edges, density = _active_density(np.zeros(100), hi=1.0)
+    assert len(edges) == 41 and np.array_equal(density, np.zeros(40))
+
+
 def test_pose_probes_are_permutation_invariant_over_K_tokens():
     """Pooled K probe features and fitted pose probes are strictly invariant to per-sample K slot permutations."""
     from types import SimpleNamespace
@@ -378,11 +414,13 @@ def test_cross_attn_pose_probe_slot_specialization_permutation_invariance_and_he
         {1: [(K_va_perm[i], S_va[i]) for i in range(12)]},
         n_heads=4, steps=200, seed=0, device=torch.device("cpu"),
     )
-    assert attn_perm["pusher_pos"]["rmse_px"] == pytest.approx(attn_res["pusher_pos"]["rmse_px"], abs=1e-4)
-    assert attn_perm["block_pos"]["rmse_px"] == pytest.approx(attn_res["block_pos"]["rmse_px"], abs=1e-4)
-    assert attn_perm["pusher_block_attn_overlap"] == pytest.approx(attn_res["pusher_block_attn_overlap"], abs=1e-4)
-    assert np.allclose(scat_perm["pusher_pred"], attn_scat["pusher_pred"], atol=1e-3)
-    assert ol_perm["attn_probe_pusher_rmse_px"] == pytest.approx(ol_attn["attn_probe_pusher_rmse_px"], abs=1e-4)
+    # Permuting changes the order of float32 sums, and 200 optimizer steps amplify that differently on each CPU, so allow
+    # 0.01 px (a real slot dependence would cost many pixels).
+    assert attn_perm["pusher_pos"]["rmse_px"] == pytest.approx(attn_res["pusher_pos"]["rmse_px"], abs=1e-2)
+    assert attn_perm["block_pos"]["rmse_px"] == pytest.approx(attn_res["block_pos"]["rmse_px"], abs=1e-2)
+    assert attn_perm["pusher_block_attn_overlap"] == pytest.approx(attn_res["pusher_block_attn_overlap"], abs=1e-3)
+    assert np.allclose(scat_perm["pusher_pred"], attn_scat["pusher_pred"], atol=5e-2)
+    assert ol_perm["attn_probe_pusher_rmse_px"] == pytest.approx(ol_attn["attn_probe_pusher_rmse_px"], abs=1e-2)
 
     # Outer inference_mode + bf16 autocast (as in kwm/eval.py) must be disabled inside probe fitting and predict().
     with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
@@ -505,3 +543,81 @@ def test_diagnostics_suite_rejects_dino_wm_and_bad_settings(fake_pusht, fake_din
         ])
         with pytest.raises(ValueError, match=match):
             evaluate(bad_cfg)
+
+
+def test_lp_target_pos_frac_and_std_and_dim_reporting():
+    """Dense priors report exact P(X > 0) (0.50 at mu=0), explicit scale reports its true std, and K_dim/e_dim use feature width."""
+    from types import SimpleNamespace
+
+    from kwm.models.kwm_lp import RDMRegConfig
+    from kwm.suites.diagnostics import _compute_collapse_metrics, _lp_target_pos_frac_and_std
+
+    pos_dense, std_dense = _lp_target_pos_frac_and_std(RDMRegConfig(prior="gaussian", rectify=False, mu=0.0))
+    assert pos_dense == pytest.approx(0.5, abs=1e-6) and std_dense == pytest.approx(1.0, abs=1e-6)
+
+    pos_exp, std_exp = _lp_target_pos_frac_and_std(RDMRegConfig(prior="gaussian", rectify=False, mu=0.0, scale=2.5))
+    assert pos_exp == pytest.approx(0.5, abs=1e-6) and std_exp == pytest.approx(2.5, abs=1e-6)
+
+    # Fewer frames than d_target / fewer rows than d_K: K_dim and e_dim still report actual widths, not min(N, d).
+    ep = SimpleNamespace(
+        K_closed=torch.randn(3, 2, 16),                                    # 6 rows < d_K=16
+        z_obs=np.random.randn(2, 2, 16).astype(np.float32),
+        z_glob=None,
+        n_kv=5,
+        attn_ent=np.ones((2, 2), dtype=np.float64),
+        attn_ent_k=np.ones((2, 2), dtype=np.float64),
+        attn_ent_glob=None,
+        tgt_e=torch.randn(3, 32),                                          # 3 rows < d_target=32
+        pred_e_hat=np.random.randn(2, 32).astype(np.float32),
+        L_obs=np.array([0.5, 0.4], dtype=np.float64),
+    )
+    summary, _ = _compute_collapse_metrics([ep], mean_baseline=1.0, grounding_mode="lp")
+    assert summary["K_dim"] == 16 and summary["e_dim"] == 32
+    assert summary["e_rankme_ratio"] == pytest.approx(summary["e_rankme"] / 32.0, abs=1e-9)
+
+
+def test_plot_fractional_epochs_logy_bands_single_point_and_heterogeneous_legend(tmp_path, monkeypatch):
+    """kwm.plot maps multi-flush epochs monotonically, avoids 1e-12 logy crush, marks 1-point runs, and legends all runs."""
+    import matplotlib.pyplot as plt
+
+    from kwm.plot import load_metrics, plot_runs
+
+    # 1. Multi-flush epochs become strictly monotonic fractional epochs aligned with mid-epoch val.
+    run_a = tmp_path / "run_a"
+    run_a.mkdir()
+    (run_a / "metrics.jsonl").write_text("\n".join([
+        json.dumps({"epoch": 1, "step": 50, "total_loss": 0.05, "total_loss_std": 0.08, "e_l0": 0.4, "e_l0_std": 0.5}),
+        json.dumps({"epoch": 1, "step": 50, "val_total_loss": 0.06}),
+        json.dumps({"epoch": 1, "step": 100, "total_loss": 0.04, "total_loss_std": 0.01, "e_l0": 0.5, "e_l0_std": 0.05}),
+        json.dumps({"epoch": 2, "step": 150, "total_loss": 0.03, "total_loss_std": 0.01, "e_l0": 0.5, "e_l0_std": 0.05}),
+        json.dumps({"epoch": 2, "step": 200, "total_loss": 0.02, "total_loss_std": 0.005, "e_l0": 0.5, "e_l0_std": 0.02}),
+    ]) + "\n")
+    m_ep = load_metrics(run_a, x_axis="epoch")
+    assert list(m_ep.train["total_loss"].x) == pytest.approx([0.5, 1.0, 1.5, 2.0])
+    assert list(m_ep.val["total_loss"].x) == pytest.approx([0.5])
+
+    # 2. --logy clamps log panels near min_pos * 0.5 (never 1e-12) and leaves NO_LOGY panels unclamped.
+    captured_figs = []
+    real_savefig = plt.Figure.savefig
+
+    def _capture(self, *args, **kwargs):
+        captured_figs.append((
+            [(ax.get_title(), ax.get_yscale(), ax.get_ylim()) for ax in self.axes if ax.get_visible()],
+            [t.get_text() for leg in self.legends for t in leg.get_texts()],
+        ))
+        return real_savefig(self, *args, **kwargs)
+
+    monkeypatch.setattr(plt.Figure, "savefig", _capture)
+    plot_runs([run_a], out=tmp_path / "single.png", logy=True)
+    panels_info, _ = captured_figs[-1]
+    by_title = {t: (sc, yl) for t, sc, yl in panels_info}
+    assert by_title["Total Loss"][0] == "log" and by_title["Total Loss"][1][0] > 1e-3  # not crushed to ~1e-13
+    assert by_title["Target Sparsity"][0] == "linear" and by_title["Target Sparsity"][1][0] < 0.0  # unclamped negative std band
+
+    # 3. Single-point run + heterogeneous multi-run comparison (run_b has no total_loss) puts both runs in legend.
+    run_b = tmp_path / "run_b"
+    run_b.mkdir()
+    (run_b / "metrics.jsonl").write_text(json.dumps({"epoch": 1, "step": 1, "L_obs": 0.5}) + "\n")
+    plot_runs([run_a, run_b], labels=["A", "B"], out=tmp_path / "multi.png")
+    _, fig_legend_texts = captured_figs[-1]
+    assert fig_legend_texts == ["A", "B"]

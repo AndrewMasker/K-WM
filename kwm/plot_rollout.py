@@ -110,12 +110,17 @@ def check_compatible_protocols(runs: Sequence[RolloutRun]) -> dict[str, Any]:
     for key in COMPATIBLE_PROTOCOL_KEYS:
         if key not in ref.protocol:
             raise ValueError(f"run {ref.label!r} is missing protocol field {key!r}")
+    ref_horizons = ref.rollout.get("horizons")
     for other in runs[1:]:
         diffs: list[str] = []
         for key in COMPATIBLE_PROTOCOL_KEYS:
-            a, b = ref.protocol.get(key), other.protocol.get(key)
+            if key not in other.protocol:
+                raise ValueError(f"run {other.label!r} is missing protocol field {key!r}")
+            a, b = ref.protocol[key], other.protocol[key]
             if a != b:
                 diffs.append(f"{key}: {a!r} vs {b!r}")
+        if other.rollout.get("horizons") != ref_horizons:
+            diffs.append(f"horizons: {ref_horizons!r} vs {other.rollout.get('horizons')!r}")
         if diffs:
             detail = "; ".join(diffs)
             raise ValueError(

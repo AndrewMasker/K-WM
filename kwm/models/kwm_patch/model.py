@@ -269,17 +269,17 @@ class KWMPatch(KWMBase):
 
         # Stage 1 observation grounding: D_vis and D_prop decode every corrected state, K_0 included.
         pred_viz , tgt_viz = self.decode_random_patches(K=r.K_closed , visual=r.obs["visual"])
-        L_rec_viz = F.mse_loss(pred_viz , tgt_viz)
-        L_prop = F.mse_loss(self.read_proprio(r.K_closed) , r.obs["proprio"])
+        L_rec_viz = F.mse_loss(pred_viz.float() , tgt_viz.float())
+        L_prop = F.mse_loss(self.read_proprio(r.K_closed).float() , r.obs["proprio"].float())
 
         # Stage 2 observation grounding: D_vis and D_prop decode open-loop imagined states against real frames.
         if r.K_open is not None:
             pred_roll_viz , tgt_roll_viz = self.decode_random_patches(K=r.K_open , visual=r.obs_open["visual"])
-            L_roll_rec_viz = F.mse_loss(pred_roll_viz , tgt_roll_viz)
-            L_roll_prop = F.mse_loss(self.read_proprio(r.K_open) , r.obs_open["proprio"])
+            L_roll_rec_viz = F.mse_loss(pred_roll_viz.float() , tgt_roll_viz.float())
+            L_roll_prop = F.mse_loss(self.read_proprio(r.K_open).float() , r.obs_open["proprio"].float())
         else:                                                        # rollout_steps == 0: Stage 2 disabled
-            L_roll_rec_viz = r.K_closed.new_zeros(())
-            L_roll_prop = r.K_closed.new_zeros(())
+            L_roll_rec_viz = r.K_closed.new_zeros(() , dtype=torch.float32)
+            L_roll_prop = r.K_closed.new_zeros(() , dtype=torch.float32)
 
         w = self.cfg.loss
         total_loss = (

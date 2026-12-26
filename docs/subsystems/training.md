@@ -21,23 +21,23 @@ $$
 
 Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance before the `tau` floor), and `delta_K_norm` (mean per-token size of **C**'s pre-norm correction).
 
-### Observation grounding terms (`kwm_patch` vs. planned `kwm_lp`)
+### Observation grounding terms (`kwm_patch` vs. `kwm_lp`)
 
 - **Frozen-target grounding via multimodal decoder D (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig` with `Decoder` and `ProprioReadout`):**
   - `L_rec_viz` (`loss.l_rec_viz`): MSE between the visual head **D**\_vis(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state.
   - `L_roll_rec_viz` (`loss.l_roll_rec_viz`): the same on `K_open` against `obs_open["visual"]` (0 when `rollout_steps == 0`).
   - `L_prop` (`loss.l_prop`) & `L_roll_prop` (`loss.l_roll_prop`): MSE between the proprioception head **D**\_prop(`K_closed`) / **D**\_prop(`K_open`) (`ProprioReadout`) and measured `obs["proprio"]` / `obs_open["proprio"]`.
-- **Learned-target $L_p$ grounding (`kwm_lp`, planned next; see [lp_grounding.md](lp_grounding.md)):**
+- **Learned-target $L_p$ grounding (`kwm_lp`, implemented in `KWMLp.loss` / `LpLossConfig` with `TargetEncoder` and `ObsHead`; see [lp_grounding.md](lp_grounding.md)):**
   - Drops the multimodal decoder **D** (both **D**\_vis and **D**\_prop).
-  - `L_obs`: prediction distance between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs[:, 1:]`), where **E** consumes all modalities of **O** (both `obs["visual"]` and `obs["proprio"]`).
-  - `L_roll_obs`: prediction distance between **H**(`K_open`) and matching **e** at each open-loop step.
-  - `L_rdmreg`: RDMReg (sliced 2-Wasserstein matching to Rectified Laplace) per timestep across the batch on stateless **e**.
+  - `L_obs` (`loss.l_obs`): elementwise MSE (`KWMLp.target_dist`) between **H**(`K_hat_closed`) and stateless **e** = **E**(`obs[:, 1:]`), where **E** consumes all modalities of **O** (both `obs["visual"]` and `obs["proprio"]`).
+  - `L_roll_obs` (`loss.l_roll_obs`): elementwise MSE between **H**(`K_open`) and live matching `e[:, target_index - 1]` at each open-loop step (0 when `rollout_steps == 0`).
+  - `L_rdmreg` (`loss.l_rdmreg`): RDMReg (unit-variance sliced 2-Wasserstein matching) per timestep across the batch on stateless **e** (0 when `B < 2`). Logged alongside active-coordinate fractions `e_l0` and `e_hat_l0`.
 
 ## Two-stage loop
 
 1. **Stage 1 (closed loop):** Encode the window, initialize **K**₀ via `init_belief_steps` applications of **C** on **O**₀, then alternate **P** and **C** for `T - 1` steps to produce `K_closed`, `K_hat_closed`, `z_obs`, and `delta_K`. Compute `L_dyn`, `L_rep`, and `L_var`.
 2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, detach `K_closed[:, start_index]`, roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match`.
-3. **Observation grounding:** Subclass computes its grounding terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached)—e.g. `L_rec_viz`, `L_prop`, `L_roll_rec_viz`, and `L_roll_prop` in `KWMPatch.loss`.
+3. **Observation grounding:** Subclass computes its grounding terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached)—`L_rec_viz`, `L_prop`, `L_roll_rec_viz`, and `L_roll_prop` in `KWMPatch.loss`, or `L_obs`, `L_roll_obs`, and `L_rdmreg` in `KWMLp.loss`.
 
 ## Optimization
 
@@ -47,6 +47,7 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 
 ```bash
 uv run python -m kwm.train experiment=kwm_patch_pusht
+uv run python -m kwm.train experiment=kwm_lp_pusht
 uv run tensorboard --logdir runs/                          # live curves from <run_dir>/tb/
 uv run python -m kwm.plot runs/kwm_patch_pusht/<time>      # static PNG with mean +/- std bands
 ```

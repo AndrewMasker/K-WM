@@ -405,7 +405,7 @@ class KWMBase(nn.Module):
             K_roll = None
             target_index = None
             obs_roll = None
-            L_roll_match = Ks.new_zeros(())
+            L_roll_match = Ks.new_zeros(() , dtype=torch.float32)
 
         core_loss = (
             w.l_dyn        * L_dyn        +
@@ -420,9 +420,9 @@ class KWMBase(nn.Module):
             "L_var"        : L_var ,
             "L_roll_match" : L_roll_match ,
             # Diagnostics, logged only:
-            "d_dyn"        : d_dyn.detach().mean() ,                  # K_hat-to-K distance before the tau floor
-            "d_rep"        : d_rep.detach().mean() ,                  # the same distance (equal in value to d_dyn)
-            "delta_K_norm" : delta_Ks.detach().norm(dim=-1).mean() ,  # mean size of C's correction per token
+            "d_dyn"        : d_dyn.detach().mean() ,                          # K_hat-to-K distance before the tau floor
+            "d_rep"        : d_rep.detach().mean() ,                          # the same distance (equal in value to d_dyn)
+            "delta_K_norm" : delta_Ks.detach().float().norm(dim=-1).mean() ,  # mean size of C's correction per token
         }
 
         rollout = FilterRollout(
@@ -443,9 +443,9 @@ class KWMBase(nn.Module):
         Averaged over the feature axis too (not summed), so the scale does not
         grow with d_K: about O(1) under rmsnorm and layernorm. Token i of one
         state is paired with token i of the other, which holds because P and C
-        update tokens in place.
+        update tokens in place. Computed in float32 even for bf16 inputs.
         """
-        return (a - b).pow(2).mean(dim=(-2 , -1))
+        return (a.float() - b.float()).pow(2).mean(dim=(-2 , -1))
 
     def var_floor(self , x: torch.Tensor) -> torch.Tensor:
         """Hinge on the across-batch standard deviation: x (B, ...) -> a scalar.
@@ -457,9 +457,12 @@ class KWMBase(nn.Module):
         most. Returns 0 when ``B < 2`` (e.g. a trailing size-1 validation
         batch) instead of NaN. The scaled ``1e-4`` variance floor keeps the
         sqrt's gradient finite at zero variance without distorting small norms.
+        Computed in float32: under bf16 autocast ``z_obs`` arrives in bf16, whose
+        rounding is large next to a small shortfall ``gamma - std``.
         """
         if x.shape[0] < 2:                                           # variance across the batch is undefined for B < 2
-            return x.new_zeros(())
+            return x.new_zeros(() , dtype=torch.float32)
+        x = x.float()                                                # z_obs is bf16 under autocast
         scale = K_coord_scale(self.cfg.K_norm , self.cfg.d_K)        # 1 for rmsnorm/layernorm, 1 / sqrt(d_K) for sphericalnorm
         gamma = K_var_gamma(self.cfg.loss.gamma_var , self.cfg.K_norm , self.cfg.d_K)
         std = (x.var(dim=0) + 1e-4 * (scale * scale)).sqrt()         # (...) std over the batch, per position

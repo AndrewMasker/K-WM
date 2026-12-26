@@ -8,9 +8,9 @@ One doc per subsystem of the K world model. The [method overview](../method_over
 | [prediction_model.md](prediction_model.md) | **P** | Predicts **K̂**ₜ₊₁ from **K**ₜ and an action chunk (`kwm_core/predictor.py`); what planning searches over |
 | [correction_model.md](correction_model.md) | **C** | Writes a priced residual correction into **K̂**ₜ₊₁ from the observation (`kwm_core/corrector.py`) |
 | [perception.md](perception.md) | Encoders and **R** | Frozen encoder gives **O**; `PerceptionReadout` (**R**) turns **O** into per-token and global perception tokens |
-| [decoder.md](decoder.md) | **D** and $L_p$ heads | Multimodal observation decoder **D** (**D**\_vis in `kwm_patch/decoder.py` + **D**\_prop in `kwm_patch/proprio.py`) and planned $L_p$ grounding (**E**, **H**) |
-| [lp_grounding.md](lp_grounding.md) | $L_p$ / RDMReg (`kwm_lp`) | How $L_p$ maximum-entropy priors, Rectified Laplace targets, Cramér-Wold slicing, 1D 2-Wasserstein RDMReg, and stateless multimodal **E** work |
-| [training.md](training.md) | Losses and loop | Shared filter objective (`KWMBase._run_filter_losses`), observation grounding losses (`kwm_patch` vs. planned `kwm_lp`), and training loop |
+| [decoder.md](decoder.md) | **D** and $L_p$ heads | Multimodal observation decoder **D** (**D**\_vis in `kwm_patch/decoder.py` + **D**\_prop in `kwm_patch/proprio.py`) and $L_p$ grounding (**E** in `kwm_lp/target_encoder.py`, **H** in `kwm_lp/obs_head.py`) |
+| [lp_grounding.md](lp_grounding.md) | $L_p$ / RDMReg (`kwm_lp`) | How $L_p$ maximum-entropy priors, Rectified Laplace targets, Cramér-Wold slicing, unit-variance 1D 2-Wasserstein RDMReg, and stateless multimodal **E** work (`kwm/models/kwm_lp/`) |
+| [training.md](training.md) | Losses and loop | Shared filter objective (`KWMBase._run_filter_losses`), observation grounding losses (`kwm_patch` vs. `kwm_lp`), and training loop |
 | [planning.md](planning.md) | Planner | CEM over action chunks, run as receding-horizon MPC |
 | [diagnostics.md](diagnostics.md) | Diagnostics | Rollout error against horizon, collapse signals, correction health, and pose probes |
 | [dino_wm_baseline.md](dino_wm_baseline.md) | DINO-WM baseline | The port of DINO-WM behind the same interface: its state, predictor, loss, planner and released checkpoint |
@@ -34,6 +34,6 @@ In imagination (planning and open-loop rollouts), **P** runs alone without **O**
 ## Shared conventions
 
 - **Shapes** are written per batch element. B is batch size and T is the training window length.
-- **Numbers** (sizes, loss weights, planner settings) live in code configs once implemented: DINO-WM's in `kwm/models/dino_wm/config.py`, K-WM's shared filter in `kwm/models/kwm_core/config.py`, and K-WM-Patch's in `kwm/models/kwm_patch/config.py`. Unimplemented design numbers stay in [../method_overview.md](../method_overview.md) (or [../stochastic_extension.md](../stochastic_extension.md)).
+- **Numbers** (sizes, loss weights, planner settings) live in code configs once implemented: DINO-WM's in `kwm/models/dino_wm/config.py`, K-WM's shared filter in `kwm/models/kwm_core/config.py`, K-WM-Patch's in `kwm/models/kwm_patch/config.py`, and K-WM-Lp's in `kwm/models/kwm_lp/config.py`. Unimplemented design numbers stay in [../method_overview.md](../method_overview.md) (or [../stochastic_extension.md](../stochastic_extension.md)).
 - **Stop-gradient** is written sg(·).
 - **Open questions** at the end of each doc are local to that subsystem. Cross-cutting ones stay in the overview.
