@@ -17,6 +17,7 @@ from .config import (
     KWMCoreConfig,
     PerceptionConfig,
     PredictorConfig,
+    ProprioReadoutConfig,
 )
 
 if TYPE_CHECKING:
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from .norms import K_NORMS, K_coord_scale, K_dist_tau, K_noise_sigma, K_var_gamma, SphericalNorm, make_K_norm
     from .perception import PerceptionReadout
     from .predictor import Predictor
+    from .proprio import ProprioReadout
 
 _LAZY_EXPORTS: dict[str, str] = {
     "FilterRollout": ".base",
@@ -53,6 +55,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "make_K_norm": ".norms",
     "PerceptionReadout": ".perception",
     "Predictor": ".predictor",
+    "ProprioReadout": ".proprio",
 }
 
 __all__ = [
@@ -75,6 +78,8 @@ __all__ = [
     "PerceptionReadout",
     "Predictor",
     "PredictorConfig",
+    "ProprioReadout",
+    "ProprioReadoutConfig",
     "SphericalNorm",
     "Transformer",
     "TransformerBlock",

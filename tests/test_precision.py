@@ -58,6 +58,7 @@ def _rdmreg(**kwargs):
 
 LOSS_TERMS = {                                              # every hand-written loss term, as a function of one (32, 6, 16) tensor
     "rdmreg_laplace": _rdmreg(prior="laplace"),
+    "rdmreg_laplace_slice_only": _rdmreg(prior="laplace", axis_weight=0.0),
     "rdmreg_dense_gaussian": _rdmreg(prior="gaussian", rectify=False),
     "var_floor": _var_floor,
     "token_dist": lambda x: KWMBase.token_dist(x, x.detach().flip(0)).mean(),
@@ -119,7 +120,7 @@ def test_model_losses_are_float32_under_bf16_autocast(name):
 
 @pytest.mark.parametrize(("name", "alpha"), [
     ("dino_wm", 1.0), ("dino_wm", 0.0), ("kwm_patch", 1.0), ("kwm_patch", 0.0),
-    ("kwm_lp", 1.0),                                        # rejects any other alpha
+    ("kwm_lp", 1.0), ("kwm_lp", 0.0),
 ])
 def test_goal_cost_is_float32_under_bf16_autocast(name, alpha):
     """CEM ranks candidates on float32 costs: bf16 would tie costs closer than about 0.4%.

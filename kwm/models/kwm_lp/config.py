@@ -1,20 +1,21 @@
 """Learned-target Lp K-WM settings (``kwm_lp``): the one place each setting and default is written.
 
-Inherits the shared filter settings from ``KWMCoreConfig`` and ``CoreLossConfig``
-(``kwm/models/kwm_core/config.py``) and adds the stateless multimodal target
-encoder E (``TargetEncoderConfig``), content-query prediction head H
-(``ObsHeadConfig``), RDMReg target-distribution settings (``RDMRegConfig``),
-and Lp grounding loss weights (``LpLossConfig``):
+Inherits the shared filter and proprioception-readout settings from
+``KWMCoreConfig`` and ``CoreLossConfig`` (``kwm/models/kwm_core/config.py``)
+and adds the stateless visual target encoder E (``TargetEncoderConfig``),
+content-query prediction head H (``ObsHeadConfig``), RDMReg target-distribution
+settings (``RDMRegConfig``), and Lp visual grounding loss weights
+(``LpLossConfig``):
 
-- ``TargetEncoderConfig``: ``cfg.target_encoder`` (target_encoder.py, E)
+- ``TargetEncoderConfig``: ``cfg.target_encoder`` (target_encoder.py, visual-only E)
 - ``ObsHeadConfig``:       ``cfg.obs_head``       (obs_head.py, H)
-- ``RDMRegConfig``:        ``cfg.rdmreg``         (rdmreg.py, prior & slicing)
+- ``RDMRegConfig``:        ``cfg.rdmreg``         (rdmreg.py, prior, slicing & axis matching)
 - ``LpLossConfig``:        ``cfg.loss``           (extends ``CoreLossConfig`` with L_obs, L_roll_obs, L_rdmreg)
 - ``KWMLpConfig``:         top-level ``model=kwm_lp`` schema (``kwm_lp_schema``)
 
 Hydra and ``KWMLp.from_config(...)`` merge nested dicts and dotted overrides
-(e.g. ``model.d_target=64``, ``model.rdmreg.prior=gaussian``,
-``model.rdmreg.rectify=false``, ``model.target_encoder.n_queries=1``) onto
+(e.g. ``model.d_target=128``, ``model.rdmreg.axis_weight=0.0``,
+``model.rdmreg.prior=gaussian``, ``model.rdmreg.rectify=false``) onto
 ``KWMLpConfig``, so unknown keys or wrong types inside any sub-config fail at
 startup.
 
@@ -26,7 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-from kwm.models.kwm_core.config import CoreLossConfig, KWMCoreConfig
+from kwm.models.kwm_core.config import CoreLossConfig, KWMCoreConfig, ProprioReadoutConfig  # noqa: F401
 
 RDMREG_PRIORS = ("laplace", "gaussian")             # allowed prior families for RDMReg (p = 1 vs. p = 2)
 REP_RELU_SURROGATES = ("softplus", "gelu")          # allowed smooth backward surrogates for RepReLU
@@ -34,12 +35,11 @@ REP_RELU_SURROGATES = ("softplus", "gelu")          # allowed smooth backward su
 
 @dataclass
 class TargetEncoderConfig:
-    """Stateless multimodal target encoder E on O_{t+1} (target_encoder.py)."""
+    """Stateless visual-only target encoder E on O_{t+1}^{vis} (target_encoder.py)."""
 
-    d_obs: int = 384                    # width of E's own embedded observation tokens (separate from R)
+    d_obs: int = 384                    # width of E's own embedded visual patch tokens (separate from R)
     d_pos: int = 64                     # width of E's 2D sin-cos position code; must be divisible by 4
-    n_proprio: int = 4                  # tokens the agent state is split into inside E
-    n_queries: int = 4                  # learned pooling queries attending over [o_visual, o_proprio]
+    n_queries: int = 4                  # learned pooling queries attending over visual patch tokens
     d_enc: int = 256                    # query token width inside E's cross-attention stack; divisible by n_heads
     depth: int = 2                      # depth of E's cross-attention transformer
     n_heads: int = 8                    # attention heads in E's transformer; must divide d_enc
@@ -53,8 +53,6 @@ class TargetEncoderConfig:
             raise ValueError(f"target_encoder.d_obs must be >= 1; got {self.d_obs}")
         if self.d_pos < 4 or self.d_pos % 4 != 0:                    # 2D sin-cos uses 4 channels per frequency band
             raise ValueError(f"target_encoder.d_pos must be positive and divisible by 4; got {self.d_pos}")
-        if self.n_proprio < 1:                                       # proprio must emit at least one token
-            raise ValueError(f"target_encoder.n_proprio must be >= 1; got {self.n_proprio}")
         if self.n_queries < 1:                                       # pooling needs at least one query
             raise ValueError(f"target_encoder.n_queries must be >= 1; got {self.n_queries}")
         if self.d_enc < 1:                                           # query token width must be positive
@@ -100,23 +98,26 @@ class ObsHeadConfig:
 
 @dataclass
 class RDMRegConfig:
-    """RDMReg target distribution, Cramér-Wold slicing, and RepReLU settings (rdmreg.py)."""
+    """RDMReg target distribution, Cramér-Wold slicing, axis-aligned matching, and RepReLU settings (rdmreg.py)."""
 
     prior: str = "laplace"              # laplace (p = 1, heavy positive tail) | gaussian (p = 2, LeWM-style when rectify=False)
     rectify: bool = True                # True: ReLU target + RepReLU on E & H; False: dense prior + identity link
     mu: float = 0.0                     # pre-rectification location in unit pre-rectification std units (0 -> 50% zeros, < 0 -> sparser)
     scale: Optional[float] = None       # explicit pre-rectification scale; None auto-scales to exact unit post-rectification variance
     n_slices: int = 256                 # random unit projection directions per timestep on S^{d_target - 1}
+    axis_weight: float = 1.0            # weight on coordinate-wise exact-quantile 1D W_2^2 (0.0 = pure random-slice RDMReg)
     rep_relu_surrogate: str = "softplus"  # softplus (strictly positive derivative) | gelu (LpWM paper)
 
     def __post_init__(self) -> None:
-        """Reject unknown priors, non-positive scales/slice counts, and unknown surrogates at startup."""
+        """Reject unknown priors, non-positive scales/slice counts, negative weights, and unknown surrogates at startup."""
         if self.prior not in RDMREG_PRIORS:                          # fail loudly on unknown prior names
             raise ValueError(f"rdmreg.prior must be one of {RDMREG_PRIORS}; got {self.prior!r}")
         if self.scale is not None and self.scale <= 0:               # distribution scale must be strictly positive
             raise ValueError(f"rdmreg.scale must be > 0 or None; got {self.scale}")
         if self.n_slices < 1:                                        # sliced Wasserstein needs at least one projection
             raise ValueError(f"rdmreg.n_slices must be >= 1; got {self.n_slices}")
+        if self.axis_weight < 0.0:                                   # axis-aligned marginal weight is non-negative
+            raise ValueError(f"rdmreg.axis_weight must be >= 0; got {self.axis_weight}")
         if self.rep_relu_surrogate not in REP_RELU_SURROGATES:       # fail loudly on unknown RepReLU surrogates
             raise ValueError(
                 f"rdmreg.rep_relu_surrogate must be one of {REP_RELU_SURROGATES}; got {self.rep_relu_surrogate!r}"
@@ -125,12 +126,12 @@ class RDMRegConfig:
 
 @dataclass
 class LpLossConfig(CoreLossConfig):
-    """Training-loss settings for ``KWMLp.loss`` (extends ``CoreLossConfig`` with Lp grounding terms)."""
+    """Training-loss settings for ``KWMLp.loss`` (extends ``CoreLossConfig`` with visual Lp grounding terms)."""
 
-    # Lp observation grounding weights (each term is multiplied by its l_<term>)
-    l_obs: float = 1.0                  # L_obs: H(K_hat_closed) vs. stateless E(O[1:T]) (matches kwm_patch's l_rec_viz)
-    l_roll_obs: float = 0.5             # L_roll_obs: H(K_open) vs. live E(O_open) (matches l_roll_match / l_roll_rec_viz)
-    l_rdmreg: float = 1.0               # L_rdmreg: per-timestep sliced 1D 2-Wasserstein regularizer on E(O[1:T])
+    # Visual Lp grounding weights (each term is multiplied by its l_<term>)
+    l_obs: float = 1.0                  # L_obs: H(K_hat_closed) vs. stateless visual E(O_vis[1:T]) (matches kwm_patch's l_rec_viz)
+    l_roll_obs: float = 0.5             # L_roll_obs: H(K_open) vs. live E(O_vis_open) (matches l_roll_match / l_roll_rec_viz)
+    l_rdmreg: float = 1.0               # L_rdmreg: per-timestep sliced + axis-aligned 1D 2-Wasserstein regularizer on E(O_vis[1:T])
 
     def __post_init__(self) -> None:
         """Validate inherited core loss settings plus Lp grounding weights."""
@@ -151,9 +152,9 @@ class KWMLpConfig(KWMCoreConfig):
     name: str = "kwm_lp"                # the package kwm/registry.py imports (kwm/models/kwm_lp/)
 
     # Target embedding width shared by E, H, and RDMReg
-    d_target: int = 128                 # ~64 active dims at 50% sparsity; check e_rankme (suite=diagnostics) at small batch sizes
+    d_target: int = 64                  # ~32 active dims at 50% sparsity; compact visual code for Push-T and smooth CEM basin
 
-    # Learned-target grounding submodules and full training-loss config
+    # Learned-target visual grounding submodules and full training-loss config
     target_encoder: TargetEncoderConfig = field(default_factory=TargetEncoderConfig)
     obs_head: ObsHeadConfig = field(default_factory=ObsHeadConfig)
     rdmreg: RDMRegConfig = field(default_factory=RDMRegConfig)

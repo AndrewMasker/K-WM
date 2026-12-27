@@ -1,24 +1,21 @@
 """Patch-decoding K-WM model, K-WM-Patch (see docs/method_overview.md).
 
-``KWMPatch`` inherits the shared predict/correct filter from ``KWMBase``
-(``kwm/models/kwm_core/base.py``) and adds the multimodal observation decoder D:
-visual patch head D_vis (``Decoder`` in ``decoder.py``) and proprioception head
-D_prop (``ProprioReadout`` in ``proprio.py``). Every size and loss weight lives
-in ``KWMPatchConfig`` (``config.py``).
+``KWMPatch`` inherits the shared predict/correct filter and proprioception
+readout D_prop from ``KWMBase`` (``kwm/models/kwm_core/base.py``) and adds the
+visual patch decoder head D_vis (``Decoder`` in ``decoder.py``). Every size and
+loss weight lives in ``KWMPatchConfig`` (``config.py``).
 
 The training loss
 -----------------
-``loss(batch)`` delegates the two-stage filter pass to
-``KWMBase._run_filter_losses`` (which computes ``L_dyn``, ``L_rep``, ``L_var``,
-and ``L_roll_match``) and adds the multimodal observation-decoding terms on top
-of the returned ``FilterRollout``:
+``loss(batch)`` delegates the two-stage filter and proprioception pass to
+``KWMBase._run_filter_losses`` (which computes ``L_prop``, ``L_dyn``, ``L_rep``,
+``L_var``, ``L_roll_match``, and ``L_roll_prop``) and adds the visual patch
+decoding terms on top of the returned ``FilterRollout``:
 
-1. ``L_rec_viz`` & ``L_prop``: D_vis decodes a random subset of visual patches
-   and D_prop decodes agent proprioception from every closed-loop state
-   ``K_closed`` (K_0 .. K_{T-1}) against the fixed targets.
-2. ``L_roll_rec_viz`` & ``L_roll_prop``: D_vis and D_prop decode every open-loop
-   imagined state ``K_open`` against the real future observations (skipped when
-   ``loss.rollout_steps == 0``).
+1. ``L_rec_viz``: D_vis decodes a random subset of visual patches from every
+   closed-loop state ``K_closed`` (K_0 .. K_{T-1}) against the fixed targets.
+2. ``L_roll_rec_viz``: D_vis decodes every open-loop imagined state ``K_open``
+   against the real future frames (skipped when ``loss.rollout_steps == 0``).
 """
 
 from __future__ import annotations
@@ -34,7 +31,6 @@ from kwm.models.kwm_core import KWMBase, KWMBelief
 
 from .config import KWMPatchConfig
 from .decoder import Decoder
-from .proprio import ProprioReadout
 
 
 @dataclass
@@ -70,18 +66,18 @@ class PatchGoal:
 
 
 class KWMPatch(KWMBase):
-    """K-WM-Patch: shared K-WM filter (``KWMBase``) + multimodal decoder D (``Decoder`` + ``ProprioReadout``).
+    """K-WM-Patch: shared K-WM filter + D_prop (``KWMBase``) + visual patch decoder D_vis (``Decoder``).
 
     Step-by-step interface (the method overview's predict/correct loop):
         init_belief(obs)              K_0 from the first frame: random draws refined by C (inherited)
         predict(belief, action)       P: imagine one model step (frameskip env steps) (inherited)
         correct(belief, obs)          C: correct the prediction with the observation that followed (inherited)
-        decode(belief)                D (D_vis + D_prop): visual tokens and proprio from K
+        decode(belief)                D_vis + D_prop: visual tokens and proprio from K
         encode_goal(obs)              map a goal frame into PatchGoal (visual_target + proprio)
         goal_cost(belief, goal, ...)  terminal MSE on D_vis(K) + alpha * D_prop(K)
 
     Training contract (called by kwm/train.py and kwm/runs.py):
-        loss(batch)               core filter losses + multimodal observation-decoding losses
+        loss(batch)               core filter + proprio losses + visual patch-decoding losses
         configure_optimizers()    one AdamW over every trainable parameter (inherited)
         train_window()            (window_len, frameskip) for the data windows (inherited)
         trainable_state_dict()    the state dict without the frozen encoder (inherited)
@@ -97,7 +93,7 @@ class KWMPatch(KWMBase):
         encoder          frozen DINOv2 ViT-S/14 (or None) (inherited)
         predictor        P (inherited)
         corrector        C, which holds the perception readout R (inherited)
-        proprio_readout  proprioception decoder head D_prop on K (proprio.py)
+        proprio_readout  shared proprioception readout head D_prop on K (inherited)
         decoder          visual patch decoder head D_vis on K (decoder.py)
     """
 
@@ -105,22 +101,10 @@ class KWMPatch(KWMBase):
 
     def __init__(self, cfg: KWMPatchConfig | None = None, encoder: nn.Module | None = None,
                  load_encoder: bool | None = None):
-        """Build the shared filter submodules and the multimodal decoder heads (D_prop, D_vis) from ``cfg``."""
+        """Build the shared filter + D_prop submodules and visual patch decoder D_vis from ``cfg``."""
         super().__init__(cfg=cfg, encoder=encoder, load_encoder=load_encoder)
         cfg = self.cfg                                                        # resolved KWMPatchConfig
-        # Proprioception head D_prop: registered before ``decoder`` so state_dict keys and
-        # configure_optimizers() parameter ordering stay identical to earlier checkpoints.
-        self.proprio_readout = ProprioReadout(
-            d_prop       = cfg.proprio_readout.d_prop ,
-            depth        = cfg.proprio_readout.depth ,
-            n_heads      = cfg.proprio_readout.n_heads ,
-            d_K          = cfg.d_K ,
-            d_proprio    = cfg.proprio_dim ,
-            hidden_ratio = cfg.proprio_readout.hidden_ratio ,
-            dropout      = cfg.proprio_readout.dropout ,
-            qk_norm      = cfg.qk_norm ,
-        )
-        # Visual patch head D_vis: predicts frozen visual patch tokens from K.
+        # Visual patch head D_vis: predicts frozen visual patch tokens from K (proprio lives in shared proprio_readout).
         self.decoder = Decoder(
             d_dec        = cfg.decoder.d_dec ,
             depth        = cfg.decoder.depth ,
@@ -135,10 +119,9 @@ class KWMPatch(KWMBase):
         )
 
     def configure_perf(self, perf: Any) -> None:
-        """Apply shared perf settings and compile D_prop and D_vis transformers when ``perf.compile`` is on."""
+        """Apply shared perf settings and compile D_vis's transformer when ``perf.compile`` is on."""
         super().configure_perf(perf)
         if perf.compile:
-            self.proprio_readout.transformer.compile(mode=perf.compile_mode)
             self.decoder.transformer.compile(mode=perf.compile_mode)
 
     # ------------------------------------------------------- observation decoding
@@ -155,14 +138,8 @@ class KWMPatch(KWMBase):
             visual = F.layer_norm(visual , visual.shape[-1:])  # per token, over its visual_dim features
         return visual
 
-    def read_proprio(self , K: torch.Tensor) -> torch.Tensor:
-        """Predict agent proprioception from knowledge states K (..., n_K, d_K) -> (..., proprio_dim)."""
-        lead = K.shape[:-2]                                                   # leading axes, e.g. (B, T) or (B, n_chunks, h)
-        pred = self.proprio_readout(K=K.flatten(0 , -3))                      # (N, proprio_dim)
-        return pred.unflatten(0 , lead)                                       # (..., proprio_dim)
-
     def decode(self , belief: KWMBelief , patch_idx: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
-        """Multimodal decoder D (D_vis + D_prop): K -> {"visual": (b, n_vis, visual_dim), "proprio": (b, proprio_dim)}.
+        """D_vis + shared D_prop: K -> {"visual": (b, n_vis, visual_dim), "proprio": (b, proprio_dim)}.
 
         ``patch_idx`` selects a 1D ``(M,)`` shared subset or 2D ``(b, M)``
         per-example subset of patches (``None`` decodes all ``n_patches``).
@@ -199,10 +176,12 @@ class KWMPatch(KWMBase):
         """Terminal planning cost per candidate, shape (b,): visual patch MSE + ``alpha`` * proprio MSE.
 
         Visual predictions come from ``D_vis(K, goal.patch_idx)`` in ``visual_target``
-        space; proprio predictions come from ``D_prop(K)`` (skipped when
+        space; proprio predictions come from shared ``D_prop(K)`` (skipped when
         ``alpha == 0`` for vision-only planning). Computed in float32 so bf16
         autocast never rounds away close elite differences.
         """
+        if alpha < 0.0:                                                               # fail loudly on negative proprio weight
+            raise ValueError(f"alpha must be >= 0; got {alpha}")
         pred_visual = self.decoder(K=belief.K , patch_idx=goal.patch_idx)             # (b, n_vis, visual_dim)
         loss_visual = ((pred_visual.float() - goal.visual.float()) ** 2).mean(dim=(1 , 2))  # (b,)
         if alpha == 0.0:                                                              # vision-only ablation: skip ProprioReadout
@@ -261,44 +240,39 @@ class KWMPatch(KWMBase):
         action is never used: nothing after the last frame is predicted.
 
         Returns (total_loss, components). ``total_loss`` is the sum of the
-        core filter losses and the multimodal observation-decoding losses, each
+        core filter + proprio losses and the visual patch-decoding losses, each
         times its ``loss.l_<term>`` weight. ``components`` holds every loss term
         plus ``d_dyn``, ``d_rep`` and ``delta_K_norm`` diagnostics.
         """
         core_loss , core_parts , r = self._run_filter_losses(batch)
 
-        # Stage 1 observation grounding: D_vis and D_prop decode every corrected state, K_0 included.
+        # Stage 1 visual grounding: D_vis decodes every corrected state, K_0 included.
         pred_viz , tgt_viz = self.decode_random_patches(K=r.K_closed , visual=r.obs["visual"])
         L_rec_viz = F.mse_loss(pred_viz.float() , tgt_viz.float())
-        L_prop = F.mse_loss(self.read_proprio(r.K_closed).float() , r.obs["proprio"].float())
 
-        # Stage 2 observation grounding: D_vis and D_prop decode open-loop imagined states against real frames.
+        # Stage 2 visual grounding: D_vis decodes open-loop imagined states against real frames.
         if r.K_open is not None:
             pred_roll_viz , tgt_roll_viz = self.decode_random_patches(K=r.K_open , visual=r.obs_open["visual"])
             L_roll_rec_viz = F.mse_loss(pred_roll_viz.float() , tgt_roll_viz.float())
-            L_roll_prop = F.mse_loss(self.read_proprio(r.K_open).float() , r.obs_open["proprio"].float())
         else:                                                        # rollout_steps == 0: Stage 2 disabled
             L_roll_rec_viz = r.K_closed.new_zeros(() , dtype=torch.float32)
-            L_roll_prop = r.K_closed.new_zeros(() , dtype=torch.float32)
 
         w = self.cfg.loss
         total_loss = (
             core_loss                         +
             w.l_rec_viz      * L_rec_viz      +
-            w.l_prop         * L_prop         +
-            w.l_roll_rec_viz * L_roll_rec_viz +
-            w.l_roll_prop    * L_roll_prop
+            w.l_roll_rec_viz * L_roll_rec_viz
         )
 
         components = {
             "L_rec_viz"      : L_rec_viz ,
-            "L_prop"         : L_prop ,
+            "L_prop"         : core_parts["L_prop"] ,
             "L_dyn"          : core_parts["L_dyn"] ,
             "L_rep"          : core_parts["L_rep"] ,
             "L_var"          : core_parts["L_var"] ,
             "L_roll_match"   : core_parts["L_roll_match"] ,
             "L_roll_rec_viz" : L_roll_rec_viz ,
-            "L_roll_prop"    : L_roll_prop ,
+            "L_roll_prop"    : core_parts["L_roll_prop"] ,
             "d_dyn"          : core_parts["d_dyn"] ,
             "d_rep"          : core_parts["d_rep"] ,
             "delta_K_norm"   : core_parts["delta_K_norm"] ,

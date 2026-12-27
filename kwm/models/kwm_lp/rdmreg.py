@@ -1,9 +1,17 @@
 """RDMReg (Rectified Distribution-Matching Regularizer) and RepReLU for K-WM-Lp (see docs/subsystems/lp_grounding.md).
 
-Matches per-timestep batch distributions of stateless observation embeddings
-``e = E(O)`` to a fixed target prior (default: Rectified Laplace, p = 1) using
-exact 1D 2-Wasserstein distances over random Cramér-Wold unit projections on
-``S^{d - 1}``.
+Matches per-timestep batch distributions of stateless visual observation
+embeddings ``e = E(O_vis)`` to a fixed target prior (default: Rectified
+Laplace, p = 1) using two complementary exact 1D 2-Wasserstein terms:
+
+1. **Random Cramér-Wold slices** (``L_rdmreg_slice``): projects ``e`` and fresh
+   i.i.d. target samples ``y`` onto random unit directions on ``S^{d - 1}``,
+   enforcing joint independence / decorrelation across coordinates.
+2. **Axis-aligned exact quantiles** (``L_rdmreg_axis``, weighted by
+   ``axis_weight``): matches each coordinate's sorted batch values directly
+   against the deterministic midpoint quantiles ``q_k = F^{-1}((k + 0.5) / B)``
+   of the resolved prior, preventing bimodal per-coordinate variance/sparsity
+   collapse that high-dimensional random projections average over.
 
 Unit post-rectification variance scaling
 ----------------------------------------
@@ -32,7 +40,8 @@ import torch.nn.functional as F
 
 from .config import RDMREG_PRIORS, REP_RELU_SURROGATES
 
-_INV_SQRT_2 = 1.0 / math.sqrt(2.0)                  # unit-variance Laplace scale (Var = 2 * b^2 = 1)
+_SQRT_2 = math.sqrt(2.0)                            # Gaussian inverse-CDF scale sqrt(2) * erfinv(2p - 1)
+_INV_SQRT_2 = 1.0 / _SQRT_2                         # unit-variance Laplace scale (Var = 2 * b^2 = 1)
 _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)      # standard normal PDF peak phi(0)
 
 
@@ -89,7 +98,7 @@ def rectified_moments(prior: str, rectify: bool, mu: float, scale: float) -> tup
 
 
 def resolve_rdmreg_params(prior: str, rectify: bool, mu: float, scale: float | None) -> tuple[float, float]:
-    """Resolve ``(eff_mu, eff_scale)`` for sampling the pre-rectification prior.
+    """Resolve ``(eff_mu, eff_scale)`` for sampling or evaluating the pre-rectification prior.
 
     When ``scale`` is given explicitly, returns ``(mu, scale)`` unchanged.
     When ``scale`` is ``None``, interprets ``mu`` in unit pre-rectification std
@@ -137,7 +146,36 @@ def sample_rdmreg_target(
     return y.relu() if rectify else y
 
 
-def rdmreg_loss(
+def rdmreg_quantiles(
+    n: int,
+    *,
+    prior: str = "laplace",
+    rectify: bool = True,
+    mu: float = 0.0,
+    scale: float | None = None,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Deterministic midpoint quantiles ``q_k = F^{-1}((k + 0.5) / n)`` (sorted ascending, shape ``(n,)``).
+
+    Computed directly on ``device`` in closed form with zero SciPy dependency
+    and zero Monte Carlo variance. For ``rectify=True``, applies ``ReLU`` to
+    the pre-rectification quantiles, placing exact zeros on the left-tail mass
+    ``P(X <= 0)`` and smooth exponential/Gaussian quantiles on the active tail.
+    """
+    if n < 1:                                                        # quantile grid needs at least one point
+        raise ValueError(f"n must be >= 1; got {n}")
+    eff_mu, eff_scale = resolve_rdmreg_params(prior, rectify, mu, scale)
+    p = (torch.arange(n, device=device, dtype=dtype) + 0.5) / n      # (n,) strictly in (0, 1)
+    u = 2.0 * p - 1.0                                                # (n,) strictly in (-1, 1)
+    if prior == "laplace":
+        q = eff_mu - eff_scale * u.sign() * torch.log1p(-u.abs())
+    else:
+        q = eff_mu + eff_scale * _SQRT_2 * torch.erfinv(u)
+    return q.relu() if rectify else q
+
+
+def rdmreg_loss_parts(
     e: torch.Tensor,
     *,
     prior: str = "laplace",
@@ -145,28 +183,34 @@ def rdmreg_loss(
     mu: float = 0.0,
     scale: float | None = None,
     n_slices: int = 256,
+    axis_weight: float = 1.0,
     generator: torch.Generator | None = None,
-) -> torch.Tensor:
-    """Per-timestep sliced 1D 2-Wasserstein loss matching ``e`` to the fixed target prior.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-timestep RDMReg loss and its two parts: ``(total, slice_loss, axis_loss)``.
 
     Args:
         e: target embeddings of shape ``(B, d)`` or ``(B, T, d)``. For 3D inputs,
             each timestep ``t`` is matched independently across the batch axis ``B``
-            using fresh random unit projection directions per timestep, then
-            averaged over ``T`` and ``n_slices``.
+            and averaged over ``T``.
         prior: ``"laplace"`` or ``"gaussian"``.
-        rectify: if True, apply ReLU to the sampled target distribution.
+        rectify: if True, apply ReLU to the target distribution.
         mu: pre-rectification location (in unit pre-rectification std units when
             ``scale is None``).
         scale: explicit pre-rectification scale, or ``None`` for unit
             post-rectification variance.
         n_slices: number of Cramér-Wold random unit directions per timestep.
+        axis_weight: weight on the coordinate-wise exact-quantile 1D ``W_2^2``
+            term (``0.0`` recovers pure random-slice RDMReg with no gradient
+            from ``axis_loss``).
         generator: optional ``torch.Generator`` on ``e.device`` for deterministic
             tests.
 
     Returns:
-        Scalar float32 tensor. Returns ``0.0`` when ``B < 2`` (e.g. a trailing
-        size-1 validation batch), matching ``KWMBase.var_floor``.
+        ``(total, slice_loss, axis_loss)`` as scalar float32 tensors, where
+        ``total = slice_loss + axis_weight * axis_loss`` (or ``slice_loss``
+        alone when ``axis_weight == 0.0``). All three return ``0.0`` when
+        ``B < 2`` (e.g. a trailing size-1 validation batch), matching
+        ``KWMBase.var_floor``.
     """
     if e.ndim == 2:                                                  # (B, d) -> (1, B, d)
         e_t = e.float().unsqueeze(0)
@@ -177,10 +221,13 @@ def rdmreg_loss(
 
     if n_slices < 1:                                                 # sliced Wasserstein needs at least one projection
         raise ValueError(f"n_slices must be >= 1; got {n_slices}")
+    if axis_weight < 0.0:                                            # axis-aligned weight is non-negative
+        raise ValueError(f"axis_weight must be >= 0; got {axis_weight}")
 
     T, B, d = e_t.shape
     if B < 2:                                                        # batch distribution matching is degenerate for B < 2
-        return e_t.new_zeros(())
+        zero = e_t.new_zeros(())
+        return zero, zero, zero
 
     # Sample fresh detached targets of shape (T, B, d) in float32 directly on e's device.
     y = sample_rdmreg_target(
@@ -192,10 +239,43 @@ def rdmreg_loss(
     c = torch.randn(T, d, n_slices, device=e_t.device, dtype=torch.float32, generator=generator)
     c = c / c.norm(dim=1, keepdim=True).clamp_min(1e-8)
 
-    # Exact 1D W_2^2 on each slice: sort along the batch axis (dim=1) and take MSE.
+    # Exact 1D W_2^2 on each random slice + each coordinate axis against deterministic quantiles.
     # Autocast is switched off here because it runs bmm in bf16 even on float32
     # inputs, which would round the projections before they are sorted.
     with torch.autocast(device_type=e_t.device.type, enabled=False):
         u_sorted = torch.bmm(e_t, c).sort(dim=1).values              # (T, B, n_slices)
         v_sorted = torch.bmm(y, c).sort(dim=1).values                # (T, B, n_slices)
-        return (u_sorted - v_sorted).pow(2).mean()
+        slice_loss = (u_sorted - v_sorted).pow(2).mean()
+
+        q = rdmreg_quantiles(
+            B, prior=prior, rectify=rectify, mu=mu, scale=scale,
+            device=e_t.device, dtype=torch.float32,
+        )                                                            # (B,) exact sorted prior quantiles
+        if axis_weight > 0.0:                                        # live axis-aligned term: prevents bimodal std/sparsity collapse
+            e_sorted = e_t.sort(dim=1).values                        # (T, B, d)
+            axis_loss = (e_sorted - q[None, :, None]).pow(2).mean()
+            total = slice_loss + axis_weight * axis_loss
+        else:                                                        # axis_weight == 0: pure random-slice RDMReg (detached diagnostic)
+            e_sorted = e_t.detach().sort(dim=1).values               # (T, B, d)
+            axis_loss = (e_sorted - q[None, :, None]).pow(2).mean()
+            total = slice_loss
+        return total, slice_loss, axis_loss
+
+
+def rdmreg_loss(
+    e: torch.Tensor,
+    *,
+    prior: str = "laplace",
+    rectify: bool = True,
+    mu: float = 0.0,
+    scale: float | None = None,
+    n_slices: int = 256,
+    axis_weight: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Per-timestep sliced + axis-aligned 1D 2-Wasserstein loss (see ``rdmreg_loss_parts``)."""
+    total, _, _ = rdmreg_loss_parts(
+        e, prior=prior, rectify=rectify, mu=mu, scale=scale,
+        n_slices=n_slices, axis_weight=axis_weight, generator=generator,
+    )
+    return total

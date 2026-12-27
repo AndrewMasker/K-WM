@@ -40,7 +40,7 @@ DINO-WM on Push-T is the default experiment, so the DINO-WM commands need no `ex
 
 ## Code layout
 
-The DINO-WM baseline, shared belief planner (`planner=belief_cem`), and the pipeline they run on are complete. The shared K-WM predict-correct filter lives in `kwm/models/kwm_core/`, the patch-grounded variant lives in `kwm/models/kwm_patch/` (`experiment=kwm_patch_pusht`), and the decoder-free $L_p$-grounded variant lives in `kwm/models/kwm_lp/` (`experiment=kwm_lp_pusht`), both training and evaluating (`planner=belief_cem` on `suite=plan`, `suite=viz`, and `suite=diagnostics`, plus `suite=rollout` for visual-patch models) through the shared pipeline. The future stochastic extension is designed in `docs/` with no code yet.
+The DINO-WM baseline, shared belief planner (`planner=belief_cem`), and the pipeline they run on are complete. The shared K-WM predict-correct filter and proprioception readout live in `kwm/models/kwm_core/`, the patch-grounded variant lives in `kwm/models/kwm_patch/` (`experiment=kwm_patch_pusht`), and the learned-target $L_p$ variant lives in `kwm/models/kwm_lp/` (`experiment=kwm_lp_pusht`), both training and evaluating (`planner=belief_cem` on `suite=plan`, `suite=viz`, and `suite=diagnostics`, plus `suite=rollout` for visual-patch models) through the shared pipeline. The future stochastic extension is designed in `docs/` with no code yet.
 
 ```
 kwm/
@@ -59,14 +59,14 @@ kwm/
   planning/              model-agnostic belief CEM + predict/correct MPC (config.py, belief_cem.py)
   models/dino_wm/        DINO-WM, ported from its released code: config.py (every setting and its default),
                          model.py, predictor.py, embeddings.py, encoder.py, planning.py
-  models/kwm_core/       Shared K-WM filter library (no build()): config.py (KWMCoreConfig, CoreLossConfig),
-                         norms.py, blocks.py, embeddings.py, encoder.py, perception.py, predictor.py,
-                         corrector.py, base.py
-  models/kwm_patch/      Patch-grounded K-WM: config.py (KWMPatchConfig, ProprioReadoutConfig, DecoderConfig,
-                         PatchLossConfig), decoder.py (D_vis), proprio.py (D_prop), model.py (KWMPatch, PatchGoal; decode = D)
-  models/kwm_lp/         Learned-target Lp K-WM (decoder-free): config.py (KWMLpConfig, TargetEncoderConfig,
+  models/kwm_core/       Shared K-WM filter & proprio library (no build()): config.py (KWMCoreConfig,
+                         ProprioReadoutConfig, CoreLossConfig), norms.py, blocks.py, embeddings.py, encoder.py,
+                         perception.py, predictor.py, corrector.py, proprio.py (D_prop), base.py
+  models/kwm_patch/      Patch-grounded K-WM: config.py (KWMPatchConfig, DecoderConfig, PatchLossConfig),
+                         decoder.py (D_vis), model.py (KWMPatch, PatchGoal; decode = D_vis + D_prop)
+  models/kwm_lp/         Learned-target Lp K-WM: config.py (KWMLpConfig, TargetEncoderConfig,
                          ObsHeadConfig, RDMRegConfig, LpLossConfig), rdmreg.py (RepReLU + RDMReg),
-                         target_encoder.py (E), obs_head.py (H), model.py (KWMLp, LpGoal)
+                         target_encoder.py (visual-only E), obs_head.py (H), model.py (KWMLp, LpGoal)
   suites/                plan.py, viz.py (one goal as a video), diagnostics.py (K-WM health/rollout/probe suite),
                          rollout.py (model-agnostic open-loop visual-patch rollout suite), probes.py (shared probes),
                          common.py (shared helpers), episodes.py (saved episodes)

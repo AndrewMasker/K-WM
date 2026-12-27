@@ -11,6 +11,7 @@ from kwm.models.kwm_core.config import (
     KWMCoreConfig,
     PerceptionConfig,
     PredictorConfig,
+    ProprioReadoutConfig,
 )
 
 from .config import (
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
         KWMBelief,
         PerceptionReadout,
         Predictor,
+        ProprioReadout,
         SphericalNorm,
         make_K_norm,
     )
@@ -39,6 +41,8 @@ if TYPE_CHECKING:
     from .obs_head import ObsHead
     from .rdmreg import (
         rdmreg_loss,
+        rdmreg_loss_parts,
+        rdmreg_quantiles,
         rectified_moments,
         rep_relu,
         resolve_rdmreg_params,
@@ -54,6 +58,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "KWMBelief": "kwm.models.kwm_core",
     "PerceptionReadout": "kwm.models.kwm_core",
     "Predictor": "kwm.models.kwm_core",
+    "ProprioReadout": "kwm.models.kwm_core",
     "SphericalNorm": "kwm.models.kwm_core",
     "make_K_norm": "kwm.models.kwm_core",
     "KWMLp": ".model",
@@ -62,6 +67,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     "TargetEncoder": ".target_encoder",
     "build": ".model",
     "rdmreg_loss": ".rdmreg",
+    "rdmreg_loss_parts": ".rdmreg",
+    "rdmreg_quantiles": ".rdmreg",
     "rectified_moments": ".rdmreg",
     "rep_relu": ".rdmreg",
     "resolve_rdmreg_params": ".rdmreg",
@@ -87,6 +94,8 @@ __all__ = [
     "PerceptionReadout",
     "Predictor",
     "PredictorConfig",
+    "ProprioReadout",
+    "ProprioReadoutConfig",
     "RDMREG_PRIORS",
     "RDMRegConfig",
     "REP_RELU_SURROGATES",
@@ -96,6 +105,8 @@ __all__ = [
     "build",
     "make_K_norm",
     "rdmreg_loss",
+    "rdmreg_loss_parts",
+    "rdmreg_quantiles",
     "rectified_moments",
     "rep_relu",
     "resolve_rdmreg_params",

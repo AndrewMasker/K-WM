@@ -1,8 +1,8 @@
-"""Content-query observation-embedding prediction head H for K-WM-Lp: e_hat = H(K) (see docs/subsystems/lp_grounding.md).
+"""Content-query visual observation-embedding prediction head H for K-WM-Lp: e_hat = H(K) (see docs/subsystems/lp_grounding.md).
 
-Predicts the target encoder's embedding ``e = E(O)`` out of the unordered set
-of knowledge tokens K using ``n_queries`` learned content queries and a thin
-cross-attention transformer stack.
+Predicts the visual target encoder's embedding ``e = E(O_vis)`` out of the
+unordered set of knowledge tokens K using ``n_queries`` learned content queries
+and a thin cross-attention transformer stack.
 
 What happens in ``ObsHead.forward``::
 
