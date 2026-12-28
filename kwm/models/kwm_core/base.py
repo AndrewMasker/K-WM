@@ -1,25 +1,27 @@
-"""Shared K-WM filter base class: encoder, P, C (with R), and filter losses (see docs/method_overview.md).
+"""Shared K-WM filter base class: encoder, P, C (with R), D_prop, and filter losses (see docs/method_overview.md).
 
 ``KWMBase`` owns everything that is identical across K-WM grounding variants:
 
 - The frozen visual encoder (``DinoV2Encoder``, or ``None`` for cached tokens).
-- The prediction model P (``predictor.py``) and correction model C with
-  perception readout R (``corrector.py``, ``perception.py``).
+- The prediction model P (``predictor.py``), correction model C with perception
+  readout R (``corrector.py``, ``perception.py``), and shared proprioception
+  readout D_prop (``proprio.py``).
 - The step-by-step predict/correct belief interface (``KWMBelief``,
-  ``init_belief``, ``predict``, ``correct``, ``open_loop_rollout``).
+  ``init_belief``, ``predict``, ``correct``, ``open_loop_rollout``) plus
+  ``read_proprio``.
 - The shared two-stage filter pass ``_run_filter_losses``, which computes the
-  filter dynamics, correction, variance, and latent-overshooting losses and
-  returns a ``FilterRollout`` carrying the autograd-connected states for the
-  concrete model's observation grounding loss.
+  filter dynamics, correction, variance, latent-overshooting, and proprioception
+  losses and returns a ``FilterRollout`` carrying the autograd-connected states
+  for the concrete model's visual grounding loss.
 - The duck-typed training and checkpointing hooks (``from_config``,
   ``configure_perf``, ``trainable_state_dict``, ``train_window``,
   ``configure_optimizers``, ``optimization_settings``).
 
-Concrete runnable models (such as ``KWMPatch`` in ``kwm/models/kwm_patch/``)
-subclass ``KWMBase``, set ``CONFIG_CLS``, attach their observation grounding
-heads (e.g. the visual and proprioception decoders in ``kwm_patch``), and
-implement ``loss`` (and planning / decoding helpers) on top of
-``_run_filter_losses``.
+Concrete runnable models (``KWMPatch`` in ``kwm/models/kwm_patch/``, ``KWMLp``
+in ``kwm/models/kwm_lp/``) subclass ``KWMBase``, set ``CONFIG_CLS``, attach
+their visual grounding heads (e.g. ``Decoder`` in ``kwm_patch``, or visual
+``TargetEncoder`` + ``ObsHead`` in ``kwm_lp``), and implement ``loss`` (and
+planning / decoding helpers) on top of ``_run_filter_losses``.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from .corrector import Corrector
 from .encoder import DinoV2Encoder
 from .norms import K_coord_scale , K_dist_tau , K_var_gamma
 from .predictor import Predictor
+from .proprio import ProprioReadout
 
 
 @dataclass
@@ -71,7 +74,7 @@ class KWMBelief:
 class FilterRollout:
     """Autograd-connected filter states returned by ``KWMBase._run_filter_losses``.
 
-    Concrete subclasses compute their observation grounding losses on these tensors:
+    Concrete subclasses compute their visual grounding losses on these tensors:
 
     - ``obs``: encoded window observations ``{"visual": (B, T, P, D_v), "proprio": (B, T, D_p)}``.
     - ``K_closed``: ``(B, T, n_K, d_K)`` corrected states K_0 .. K_{T-1} (graph preserved).
@@ -94,11 +97,11 @@ class FilterRollout:
 
 
 class KWMBase(nn.Module):
-    """Shared K-WM filter: frozen DINOv2 + predictor P + corrector C (with readout R).
+    """Shared K-WM filter: frozen DINOv2 + predictor P + corrector C (with readout R) + proprio readout D_prop.
 
     Subclasses set ``CONFIG_CLS`` to their concrete config dataclass (a subclass
-    of ``KWMCoreConfig`` with ``name`` and ``loss``), add their observation
-    grounding head(s) in ``__init__``, and implement ``loss(batch)`` on top of
+    of ``KWMCoreConfig`` with ``name`` and ``loss``), add their visual grounding
+    head(s) in ``__init__``, and implement ``loss(batch)`` on top of
     ``_run_filter_losses(batch)``.
 
     Args:
@@ -111,6 +114,7 @@ class KWMBase(nn.Module):
         encoder          frozen DINOv2 ViT-S/14 (or None)
         predictor        P (predictor.py)
         corrector        C, which holds the perception readout R (corrector.py, perception.py)
+        proprio_readout  shared agent-state readout head D_prop on K (proprio.py)
     """
 
     CONFIG_CLS: type[KWMCoreConfig] = KWMCoreConfig
@@ -160,6 +164,17 @@ class KWMBase(nn.Module):
             noise_scale        = cfg.corrector.noise_scale ,
             qk_norm            = cfg.qk_norm ,
         )
+        # Shared proprioception readout D_prop: grounds agent state directly on K across all variants.
+        self.proprio_readout = ProprioReadout(
+            d_prop       = cfg.proprio_readout.d_prop ,
+            depth        = cfg.proprio_readout.depth ,
+            n_heads      = cfg.proprio_readout.n_heads ,
+            d_K          = cfg.d_K ,
+            d_proprio    = cfg.proprio_dim ,
+            hidden_ratio = cfg.proprio_readout.hidden_ratio ,
+            dropout      = cfg.proprio_readout.dropout ,
+            qk_norm      = cfg.qk_norm ,
+        )
 
     def configure_perf(self, perf: Any) -> None:
         """Apply resolved runtime perf settings (fused AdamW and shared transformer compile).
@@ -175,6 +190,7 @@ class KWMBase(nn.Module):
             # (and perception_readout stays uncompiled so toggling return_attn avoids recompiles).
             self.predictor.transformer.compile(mode=perf.compile_mode)
             self.corrector.transformer.compile(mode=perf.compile_mode)
+            self.proprio_readout.transformer.compile(mode=perf.compile_mode)
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any], **kwargs) -> "KWMBase":
@@ -195,8 +211,7 @@ class KWMBase(nn.Module):
         through the frozen encoder, or already-encoded tokens (4 dims:
         b, t, P, 384), which are used as they are. Either way the result has
         exactly ``n_patches`` tokens per frame, or this raises. Proprio is
-        passed through unchanged: R embeds it, and concrete subclasses ground
-        it via their observation decoder or target encoder.
+        passed through unchanged: R embeds it, and ``proprio_readout`` predicts it.
         """
         visual = obs["visual"]        # images or tokens; the number of dims tells them apart
         if visual.dim() == 5:         # raw images: run the frozen encoder
@@ -235,6 +250,12 @@ class KWMBase(nn.Module):
         own axes: ``at`` of shape (n_chunks, h) gives (b, n_chunks, h, ...).
         """
         return {k: v[: , at] for k , v in obs.items()}
+
+    def read_proprio(self , K: torch.Tensor) -> torch.Tensor:
+        """Predict agent proprioception from knowledge states K (..., n_K, d_K) -> (..., proprio_dim)."""
+        lead = K.shape[:-2]                                                   # leading axes, e.g. (B, T) or (B, n_chunks, h)
+        pred = self.proprio_readout(K=K.flatten(0 , -3))                      # (N, proprio_dim)
+        return pred.unflatten(0 , lead)                                       # (..., proprio_dim)
 
     # ---------------------------------------------- belief-planning adapter
     # The step-by-step predict/correct filter, for K-WM's belief planner and
@@ -316,17 +337,19 @@ class KWMBase(nn.Module):
     def _run_filter_losses(
         self , batch: Mapping[str, Any]
     ) -> tuple[torch.Tensor , dict[str, torch.Tensor] , FilterRollout]:
-        """Run the two-stage filter pass and compute all grounding-agnostic losses.
+        """Run the two-stage filter pass and compute all visual-grounding-agnostic losses.
 
         Stage 1 (closed loop): runs ``_init_K`` on frame 0, then ``P`` + ``C``
-        across the window, computing ``L_dyn``, ``L_rep``, and ``L_var``.
+        across the window, computing ``L_prop``, ``L_dyn``, ``L_rep``, and
+        ``L_var``.
         Stage 2 (open loop): detaches closed-loop starting states and rolls
-        ``P`` alone for ``loss.rollout_steps`` steps, computing ``L_roll_match``.
+        ``P`` alone for ``loss.rollout_steps`` steps, computing ``L_roll_match``
+        and ``L_roll_prop``.
 
         The returned ``FilterRollout`` keeps the autograd graph intact on
         ``K_closed``, ``K_hat_closed``, and ``K_open`` (only the starting
         states of ``K_open`` are detached), so subclasses can attach their
-        observation grounding losses directly to them.
+        visual grounding losses directly to them.
         """
         obs = batch["obs"]
         action = batch["action"]                                     # (B, T, model_action_dim)
@@ -361,10 +384,13 @@ class KWMBase(nn.Module):
         z_obs = torch.stack(z_obs , dim=1)                           # (B, T - 1, n_K, d_K)
         delta_Ks = torch.stack(delta_Ks , dim=1)                     # (B, T - 1, n_K, d_K)
 
+        # L_prop: shared proprioception readout on every corrected state, K_0 included (in float32).
+        L_prop = F.mse_loss(self.read_proprio(Ks).float() , obs["proprio"].float())
+
         # L_dyn and L_rep: one distance between P's prediction and C's noiseless
         # corrected mean norm(K_hat + delta_K), with the stop-gradient on opposite
         # sides (matching the analytic Gaussian KL: the KL compares means while the
-        # noisy samples Ks flow forward through P and observation grounding heads).
+        # noisy samples Ks flow forward through P, ProprioReadout, and visual heads).
         # Detach K_hats inside C's residual skip so L_rep never sends an opposing
         # skip-connection gradient back into P.
         tau = K_dist_tau(w.tau , self.cfg.K_norm , self.cfg.d_K)     # scaled by K_coord_scale^2 (1 / d_K under sphericalnorm)
@@ -399,26 +425,32 @@ class KWMBase(nn.Module):
             d_roll = self.token_dist(K_roll , K_roll_target)                                # (B, n_chunks, rollout_steps)
             L_roll_match = d_roll.clamp(min=tau).mean()
 
-            # Gathered target observations at each open-loop step for subclass grounding losses.
+            # Gathered target observations at each open-loop step + shared L_roll_prop (in float32).
             obs_roll = self.extract_obs(obs=obs , at=target_index)                          # (B, n_chunks, rollout_steps, ...) for every modality
+            L_roll_prop = F.mse_loss(self.read_proprio(K_roll).float() , obs_roll["proprio"].float())
         else:                                                                               # rollout_steps == 0: Stage 2 disabled
             K_roll = None
             target_index = None
             obs_roll = None
             L_roll_match = Ks.new_zeros(() , dtype=torch.float32)
+            L_roll_prop = Ks.new_zeros(() , dtype=torch.float32)
 
         core_loss = (
+            w.l_prop       * L_prop       +
             w.l_dyn        * L_dyn        +
             w.l_rep        * L_rep        +
             w.l_var        * L_var        +
-            w.l_roll_match * L_roll_match
+            w.l_roll_match * L_roll_match +
+            w.l_roll_prop  * L_roll_prop
         )
 
         components = {
+            "L_prop"       : L_prop ,
             "L_dyn"        : L_dyn ,
             "L_rep"        : L_rep ,
             "L_var"        : L_var ,
             "L_roll_match" : L_roll_match ,
+            "L_roll_prop"  : L_roll_prop ,
             # Diagnostics, logged only:
             "d_dyn"        : d_dyn.detach().mean() ,                          # K_hat-to-K distance before the tau floor
             "d_rep"        : d_rep.detach().mean() ,                          # the same distance (equal in value to d_dyn)

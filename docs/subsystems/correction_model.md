@@ -31,7 +31,7 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **C** begins as th
 ## Training signals
 
 - **Visual grounding:** `L_rec_viz` directly on `K_closed` in `kwm_patch`; `L_obs` on `K_hat_closed` via BPTT from earlier closed-loop steps in `kwm_lp`.
-- **Proprioception grounding:** `L_prop` (via **D**\_prop / `ProprioReadout`) directly on `K_closed` in `kwm_patch`; `kwm_lp` has no separate proprioception loss, since `L_obs` covers every modality of **O**.
+- **Proprioception grounding:** `L_prop` (via shared **D**\_prop / `ProprioReadout` in `kwm_core`) directly on `K_closed` across both `kwm_patch` and `kwm_lp`.
 - **L_rep:** `max(tau, d(sg(K̂), norm(sg(K̂) + delta_K)))` — prices **C**'s noiseless mean correction while detaching **K̂** inside the residual skip so `L_rep` never sends an opposing gradient into **P**; the noisy sample `K_next` flows forward into subsequent steps and readouts.
 - **L_dyn** and Stage 2 open-loop rollout losses do not backpropagate into **C** (`K_rep` is detached on those paths).
 - **L_var:** across-batch standard deviation floor on `K_closed` and `z_obs`.

@@ -1,14 +1,13 @@
 """Patch-decoding K-WM settings (``kwm_patch``): the one place each setting and default is written.
 
-Inherits the shared filter settings from ``KWMCoreConfig`` and ``CoreLossConfig``
-(``kwm/models/kwm_core/config.py``) and adds the multimodal observation decoder
-heads (visual patch head ``Decoder`` and proprioception head ``ProprioReadout``)
-and their observation-decoding loss fields:
+Inherits the shared filter and proprioception-readout settings from
+``KWMCoreConfig`` and ``CoreLossConfig`` (``kwm/models/kwm_core/config.py``)
+and adds the visual patch decoder head ``Decoder`` and visual patch MSE loss
+fields:
 
-- ``ProprioReadoutConfig``: ``cfg.proprio_readout`` (proprio.py, D_prop)
-- ``DecoderConfig``:        ``cfg.decoder``         (decoder.py, D_vis)
-- ``PatchLossConfig``:      ``cfg.loss``            (extends ``CoreLossConfig`` with visual patch and proprio MSE weights)
-- ``KWMPatchConfig``:       top-level ``model=kwm_patch`` schema (``kwm_patch_schema``)
+- ``DecoderConfig``:   ``cfg.decoder`` (decoder.py, D_vis)
+- ``PatchLossConfig``: ``cfg.loss``    (extends ``CoreLossConfig`` with visual patch MSE weights)
+- ``KWMPatchConfig``:  top-level ``model=kwm_patch`` schema (``kwm_patch_schema``)
 
 Hydra and ``KWMPatch.from_config(...)`` merge nested dicts and dotted overrides
 (e.g. ``model.decoder.depth=3``, ``model.proprio_readout.d_prop=64``,
@@ -23,23 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-from kwm.models.kwm_core.config import CoreLossConfig, KWMCoreConfig
-
-
-@dataclass
-class ProprioReadoutConfig:
-    """Proprioception decoder head D_prop on K (proprio.py)."""
-
-    d_prop: int = 128                   # query token width inside the readout; must be divisible by n_heads
-    depth: int = 1                      # depth of the readout's cross-attention transformer
-    n_heads: int = 4                    # attention heads for the readout; must divide d_prop
-    hidden_ratio: float = 4.0           # MLP expansion factor inside the readout's transformer
-    dropout: float = 0.1                # dropout for the readout during training
-
-    def __post_init__(self) -> None:
-        """Reject invalid dropout rates at startup."""
-        if not 0.0 <= self.dropout < 1.0:                            # PyTorch Dropout requires [0, 1)
-            raise ValueError(f"proprio_readout.dropout must be in [0, 1); got {self.dropout}")
+from kwm.models.kwm_core.config import CoreLossConfig, KWMCoreConfig, ProprioReadoutConfig  # noqa: F401
 
 
 @dataclass
@@ -65,16 +48,14 @@ class DecoderConfig:
 
 @dataclass
 class PatchLossConfig(CoreLossConfig):
-    """Training-loss settings for ``KWMPatch.loss`` (extends ``CoreLossConfig`` with visual patch and proprio terms)."""
+    """Training-loss settings for ``KWMPatch.loss`` (extends ``CoreLossConfig`` with visual patch terms)."""
 
     # Patch subsampling
     n_rec_patches: int = 64             # visual patches decoded per state for L_rec_viz and L_roll_rec_viz (of n_patches)
 
-    # Multimodal decoder loss weights (each term is multiplied by its l_<term>)
+    # Visual patch decoder loss weights (each term is multiplied by its l_<term>)
     l_rec_viz: float = 1.0              # L_rec_viz: decoded visual tokens of the corrected states vs. the real frames
-    l_prop: float = 0.1                 # L_prop: proprio readout of the corrected states vs. measured proprio (scaled for 4 dims vs. visual patches; 0 disables)
     l_roll_rec_viz: float = 0.5         # L_roll_rec_viz: decoded visual tokens of the open-loop states vs. the real frames (matches l_roll_match)
-    l_roll_prop: float = 0.05           # L_roll_prop: proprio readout of the open-loop states vs. real proprio
 
     def __post_init__(self) -> None:
         """Validate inherited core loss settings plus ``n_rec_patches``."""
@@ -90,8 +71,7 @@ class KWMPatchConfig(KWMCoreConfig):
     # How to build it (read by the registry and KWMPatch.from_config, not by the network)
     name: str = "kwm_patch"             # the package kwm/registry.py imports (kwm/models/kwm_patch/)
 
-    # Multimodal observation decoder heads (D_prop + D_vis) and full training-loss config
-    proprio_readout: ProprioReadoutConfig = field(default_factory=ProprioReadoutConfig)
+    # Visual patch decoder head (D_vis) and full training-loss config
     decoder: DecoderConfig = field(default_factory=DecoderConfig)
     loss: PatchLossConfig = field(default_factory=PatchLossConfig)
 

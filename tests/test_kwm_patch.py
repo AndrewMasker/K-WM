@@ -1103,18 +1103,18 @@ def test_noise_after_norm_blocks_radial_inflation_and_qk_norm_bounds_attention()
     assert len(off_attns) == len(on_attns) and all(a.q_norm is None and a.k_norm is None for a in off_attns)
 
 
-def test_kwm_core_is_decoder_free_and_runs_pure_filter_losses(monkeypatch):
-    """kwm_core owns only P, C (with R), and pure filter losses (no ProprioReadout or proprio loss keys)."""
+def test_kwm_core_owns_filter_and_shared_proprio_readout(monkeypatch):
+    """kwm_core owns P, C (with R), and shared ProprioReadout D_prop (L_prop/L_roll_prop), with no visual Decoder."""
     from dataclasses import dataclass, field, fields
     from types import SimpleNamespace
 
     import kwm.models.kwm_core as kwm_core
 
-    # Core configs and package exports contain no observation-decoding heads or proprio loss weights.
-    assert "proprio_readout" not in {f.name for f in fields(KWMCoreConfig)}
-    assert {"l_prop", "l_roll_prop"}.isdisjoint({f.name for f in fields(CoreLossConfig)})
-    assert not hasattr(kwm_core, "ProprioReadout")
-    assert not hasattr(kwm_core, "ProprioReadoutConfig")
+    # Core configs and package exports include shared ProprioReadout and proprio loss weights, never visual Decoder.
+    assert "proprio_readout" in {f.name for f in fields(KWMCoreConfig)}
+    assert {"l_prop", "l_roll_prop"}.issubset({f.name for f in fields(CoreLossConfig)})
+    assert hasattr(kwm_core, "ProprioReadout") and hasattr(kwm_core, "ProprioReadoutConfig")
+    assert not hasattr(kwm_core, "Decoder")
 
     @dataclass
     class _PureCoreConfig(KWMCoreConfig):
@@ -1129,12 +1129,14 @@ def test_kwm_core_is_decoder_free_and_runs_pure_filter_losses(monkeypatch):
         perception=PerceptionConfig(d_obs=16, n_glob=2, n_heads=2, d_pos=8, n_proprio=2),
         predictor=PredictorConfig(n_A=2, depth=1, n_heads=2),
         corrector=CorrectorConfig(depth=1, n_heads=2),
+        proprio_readout=kwm_core.ProprioReadoutConfig(d_prop=16, depth=1, n_heads=2),
         loss=CoreLossConfig(window_len=4, rollout_steps=2),
     )
     model = _PureCoreModel(cfg).eval()
-    assert not hasattr(model, "proprio_readout")
-    assert not hasattr(model, "read_proprio")
-    assert {k.split(".", 1)[0] for k in model.trainable_state_dict()} == {"predictor", "corrector"}
+    assert not hasattr(model, "decoder")
+    assert hasattr(model, "proprio_readout") and hasattr(model, "read_proprio")
+    seen_prefixes = list(dict.fromkeys(k.split(".", 1)[0] for k in model.trainable_state_dict()))
+    assert seen_prefixes == ["predictor", "corrector", "proprio_readout"]
 
     batch = {
         "obs": {"visual": torch.randn(2, 4, 9, 8), "proprio": torch.randn(2, 4, 4)},
@@ -1142,17 +1144,24 @@ def test_kwm_core_is_decoder_free_and_runs_pure_filter_losses(monkeypatch):
     }
     core_loss, core_parts, rollout = model._run_filter_losses(batch)
     assert torch.isfinite(core_loss)
-    assert set(core_parts) == {"L_dyn", "L_rep", "L_var", "L_roll_match", "d_dyn", "d_rep", "delta_K_norm"}
+    assert set(core_parts) == {
+        "L_prop", "L_dyn", "L_rep", "L_var", "L_roll_match", "L_roll_prop", "d_dyn", "d_rep", "delta_K_norm",
+    }
     assert set(rollout.obs) == {"visual", "proprio"}
     assert rollout.obs_open is not None and set(rollout.obs_open) == {"visual", "proprio"}
+    assert model.read_proprio(rollout.K_closed).shape == (2, 4, 4)
 
-    # KWMBase.configure_perf compiles only predictor and corrector transformers.
+    # KWMBase.configure_perf compiles predictor, corrector, and proprio_readout transformers.
     compiled = []
-    for label, mod in (("predictor", model.predictor.transformer), ("corrector", model.corrector.transformer)):
+    for label, mod in (
+        ("predictor", model.predictor.transformer),
+        ("corrector", model.corrector.transformer),
+        ("proprio_readout", model.proprio_readout.transformer),
+    ):
         monkeypatch.setattr(mod, "compile", lambda mode=None, _l=label: compiled.append((_l, mode)))
     model.configure_perf(SimpleNamespace(compile=True, compile_mode="default", fused_optimizer=True))
     assert model._fused_optimizer is True
-    assert compiled == [("predictor", "default"), ("corrector", "default")]
+    assert compiled == [("predictor", "default"), ("corrector", "default"), ("proprio_readout", "default")]
 
 
 def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_path, monkeypatch):

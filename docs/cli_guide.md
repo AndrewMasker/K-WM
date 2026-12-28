@@ -79,7 +79,7 @@ Two planners exist under [`configs/planner/`](../configs/planner/README.md):
 | Planner | Works with | What it does |
 | --- | --- | --- |
 | `planner=dino_wm_cem` | `dino_wm` only | Port of upstream DINO-WM's CEM and stateless MPC (`kwm/models/dino_wm/planning.py`). |
-| `planner=belief_cem` | `kwm_patch`, `kwm_lp`, `dino_wm` | Shared belief CEM and predict/correct MPC (`kwm/planning/belief_cem.py`). Uses `DinoWM.rollout_belief` (KV cache + query trim) automatically on `dino_wm`. Note: `kwm_lp` uses a single unified multimodal target and rejects `planner.alpha != 1.0`. |
+| `planner=belief_cem` | `kwm_patch`, `kwm_lp`, `dino_wm` | Shared belief CEM and predict/correct MPC (`kwm/planning/belief_cem.py`). Uses `DinoWM.rollout_belief` (KV cache + query trim) automatically on `dino_wm`. On `kwm_patch` and `kwm_lp`, `planner.alpha` weights the shared **D**\_prop proprio cost against the visual cost (any value >= 0; `0.0` skips **D**\_prop). |
 
 ```bash
 # Run DINO-WM through the shared belief planner for a matched comparison:
@@ -88,7 +88,7 @@ uv run python -m kwm.eval model.checkpoint=checkpoints/pusht/model_latest.pth pl
 # Fast 4-iteration CEM budget ablation:
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.opt_steps=4
 
-# Vision-only planning cost (skip ProprioReadout):
+# Vision-only planning cost (skip ProprioReadout; works for kwm_patch and kwm_lp):
 uv run python -m kwm.eval run=runs/kwm_patch_pusht/<time> planner=belief_cem planner.alpha=0.0
 
 # 64-patch subset planning cost ablation (kwm_patch only):

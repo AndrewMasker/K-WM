@@ -2,7 +2,7 @@
 # Every setting, its type and its default (Push-T values) is in KWMLpConfig
 # (kwm/models/kwm_lp/config.py) and its inherited KWMCoreConfig
 # (kwm/models/kwm_core/config.py). This file only links the model to the data config.
-# Override any setting from the command line, e.g. model.d_target=64 or model.rdmreg.prior=gaussian.
+# Override any setting from the command line, e.g. model.d_target=128 or model.rdmreg.axis_weight=0.0.
 defaults:
   - kwm_lp_schema  # KWMLpConfig: unknown keys and wrong types fail at startup
   - _self_

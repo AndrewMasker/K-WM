@@ -1,13 +1,13 @@
-# Lp Observation Grounding and RDMReg (`kwm_lp`)
+# Lp Visual Grounding and RDMReg (`kwm_lp`)
 
-> **Implemented in [`kwm/models/kwm_lp/`](../../kwm/models/kwm_lp/README.md)** (`TargetEncoder` for **E**, `ObsHead` for **H**, `rdmreg.py` for `RepReLU` and RDMReg, and `KWMLp` / `LpGoal` in `model.py`; settings and defaults live once in [`kwm/models/kwm_lp/config.py`](../../kwm/models/kwm_lp/config.py)). This document explains the math and intuition behind `kwm_lp`'s learned-target grounding—where "$L_p$" comes from, what a Rectified Generalized Gaussian looks like, how RDMReg prevents collapse via exact 1D 2-Wasserstein matching, and how it plugs cleanly into K-WM's shared predict-correct filter (`kwm_core`). See [../method_overview.md](../method_overview.md#variant-2-learned-target-lp-grounding-kwm_lp) for the summary and ablations.
+> **Implemented in [`kwm/models/kwm_lp/`](../../kwm/models/kwm_lp/README.md)** (visual-only `TargetEncoder` for **E**, `ObsHead` for **H**, `rdmreg.py` for `RepReLU`, exact quantiles, and RDMReg, and `KWMLp` / `LpGoal` in `model.py`; settings and defaults live once in [`kwm/models/kwm_lp/config.py`](../../kwm/models/kwm_lp/config.py)). Agent proprioception is grounded separately on **K** via `kwm_core`'s shared `ProprioReadout` (**D**\_prop). This document explains the math and intuition behind `kwm_lp`'s learned-target visual grounding—where "$L_p$" comes from, what a Rectified Generalized Gaussian looks like, how random-slice + axis-aligned 1D 2-Wasserstein RDMReg prevents both rank collapse and bimodal coordinate collapse, and why **E** must be visual-only. See [../method_overview.md](../method_overview.md#variant-2-learned-target-lp-grounding-kwm_lp) for the summary and ablations.
 
-Both `kwm_patch` and `kwm_lp` are latent-space JEPAs (neither predicts raw pixels). The difference is **whether the grounding targets across all modalities of O (frozen visual patches + proprioception) are fixed or jointly learned**:
+Both `kwm_patch` and `kwm_lp` are latent-space JEPAs (neither predicts raw pixels) sharing the exact same predict-correct filter (**P**, **C**, **R**) and proprioception readout (**D**\_prop on **K** in `kwm_core`). The difference is **whether visual grounding targets are fixed frozen patches or jointly learned**:
 
-- **`kwm_patch` (frozen-target JEPA)** predicts fixed targets for every modality of **O** via a multimodal observation decoder **D**—a visual patch head **D**\_vis predicts the frozen 14 × 14 spatial patch tokens of DINOv2, and a proprioception head **D**\_prop (`ProprioReadout`) predicts robot proprioception. Because DINOv2 is frozen and proprioception comes from sensors, the targets cannot collapse—but **K** must carry enough spatial detail to predict every patch, even unpredictable background clutter.
-- **`kwm_lp` (learned-target JEPA)** drops the multimodal observation decoder **D** (both **D**\_vis and **D**\_prop, neither of which lives in `kwm_core`) and replaces it with a **learned, stateless target encoder E** over all modalities of **O** (`eₜ₊₁ = E(Oₜ₊₁)`) and a lightweight **content-query prediction head H** (`êₜ₊₁ = H(K̂ₜ₊₁)`). Because **E** is trained jointly with the world model, **E** can discard unpredictable visual details—provided an anti-collapse regularizer stops **E** from mapping every frame to a constant.
+- **`kwm_patch` (frozen-target visual JEPA)** predicts the frozen 14 × 14 spatial patch tokens of DINOv2 via a visual patch decoder **D**\_vis (`Decoder`). Because DINOv2 is frozen, the targets cannot collapse—but **K** must carry enough spatial detail to predict every patch, even unpredictable background clutter.
+- **`kwm_lp` (learned-target visual JEPA)** drops the visual patch decoder **D**\_vis and replaces it with a **learned, stateless visual-only target encoder E** (`eₜ₊₁ = E(Oₜ₊₁^vis)`) and a lightweight **content-query prediction head H** (`êₜ₊₁ = H(K̂ₜ₊₁)`). Because **E** is trained jointly with the world model, **E** can discard unpredictable visual details—provided an anti-collapse regularizer stops **E** from mapping every frame to a constant or collapsing onto a subset of coordinates.
 
-That anti-collapse regularizer is **RDMReg** (Rectified Distribution-Matching Regularizer), from **LpWM** (*LpWM: A Case for Sparse Representations in World Models*, arXiv:2608.22764), **Rectified LpJEPA** (arXiv:2602.01456), and the closely related **LeWorldModel / LeWM** (arXiv:2603.19312).
+That anti-collapse regularizer is **RDMReg** (Rectified Distribution-Matching Regularizer), from **LpWM** (*LpWM: A Case for Sparse Representations in World Models*, arXiv:2608.22764), **Rectified LpJEPA** (arXiv:2602.01456), and the closely related **LeWorldModel / LeWM** (arXiv:2603.19312), extended here with a coordinate-wise exact-quantile 1D $W_2^2$ term.
 
 ---
 
@@ -84,52 +84,38 @@ Once rectified, *both* Gaussian and Laplace produce exact zeros at the same rate
 - **Rectified Gaussian ($p = 2$)** decays as $\exp(-y^2 / 2\sigma^2)$, which drops off super-exponentially and strongly penalizes any coordinate that fires far above $\sigma$. Active features get squashed into a narrow band.
 - **Rectified Laplace ($p = 1$)** decays as $\exp(-y / \sigma)$—heavier tails that allow a few active coordinates to spike strongly when something salient occurs (such as a pusher-to-T contact) while other coordinates stay cleanly off at $0$.
 
-This creates a useful split inside the representation: the **binary support** (which coordinates are non-zero) separates discrete regimes or entities, while the **continuous magnitudes** of active coordinates encode continuous within-regime state (such as exact pose or velocity).
+This creates a useful split inside the representation: the **binary support** (which coordinates are non-zero) separates discrete regimes or entities, while the **continuous magnitudes** of active coordinates encode continuous within-regime state (such as exact pose or contact geometry).
 
 ---
 
-## 3. How RDMReg works: Cramér-Wold + Exact 1D 2-Wasserstein
+## 3. How RDMReg works: Random Slices + Axis-Aligned Exact Quantiles
 
-We want the empirical distribution of a batch of encoded vectors $E \in \mathbb{R}^{B \times d}$ to match the fixed $d$-dimensional RGG target distribution. Matching distributions directly in high dimensions ($d \ge 64$) suffers from the curse of dimensionality.
+We want the empirical distribution of a batch of encoded vectors $E \in \mathbb{R}^{B \times d}$ to match the fixed $d$-dimensional RGG target distribution. Matching distributions directly in high dimensions suffers from the curse of dimensionality, and Rectified Generalized Gaussians are not closed under linear combinations, so RDMReg combines two complementary **exact 1D 2-Wasserstein** terms:
 
-SIGReg (used in LeWM for dense Gaussians) sidesteps this analytically because linear projections of a Gaussian are still Gaussian, with a closed-form characteristic function. **Rectified Generalized Gaussians are not closed under linear combinations**, so RDMReg instead compares fresh target samples using the **sliced 2-Wasserstein distance** in three steps:
+$$
+\mathcal{L}_{\mathrm{rdmreg}} = \mathcal{L}_{\mathrm{rdmreg\_slice}} + w_{\mathrm{axis}}\,\mathcal{L}_{\mathrm{rdmreg\_axis}}.
+$$
 
-1. **Sample a fresh detached target batch $Y \in \mathbb{R}^{B \times d}$.** Draw i.i.d. samples on-device from the fixed $\mathcal{GN}_p(\mu_{\mathrm{eff}}, \sigma_{\mathrm{eff}})$ and apply `.relu()` when `rdmreg.rectify=True` (`sample_rdmreg_target` in [`kwm/models/kwm_lp/rdmreg.py`](../../kwm/models/kwm_lp/rdmreg.py)).
-2. **Project onto $M$ random unit directions (Cramér-Wold theorem).** Sample $C \in \mathbb{R}^{d \times M}$ with unit-norm columns $c_m \sim \operatorname{Unif}(\mathbb{S}^{d-1})$ and compute 1D projections $U = E C$ and $V = Y C$ (both shape `(B, M)`). By the **Cramér-Wold theorem**, two distributions in $\mathbb{R}^d$ are identical if and only if all of their 1D projections $c^\top e$ and $c^\top y$ match for every direction $c \in \mathbb{S}^{d-1}$.
-3. **Sort along the batch axis and take MSE (exact 1D 2-Wasserstein).** Sort each column of $U$ and $V$ in ascending order across the $B$ batch items and compute the mean squared difference between the sorted values.
+1. **Random Cramér-Wold slices (`L_rdmreg_slice`):** Sample a fresh detached target batch $Y \in \mathbb{R}^{B \times d}$ (`sample_rdmreg_target`) and $M$ random unit directions $C \in \mathbb{R}^{d \times M}$ ($c_m \sim \operatorname{Unif}(\mathbb{S}^{d-1})$). Project $U = EC$ and $V = YC$, sort each column along the batch axis, and take MSE. By the **Cramér-Wold theorem**, matching all 1D projections enforces joint independence across coordinates and penalizes rank collapse or copied dimensions.
+2. **Axis-aligned exact quantiles (`L_rdmreg_axis`, weighted by `rdmreg.axis_weight`):** Sort each coordinate column $E[:, j]$ along the batch axis and take MSE directly against the **deterministic midpoint quantiles** (`rdmreg_quantiles`) of the resolved 1D prior:
+   $$
+   p_k = \frac{k + 0.5}{B}, \qquad q_k = \operatorname{ReLU}\!\big(F^{-1}(p_k;\, \mu_{\mathrm{eff}}, \sigma_{\mathrm{eff}})\big) \qquad (k = 0, \dots, B - 1),
+   $$
+   where closed-form $F^{-1}(p)$ exists for both Laplace ($\mu_{\mathrm{eff}} - \sigma_{\mathrm{eff}}\operatorname{sign}(2p - 1)\ln(1 - |2p - 1|)$) and Gaussian ($\mu_{\mathrm{eff}} + \sigma_{\mathrm{eff}}\sqrt{2}\,\operatorname{erfinv}(2p - 1)$).
+
+### Why both terms are necessary
+
+Pure random unit slices suffer from concentration of measure: for $c \sim \operatorname{Unif}(\mathbb{S}^{d-1})$, $\operatorname{Var}(e^\top c) \approx \frac{1}{d}\sum_j \sigma_j^2$, and the CLT blurs coordinate-wise sparsity into a near-Gaussian. An encoder can cheat pure random-slice RDMReg by parking most coordinates in a tight, always-on bump around the target mean ($\mu_Y \approx 0.58$, $\sigma \approx 0.2$, slashing `L_obs`) while inflating a handful of easy coordinates to $\sigma \approx 1.55$ to preserve the average variance. Axis-aligned matching closes that loophole completely (giving a ~9–11× stronger penalty against bimodal coordinate collapse with half the finite-sample floor of sampled targets and zero Monte Carlo target noise), while random slices continue to enforce cross-coordinate independence (catching copied/correlated dimensions that per-axis marginals cannot see). Setting `rdmreg.axis_weight = 0.0` cleanly recovers pure random-slice RDMReg for ablations.
 
 ### Why `sort` + MSE is the exact 1D 2-Wasserstein distance
 
-Picture $B$ pebbles at 1D positions $u_1 \le u_2 \le \dots \le u_B$ (the projected embeddings) and $B$ holes at $v_1 \le v_2 \le \dots \le v_B$ (the projected target samples). We want to move one pebble into each hole to minimize total squared travel distance $\frac{1}{B}\sum_{i=1}^B (u_i - v_{\pi(i)})^2$.
-
-Any assignment where two paths cross ($u_1 < u_2$ sent to $v_2 > v_1$) is strictly more expensive than uncrossing them:
+Picture $B$ pebbles at 1D positions $u_1 \le u_2 \le \dots \le u_B$ (the projected or coordinate embeddings) and $B$ holes at $v_1 \le v_2 \le \dots \le v_B$ (the target quantiles or projected samples). Moving one pebble into each hole to minimize $\frac{1}{B}\sum_{i=1}^B (u_i - v_{\pi(i)})^2$ never crosses paths, because:
 
 $$
 \big((u_1 - v_2)^2 + (u_2 - v_1)^2\big) - \big((u_1 - v_1)^2 + (u_2 - v_2)^2\big) = 2(u_2 - u_1)(v_2 - v_1) > 0.
 $$
 
-Therefore, the optimal transport matching in 1D is **always** pairing the $i$-th smallest pebble with the $i$-th smallest hole. Sorting both columns and computing MSE is not an approximation—it is the exact squared 2-Wasserstein distance $W_2^2$ on each 1D slice.
-
-Two practical properties make 1D $W_2^2$ ideal here:
-
-- **Smooth gradients even under total collapse.** Unlike KL divergence (which blows up or goes flat when supports do not overlap), Wasserstein measures literal geometric distance between points. Even if every embedding collapses to $0$, each point receives a clean linear gradient pulling it toward its matched target quantile.
-- **Handles mixed discrete-continuous distributions effortlessly.** No density estimation or special-case delta handling is needed: ~50% of the target samples are exact zeros, so sorting naturally lines up the zero mass and the continuous positive tail together.
-
-### How RDMReg responds to each mode of collapse
-
-- **Complete collapse** (all frames map to one vector $e_0$): every 1D projection $U[:, m]$ is constant, while $V[:, m]$ is spread out, producing a large $W_2^2$ penalty.
-- **Dimensional / rank collapse** (embeddings live in a low-dimensional subspace): directions orthogonal to that subspace see $U[:, m] \approx 0$ while $V[:, m]$ has full variance. A random direction is only partly orthogonal to it, so this penalty weakens as the subspace grows (see below).
-- **Correlated / redundant coordinates** (e.g. $e_1 = e_2$): along directions such as $c = (1, -1, 0, \dots)/\sqrt{2}$, $c^\top e = 0$ identically, whereas independent target coordinates keep full spread along $c$.
-
-**Partial redundancy is only weakly penalized at small batch sizes.** Total collapse is expensive, but an embedding whose marginals are right and whose coordinates repeat each other looks almost correct along most random directions. The loss also has a finite-sample floor, because two batches drawn from the same distribution never sort to identical values. Measured with the default prior at $B = 32$, $d = 128$:
-
-| Embedding | `rdmreg_loss` | RankMe |
-| --- | --- | --- |
-| Independent draws from the target (the floor) | 0.16 | 121 |
-| 16 independent coordinates, each copied 8 times | 0.21 | 15 |
-| All zeros | 1.34 | n/a |
-
-`L_obs` can therefore pull **E** toward a low-rank code at little cost in `L_rdmreg`. Check `e_rankme` in `suite=diagnostics` early in a run rather than reading a low `L_rdmreg` as proof of a full-rank embedding. A larger batch lowers the floor (0.013 at $B = 512$, against 0.059 for the 16-coordinate case), which makes redundancy stand out more.
+Pairing the $i$-th smallest value with the $i$-th smallest target is therefore the exact squared 1D 2-Wasserstein distance $W_2^2$. It gives smooth linear gradients even under total collapse (all zeros) and handles the mixed discrete-continuous rectified distribution (point mass at $0$ + continuous positive tail) without any density estimation.
 
 ### Unit post-rectification variance scaling
 
@@ -143,9 +129,9 @@ When `rdmreg.scale` is `None` (the default in `RDMRegConfig`), `resolve_rdmreg_p
 
 ### Implementation in `kwm/models/kwm_lp/rdmreg.py` and `RepReLU`
 
-[`kwm/models/kwm_lp/rdmreg.py`](../../kwm/models/kwm_lp/rdmreg.py) implements `rdmreg_loss` and `rep_relu` (all defaults live in `RDMRegConfig` in [`kwm/models/kwm_lp/config.py`](../../kwm/models/kwm_lp/config.py)):
+[`kwm/models/kwm_lp/rdmreg.py`](../../kwm/models/kwm_lp/rdmreg.py) implements `rdmreg_quantiles`, `rdmreg_loss_parts`, `rdmreg_loss`, and `rep_relu` (all defaults live in `RDMRegConfig` in [`kwm/models/kwm_lp/config.py`](../../kwm/models/kwm_lp/config.py)):
 
-- **`rdmreg_loss`** operates per timestep on `(B, T - 1, d_target)` (transposed to `(T - 1, B, d_target)`), computes in `float32` (sorting and variance matching stay numerically crisp under bf16 autocast), draws fresh on-device targets `Y` (inverse CDF for Laplace, `randn` for Gaussian—zero CPU-GPU syncs) and independent random unit directions `(T - 1, d_target, n_slices)` per timestep, and returns `0.0` when `B < 2`.
+- **`rdmreg_loss_parts` / `rdmreg_loss`** operate per timestep on `(B, T - 1, d_target)` (transposed to `(T - 1, B, d_target)`), compute in `float32` with `torch.autocast(..., enabled=False)` (sorting and `bmm` stay numerically crisp under bf16 autocast), draw fresh on-device targets `Y` and independent random unit directions `(T - 1, d_target, n_slices)` per timestep, add `axis_weight * axis_loss` against deterministic `rdmreg_quantiles(B, ...)`, and return `0.0` when `B < 2`. `KWMLp.loss` logs `L_rdmreg`, `L_rdmreg_slice`, and `L_rdmreg_axis`.
 - **`rep_relu(x, surrogate)`** applies exact `ReLU` on the forward pass (true non-negative zeros) with a smooth straight-through surrogate on the backward pass:
 
 ```python
@@ -159,26 +145,34 @@ Plain `ReLU` has exact zero gradient whenever $x < 0$, so a unit pushed negative
 
 ## 4. How $L_p$ grounding plugs into K-WM (`kwm_lp`)
 
-Adapting LpWM's regularizer to a stateful predict-correct filter requires two structural boundaries:
+Adapting LpWM's regularizer to a stateful predict-correct filter requires three structural boundaries:
 
 ### Why the target encoder E must be stateless
 
-You cannot simply drop the decoder **D** and apply RDMReg directly to the knowledge state **K**ₜ₊₁. Because **K**ₜ₊₁ = **C**(**P**(**K**ₜ, aₜ), **O**ₜ₊₁) has a path from **K**ₜ and aₜ, the filter could cheat: **C** sets $\Delta = 0$ (ignoring **O**ₜ₊₁ completely) while **P** evolves an action- or noise-driven trajectory whose batch marginal matches Rectified Laplace. Both `L_dyn`/`L_rep` and `L_rdmreg` would hit zero while the model is totally blind to observations.
+You cannot simply drop **D**\_vis and apply RDMReg directly to the knowledge state **K**ₜ₊₁. Because **K**ₜ₊₁ = **C**(**P**(**K**ₜ, aₜ), **O**ₜ₊₁) has a path from **K**ₜ and aₜ, the filter could cheat: **C** sets $\Delta = 0$ (ignoring **O**ₜ₊₁ completely) while **P** evolves an action- or noise-driven trajectory whose batch marginal matches Rectified Laplace. Both `L_dyn`/`L_rep` and `L_rdmreg` would hit zero while the model is totally blind to observations.
 
-Computing the target **e**ₜ₊₁ = **E**(**O**ₜ₊₁) from frame $t+1$ alone—with zero access to **K** or $a$—closes that loophole. The only way **H**(**K̂**ₜ₊₁) can predict **E**(**O**ₜ₊₁) is if **K** actually tracks what is happening in the observations.
+Computing the target **e**ₜ₊₁ = **E**(**O**ₜ₊₁^vis) from frame $t+1$'s visual patches alone—with zero access to **K** or $a$—closes that loophole.
+
+### Why E must be visual-only (with proprioception grounded separately on K via D\_prop)
+
+Handing raw low-dimensional proprioception `(x_p, y_p, vx, vy)` directly to a jointly trained target encoder **E** creates an irresistible shortcut on Push-T: pusher kinematics are exact, linear in actions, include velocity, and involve zero contact physics, whereas the grey T-block only moves on contact. A multimodal **E** can completely ignore all 196 DINOv2 patches and expand the 4 proprio floats into high-variance sparse features that are >99% predictable over 15 open-loop steps—leaving the model blind to the T-block.
+
+Making **E** strictly visual-only (`TargetEncoder.forward(visual)`) and grounding proprioception directly on **K** via `kwm_core`'s shared `ProprioReadout` (**D**\_prop, matching `kwm_patch`) removes the direct route: **E** no longer receives exact pusher state or velocity and must build **e** from visual patches, while **D**\_prop grounds proprioception cleanly in both training (`L_prop`, `L_roll_prop`) and planning (`goal_cost(..., alpha)`).
+
+This narrows the shortcut but does not close it. The pusher is visible in every frame, so **E** can still encode only the pusher's position and ignore the T-block. RDMReg cannot detect this, because it checks the shape of **e**'s distribution, not what **e** is about: in a toy check with batch size 32 and 64 target dimensions, a small MLP given only a uniform 2D position reached an `L_rdmreg` of about 0.31, against about 0.33 for true samples from the prior. `L_obs` does not rule it out either, since the pusher is easier to predict than the T-block. Watch the T-block pose probes in `suite=diagnostics` (see [diagnostics.md](diagnostics.md)) rather than reading a low `L_rdmreg` as proof that **E** sees the block.
 
 ### Why C still reads perception tokens Z from R(K̂, O), not e
 
-In LpWM, the encoder output feeds directly into the dynamics model. In `kwm_lp`, **C** continues to read multimodal observation tokens **O** (visual patches + proprioception) through `kwm_core`'s perception readout **R**(**K̂**, **O**), while **E** is strictly the grounding target (and goal encoder):
+In LpWM, the encoder output feeds directly into the dynamics model. In `kwm_lp`, **C** continues to read multimodal observation tokens **O** (visual patches + proprioception) through `kwm_core`'s perception readout **R**(**K̂**, **O**), while **E** is strictly the visual grounding target (and visual goal encoder):
 
-1. **Clean, unconfounded comparison against `kwm_patch`.** Keeping the shared filter (**P**, **C**, **R**), filter dynamics losses (`l_dyn`, `l_rep`, `l_var`, `l_roll_match`), observation inputs (cached DINOv2 patches + proprioception), and optimizer identical ensures any difference between `kwm_patch` and `kwm_lp` comes solely from observation grounding: multimodal observation decoding (**D** = **D**\_vis + **D**\_prop) vs. learned-target RDMReg embeddings (**E** + **H**, with no **D**).
+1. **Clean, unconfounded comparison against `kwm_patch`.** Keeping the shared filter (**P**, **C**, **R**), shared proprioception readout (**D**\_prop), shared core losses (`l_prop`, `l_dyn`, `l_rep`, `l_var`, `l_roll_match`, `l_roll_prop`), observation inputs (cached DINOv2 patches + proprioception), and optimizer identical ensures any difference between `kwm_patch` and `kwm_lp` comes solely from visual grounding: frozen patch decoding (**D**\_vis) vs. learned-target RDMReg embeddings (**E** + **H**).
 2. **Spatial detail for belief updates.** **R** lets each knowledge token cross-attend directly over the 14 × 14 DINOv2 patch grid and proprioception tokens rather than bottlenecking perception through a single global vector **e**—and prevents **C** from being starved of observation signal early in training while **E** is still random.
-3. **Zero filter overhead at inference.** During acting and MPC replanning, **E** never runs inside the real-loop filter; it runs only once at the start of an episode to compute the goal vector **e**_g = **E**(**O**_g) over all modalities of the goal observation (image + proprioception), and CEM scores `KWMLp.target_dist(H(K_final), e_g)` (elementwise MSE, matching RDMReg's $1 / d_{\mathrm{target}}$ unit-sphere scale, with no decoder **D** in the planning loop). Because `kwm_lp` has no separate proprio head, `goal_cost` raises `ValueError` if called with `alpha != 1.0`.
+3. **Zero encoder overhead in the real-loop filter.** During acting and MPC replanning, **E** never runs inside the real-loop filter; it runs only once at the start of an episode to compute the visual goal vector **e**_g = **E**(**O**_g^vis), paired with normalized goal proprio in `LpGoal(target, proprio)`. CEM scores `KWMLp.target_dist(H(K_final), e_g) + alpha * MSE(D_prop(K_final), goal.proprio)` (skipping `D_prop` when `alpha == 0.0`, matching `kwm_patch`).
 
 ### Controlled comparison vs. follow-up experiments
 
-For the primary `kwm_patch` vs. `kwm_lp` benchmark on Push-T, **E** consumes the exact same multimodal observations **O** (cached frozen 14 × 14 DINOv2 patch tokens + normalized proprioception) as `kwm_patch` and shares the entire `kwm_core` filter and belief-dynamics weights (`l_dyn`, `l_rep`, `l_var`, `l_roll_match`) with no observation decoder **D**. Deeper $L_p$-specific extensions—replacing frozen DINOv2 with an end-to-end pixel ViT, making **K** itself sparse, adding within-episode temporal centering to RDMReg (to prevent static background features from satisfying batch-level RDMReg in cluttered scenes), or adding temporal-Jaccard / inverse-dynamics losses—belong in separate follow-up experiments.
+For the primary `kwm_patch` vs. `kwm_lp` benchmark on Push-T, **E** consumes the exact same frozen 14 × 14 DINOv2 patch tokens as `kwm_patch`'s **D**\_vis and shares the entire `kwm_core` filter, **D**\_prop, and core loss weights (`l_prop`, `l_dyn`, `l_rep`, `l_var`, `l_roll_match`, `l_roll_prop`). Deeper $L_p$-specific extensions—replacing frozen DINOv2 with an end-to-end pixel ViT, making **K** itself sparse, adding within-episode temporal centering to RDMReg (to prevent static background features from satisfying batch-level RDMReg in cluttered scenes), or adding temporal-Jaccard / inverse-dynamics losses—belong in separate follow-up experiments.
 
 ## Open questions
 
-Ablation sweeps on the implemented `kwm_lp` settings (target width `d_target`, RDMReg weight `loss.l_rdmreg`, `rdmreg.prior` / `rdmreg.rectify` / `rdmreg.mu`, `rdmreg.rep_relu_surrogate` `"softplus"` vs. `"gelu"`, whether matching **H**(**K̂**ₜ₊₁) alone vs. also supervising **H**(**K**ₜ₊₁) works better, and whether adding an auxiliary **D**\_prop head helps over multimodal **E**(**O**) alone) are tracked in [../method_overview.md](../method_overview.md#open-questions-and-variants-to-ablate).
+Ablation sweeps on the implemented `kwm_lp` settings (target width `d_target`, RDMReg weights `loss.l_rdmreg` and `rdmreg.axis_weight`, `rdmreg.prior` / `rdmreg.rectify` / `rdmreg.mu`, `rdmreg.rep_relu_surrogate` `"softplus"` vs. `"gelu"`, and whether matching **H**(**K̂**ₜ₊₁) alone vs. also supervising **H**(**K**ₜ₊₁) works better) are tracked in [../method_overview.md](../method_overview.md#open-questions-and-variants-to-ablate).

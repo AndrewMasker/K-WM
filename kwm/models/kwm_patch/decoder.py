@@ -1,10 +1,10 @@
 """Visual patch head D_vis for K-WM-Patch: O_hat_viz = D_vis(K) (see docs/method_overview.md, docs/subsystems/decoder.md).
 
 D_vis predicts frozen visual patch tokens from the unordered set of knowledge
-tokens K. Together with ``ProprioReadout`` (D_prop in ``proprio.py``), it forms
-``kwm_patch``'s multimodal observation decoder D (exposed via
-``KWMPatch.decode``), providing the fixed-target visual grounding loss
-``L_rec_viz`` and predicted visual patch tokens for planning.
+tokens K. Together with ``kwm_core``'s shared ``ProprioReadout`` (D_prop in
+``kwm/models/kwm_core/proprio.py``), it provides ``KWMPatch.decode``, the
+fixed-target visual grounding loss ``L_rec_viz``, and predicted visual patch
+tokens for planning.
 
 What happens in ``Decoder.forward``::
 
