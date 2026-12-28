@@ -4,9 +4,10 @@ Encodes a single frame's frozen visual patch tokens into a compact target
 vector ``e`` of width ``d_target``, with zero access to the knowledge state K,
 actions ``a``, or robot proprioception. Keeping E strictly stateless closes the
 loophole where P and C could satisfy RDMReg while ignoring observations; keeping
-E visual-only closes the proprioception shortcut (where E ignores visual patches
-and packs exact linear pusher state into ``e``). Agent proprioception is
-grounded separately on K via ``kwm_core``'s shared ``ProprioReadout`` (D_prop).
+E visual-only stops it from ignoring the patches and packing exact linear pusher
+state into ``e``. The pusher is still visible in the patches, so this alone does
+not guarantee that ``e`` encodes the T-block. Agent proprioception is grounded
+separately on K via ``kwm_core``'s shared ``ProprioReadout`` (D_prop).
 
 What happens in ``TargetEncoder.forward``::
 

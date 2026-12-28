@@ -46,4 +46,4 @@ class BeliefModel(Protocol):
 
 - Whether a learned distance-to-goal head is needed to get past local minima of feature distance.
 - Whether intermediate imagined states should also be scored (running cost) before a goal head exists.
-- Goal in **K**-space (running **C** on the goal frame and comparing **K** directly) vs. observation-target space (**D** / **E**).
+- Goal in **K**-space (running **C** on the goal frame and comparing **K** directly) vs. observation-target space (**D**\_vis / **E**).

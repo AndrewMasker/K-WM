@@ -80,6 +80,7 @@ REQUIRED_CORE_ATTRS = (
     "encode_obs",
     "train_window",
     "token_dist",
+    "read_proprio",
 )  # duck-typed K-WM filter interface shared by every KWMBase variant
 
 
@@ -247,9 +248,8 @@ def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frame
         L_obs_arr = model.target_dist(pred_e_hat, tgt_e[1:]).cpu().numpy()  # (T - 1,)
         L_obs_post_arr = model.target_dist(pred_e_post, tgt_e).cpu().numpy()  # (T,)
         pred_e_hat_arr = pred_e_hat.float().cpu().numpy()
-        if hasattr(model, "read_proprio"):
-            pred_prop = model.read_proprio(K_closed)              # (T, D_p)
-            L_prop_arr = ((pred_prop.float() - tgt_prop.float()) ** 2).mean(dim=-1).cpu().numpy()  # (T,)
+        pred_prop = model.read_proprio(K_closed)                  # (T, D_p)
+        L_prop_arr = ((pred_prop.float() - tgt_prop.float()) ** 2).mean(dim=-1).cpu().numpy()  # (T,)
 
     z_obs_arr = torch.stack(z_obs_list, dim=0).float().cpu().numpy()
     z_glob_arr = torch.stack(z_glob_list, dim=0).float().cpu().numpy() if z_glob_list else None
@@ -322,11 +322,11 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int, 
         "attn_entropy_norm_mean": ent_m,
         "attn_entropy_norm_std": ent_s,
     }
+    _, prop_m, prop_s = _agg([ep.L_prop for ep in episodes], offset=0)
+    prop_in, prop_ex = _split_window(prop_m, 0)
     if grounding_mode == "patch":
         _, rec_m, rec_s = _agg([ep.L_rec_viz for ep in episodes], offset=0)
-        _, prop_m, prop_s = _agg([ep.L_prop for ep in episodes], offset=0)
         rec_in, rec_ex = _split_window(rec_m, 0)
-        prop_in, prop_ex = _split_window(prop_m, 0)
         out.update({
             "L_rec_viz_mean": rec_m,
             "L_rec_viz_std": rec_s,
@@ -346,27 +346,24 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int, 
         _, post_m, post_s = _agg([ep.L_obs_post for ep in episodes], offset=0)
         obs_in, obs_ex = _split_window(obs_m, 1)
         post_in, post_ex = _split_window(post_m, 0)
-        summary: dict[str, Any] = {
-            "L_obs_in_window": obs_in,
-            "L_obs_extrap": obs_ex,
-            "L_obs_post_in_window": post_in,
-            "L_obs_post_extrap": post_ex,
-            "delta_K_norm_in_window": dk_in,
-            "delta_K_norm_extrap": dk_ex,
-        }
         out.update({
             "L_obs_mean": obs_m,
             "L_obs_std": obs_s,
             "L_obs_post_mean": post_m,
             "L_obs_post_std": post_s,
+            "L_prop_mean": prop_m,
+            "L_prop_std": prop_s,
+            "summary": {
+                "L_obs_in_window": obs_in,
+                "L_obs_extrap": obs_ex,
+                "L_obs_post_in_window": post_in,
+                "L_obs_post_extrap": post_ex,
+                "L_prop_in_window": prop_in,
+                "L_prop_extrap": prop_ex,
+                "delta_K_norm_in_window": dk_in,
+                "delta_K_norm_extrap": dk_ex,
+            },
         })
-        if all(ep.L_prop is not None for ep in episodes):
-            _, prop_m, prop_s = _agg([ep.L_prop for ep in episodes], offset=0)
-            prop_in, prop_ex = _split_window(prop_m, 0)
-            out.update({"L_prop_mean": prop_m, "L_prop_std": prop_s})
-            summary["L_prop_in_window"] = prop_in
-            summary["L_prop_extrap"] = prop_ex
-        out["summary"] = summary
     return out
 
 
@@ -376,10 +373,8 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int, 
 def _evaluate_open_loop(model, episodes: list[_EpisodeData], horizon: int, n_starts: int,
                         device: torch.device, grounding_mode: str) -> tuple[dict[str, Any], dict[int, list[tuple[np.ndarray, np.ndarray]]], float]:
     """Roll P open-loop from real closed-loop beliefs and compare against persistence and mean-obs baselines."""
-    has_prop = grounding_mode == "patch" or (hasattr(model, "read_proprio") and all(ep.tgt_prop is not None for ep in episodes))
-    if has_prop:
-        all_prop = torch.cat([ep.tgt_prop for ep in episodes], dim=0) # (N_frames, D_p)
-        mean_prop_dev = all_prop.mean(dim=0).to(device)               # (D_p,) dataset mean proprio target
+    all_prop = torch.cat([ep.tgt_prop for ep in episodes], dim=0)     # (N_frames, D_p)
+    mean_prop_dev = all_prop.mean(dim=0).to(device)                   # (D_p,) dataset mean proprio target
 
     if grounding_mode == "patch":
         all_viz = torch.cat([ep.tgt_viz for ep in episodes], dim=0)   # (N_frames, P, D_v)
@@ -395,8 +390,10 @@ def _evaluate_open_loop(model, episodes: list[_EpisodeData], horizon: int, n_sta
         mean_e = all_e.mean(dim=0)                                    # (d_target,) dataset mean target embedding
         mean_e_dev = mean_e.to(device)
         mean_baseline = float(model.target_dist(mean_e.unsqueeze(0), all_e).mean().item())
-        prop_keys = ("proprio_mse", "persist_proprio_mse", "mean_proprio_mse") if has_prop else ()
-        bucket_keys = ("obs_mse", "persist_obs_mse", "mean_obs_mse", *prop_keys, "K_norm", "K_drift")
+        bucket_keys = (
+            "obs_mse", "proprio_mse", "persist_obs_mse", "persist_proprio_mse",
+            "mean_obs_mse", "mean_proprio_mse", "K_norm", "K_drift",
+        )
         primary_key = "obs_mse"
 
     # KWMBelief is duck-typed with `.K`, so a tiny wrapper works for any KWMBase subclass.
@@ -416,8 +413,7 @@ def _evaluate_open_loop(model, episodes: list[_EpisodeData], horizon: int, n_sta
             continue
         K_closed_dev = ep.K_closed.to(device)
         actions_dev = ep.actions.to(device)
-        if has_prop:
-            tgt_prop_dev = ep.tgt_prop.to(device)
+        tgt_prop_dev = ep.tgt_prop.to(device)
         if grounding_mode == "patch":
             tgt_viz_dev = ep.tgt_viz.to(device)
         else:
@@ -465,22 +461,20 @@ def _evaluate_open_loop(model, episodes: list[_EpisodeData], horizon: int, n_sta
                 obs_err = model.target_dist(pe, te).tolist()
                 per_obs = model.target_dist(tgt_e_dev[s : s + 1].expand_as(te), te).tolist()
                 mn_obs = model.target_dist(mean_e_dev.unsqueeze(0).expand_as(te), te).tolist()
-                if has_prop:
-                    tp = tgt_prop_dev[s + 1 : s + 1 + h_eff].float()  # (h_eff, D_p)
-                    pp = model.read_proprio(K_open).float()
-                    prop_err = ((pp - tp) ** 2).mean(dim=1).tolist()
-                    per_prop = ((tgt_prop_dev[s : s + 1].float() - tp) ** 2).mean(dim=1).tolist()
-                    mn_prop = ((mean_prop_dev.unsqueeze(0).float() - tp) ** 2).mean(dim=1).tolist()
+                tp = tgt_prop_dev[s + 1 : s + 1 + h_eff].float()  # (h_eff, D_p)
+                pp = model.read_proprio(K_open).float()           # (h_eff, D_p)
+                prop_err = ((pp - tp) ** 2).mean(dim=1).tolist()
+                per_prop = ((tgt_prop_dev[s : s + 1].float() - tp) ** 2).mean(dim=1).tolist()
+                mn_prop = ((mean_prop_dev.unsqueeze(0).float() - tp) ** 2).mean(dim=1).tolist()
 
                 for j in range(h_eff):
                     h = j + 1
                     buckets["obs_mse"][h].append(obs_err[j])
                     buckets["persist_obs_mse"][h].append(per_obs[j])
                     buckets["mean_obs_mse"][h].append(mn_obs[j])
-                    if has_prop:
-                        buckets["proprio_mse"][h].append(prop_err[j])
-                        buckets["persist_proprio_mse"][h].append(per_prop[j])
-                        buckets["mean_proprio_mse"][h].append(mn_prop[j])
+                    buckets["proprio_mse"][h].append(prop_err[j])
+                    buckets["persist_proprio_mse"][h].append(per_prop[j])
+                    buckets["mean_proprio_mse"][h].append(mn_prop[j])
                     buckets["K_norm"][h].append(k_norm[j])
                     buckets["K_drift"][h].append(k_drift[j])
                     probe_pairs[h].append((K_open_cpu[j], ep.states[s + h]))
@@ -980,8 +974,7 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
     else:
         _band(ax, s1, closed_loop["L_obs_mean"], closed_loop["L_obs_std"], "L_obs (H(K_hat) vs E(O_vis))", "C1")
         _band(ax, s0, closed_loop["L_obs_post_mean"], closed_loop["L_obs_post_std"], "L_obs_post (H(K) vs E(O_vis))", "C2")
-        if "L_prop_mean" in closed_loop:
-            _band(ax, s0, closed_loop["L_prop_mean"], closed_loop["L_prop_std"], "L_prop (D_prop(K))", "C0")
+        _band(ax, s0, closed_loop["L_prop_mean"], closed_loop["L_prop_std"], "L_prop (D_prop(K))", "C0")
         ax.set_title("Closed-Loop Grounding Error vs. Step")
     ax.axvline(train_window_len - 1, color="grey", linestyle="--")
     ax.set_xlabel("Model Step t")
@@ -1035,27 +1028,14 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
         ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
     ax = axes[0, 1]
-    if "proprio_mse" in open_loop:
-        _band(ax, hs, open_loop["proprio_mse"], open_loop["proprio_mse_std"], "K-WM open-loop", "C0")
-        ax.plot(hs, open_loop["persist_proprio_mse"], "--", color="C1", label="persistence (last obs)")
-        ax.plot(hs, open_loop["mean_proprio_mse"], ":", color="grey", label="mean obs baseline")
-        if rollout_steps > 0:
-            ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7)
-        ax.set_title("Open-Loop Proprioception Error vs. Horizon")
-        ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Proprio MSE")
-        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
-    else:
-        obs_arr = np.array(open_loop["obs_mse"], dtype=np.float64)
-        mean_arr = np.maximum(np.array(open_loop["mean_obs_mse"], dtype=np.float64), 1e-12)
-        per_arr = np.maximum(np.array(open_loop["persist_obs_mse"], dtype=np.float64), 1e-12)
-        ax.plot(hs, obs_arr / mean_arr, "-o", markersize=3.2, color="C0", label="obs_mse / mean baseline")
-        ax.plot(hs, obs_arr / per_arr, "--s", markersize=3.2, color="C1", label="obs_mse / persistence")
-        ax.axhline(1.0, color="grey", linestyle=":", linewidth=1.0)
-        if rollout_steps > 0:
-            ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7)
-        ax.set_title("Normalized Open-Loop Target Error Ratio (< 1 Beats Baseline)")
-        ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Error Ratio")
-        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+    _band(ax, hs, open_loop["proprio_mse"], open_loop["proprio_mse_std"], "K-WM open-loop", "C0")
+    ax.plot(hs, open_loop["persist_proprio_mse"], "--", color="C1", label="persistence (last obs)")
+    ax.plot(hs, open_loop["mean_proprio_mse"], ":", color="grey", label="mean obs baseline")
+    if rollout_steps > 0:
+        ax.axvline(rollout_steps, color="grey", linestyle="--", alpha=0.7)
+    ax.set_title("Open-Loop Proprioception Error vs. Horizon")
+    ax.set_xlabel("Horizon h (model steps)"); ax.set_ylabel("Proprio MSE")
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
 
     ax = axes[1, 0]
     _band(ax, hs, open_loop["K_drift"], open_loop["K_drift_std"], "d(K_open, K_closed)", "C3")
