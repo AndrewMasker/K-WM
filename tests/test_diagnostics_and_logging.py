@@ -625,3 +625,51 @@ def test_plot_fractional_epochs_logy_bands_single_point_and_heterogeneous_legend
     plot_runs([run_a, run_b], labels=["A", "B"], out=tmp_path / "multi.png")
     _, fig_legend_texts = captured_figs[-1]
     assert fig_legend_texts == ["A", "B"]
+
+
+def test_plot_logy_ignores_loss_terms_that_are_switched_off(tmp_path, monkeypatch):
+    """A loss logged as a constant 0 (weight 0) is left off log axes and does not force its panel onto a linear axis."""
+    import matplotlib.pyplot as plt
+
+    from kwm.plot import plot_runs
+
+    def _write_run(name: str, l_rec_viz: list[float]) -> Path:
+        """Three-step kwm_patch-like log with the given L_rec_viz curve and L_roll_match switched off."""
+        run = tmp_path / name
+        run.mkdir()
+        (run / "metrics.jsonl").write_text("".join(
+            json.dumps({"epoch": 1, "step": 10 * (i + 1), "L_pred_viz": 1.0 / (i + 1), "L_pred_viz_std": 0.1,
+                        "L_rec_viz": rec, "L_rec_viz_std": 0.0, "L_roll_match": 0.0}) + "\n"
+            for i, rec in enumerate(l_rec_viz)
+        ))
+        return run
+
+    captured = []                                                   # one {title: (yscale, y-limits, curve labels)} per figure
+    real_savefig = plt.Figure.savefig
+
+    def _capture(self, *args, **kwargs):
+        captured.append({ax.get_title(): (ax.get_yscale(), ax.get_ylim(), [ln.get_label() for ln in ax.lines])
+                         for ax in self.axes if ax.get_visible()})
+        return real_savefig(self, *args, **kwargs)
+
+    monkeypatch.setattr(plt.Figure, "savefig", _capture)
+    off = _write_run("off", [0.0, 0.0, 0.0])                        # kwm_patch's default: l_rec_viz = 0
+    on = _write_run("on", [0.9, 0.6, 0.3])                          # posterior reconstruction enabled
+    dips = _write_run("dips", [0.9, 0.0, 0.3])                      # a live curve that touches 0 cannot be log-scaled
+
+    # 1. Single run: the panel stays log-scaled, with sane limits and without the zero curve.
+    plot_runs([off], out=tmp_path / "off.png", logy=True)
+    scale, ylim, curves = captured[-1]["Observation Grounding"]
+    assert scale == "log" and ylim[0] > 0.05 and curves == ["L_pred_viz"]
+    assert captured[-1]["Open-Loop Rollout"][0] == "linear"         # nothing but zeros: linear, curve still drawn
+    assert captured[-1]["Open-Loop Rollout"][2] == ["L_roll_match"]
+
+    # 2. Without --logy the zero curve is drawn as before; a curve that only touches 0 still forces a linear axis.
+    plot_runs([off], out=tmp_path / "linear.png")
+    assert captured[-1]["Observation Grounding"][2] == ["L_pred_viz", "L_rec_viz"]
+    plot_runs([dips], out=tmp_path / "dips.png", logy=True)
+    assert captured[-1]["Observation Grounding"][0] == "linear"
+
+    # 3. Comparing runs: the run with the term on keeps its log axis next to one with the term off.
+    plot_runs([off, on], labels=["off", "on"], out=tmp_path / "compare.png", logy=True)
+    assert captured[-1]["L_rec_viz"][0] == "log" and captured[-1]["L_rec_viz"][2] == ["on"]

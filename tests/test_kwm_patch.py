@@ -1281,6 +1281,3 @@ def test_kwm_patch_predictive_visual_loss_default_and_optional_posterior():
     # Saved configs from older runs that only recorded l_rec_viz still load cleanly via KWMPatch.from_config.
     reloaded_old = KWMPatch.from_config({"load_encoder": False, "loss": {"l_rec_viz": 1.0}})
     assert reloaded_old.cfg.loss.l_rec_viz == 1.0 and reloaded_old.cfg.loss.l_pred_viz == defaults.l_pred_viz
-
-
-

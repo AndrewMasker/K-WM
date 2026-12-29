@@ -250,6 +250,7 @@ Check [`TrainSettings`](../kwm/config/schema.py) for all loop defaults; common o
 - **Validation frequency:** raise `train.val_every_steps=2500` or `5000` to spend less wall time on periodic validation (keeping fewer, coarser validation points), or keep it smaller for denser curves and more frequent `best.pt` checks.
 - **Live monitoring:** watch `train/*` and `val/*` curves in real time with `uv run tensorboard --logdir runs/`, or render a summary PNG at any time with `uv run python -m kwm.plot runs/<name>/<time>`.
 - **Resuming after an interruption:** pass `train.resume=runs/<name>/<time>/checkpoints/last.pt` alongside the same `experiment=`, `seed=`, `train.steps=`, and memory flags (`model.loss.rollout_stride=...` / `train.batch_size=...`). Add `hydra.run.dir=runs/<name>/<time>` if you want TensorBoard and `metrics.jsonl` to append into the same run folder.
+- **Resuming with the same loss:** `train.resume` restores weights, optimizer states and `best_val_loss`, but loss settings come from the current defaults and command line, not from the old run's `config.yaml`. If they differ, the run continues on a different objective and `best.pt` compares losses that are not on the same scale. In particular, `kwm_patch` runs trained before `L_pred_viz` existed (no `l_pred_viz` in their `config.yaml`) need `model.loss.l_pred_viz=0.0 model.loss.l_rec_viz=1.0` to continue unchanged.
 
 ---
 

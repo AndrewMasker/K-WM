@@ -183,14 +183,22 @@ def _ordered_panels(runs: Sequence[RunMetrics]) -> list[tuple[str, list[str]]]:
 
 
 def _can_logy(values: Sequence[np.ndarray]) -> bool:
-    """True when at least one series is plotted and every plotted mean value is strictly positive."""
-    non_empty = [v for v in values if v.size > 0]
-    return bool(non_empty) and all(np.all(v > 0) for v in non_empty)
+    """True when at least one series is not all zero, and every such series has strictly positive means.
+
+    A loss term switched off by its weight (e.g. ``L_rec_viz`` with
+    ``loss.l_rec_viz=0``) is logged as a constant 0. It is ignored here, and
+    ``_plot_series`` leaves it off log axes, so it does not force the other
+    curves in its panel onto a linear axis.
+    """
+    nonzero = [v for v in values if np.any(v != 0)]             # drops empty and all-zero series
+    return bool(nonzero) and all(np.all(v > 0) for v in nonzero)
 
 
 def _plot_series(ax, series: Series, *, color, label: str, linestyle: str = "-",
                  marker: str | None = None, show_std: bool = True, logy_floor: float | None = None) -> None:
-    """Draw one curve plus an optional translucent ``mean +/- std`` band on ``ax``."""
+    """Draw one curve plus an optional translucent ``mean +/- std`` band on ``ax`` (all-zero curves are left off log axes)."""
+    if logy_floor is not None and not np.any(series.mean != 0):  # a constant 0 has no place on a log axis (see _can_logy)
+        return
     eff_marker = "o" if (marker is None and series.x.size == 1) else marker  # keep 1-point runs visible
     ax.plot(series.x, series.mean, color=color, linestyle=linestyle, marker=eff_marker,
             markersize=3.5 if eff_marker else None, linewidth=1.6, label=label)
@@ -247,7 +255,7 @@ def plot_runs(runs: Sequence[str | Path], out: str | Path | None = None, *,
                 s.mean for k in keys for s in (run.train.get(k), run.val.get(k)) if s is not None
             ]
             use_logy = logy and title not in NO_LOGY_PANELS and _can_logy(plotted_y)
-            logy_floor = (0.5 * min(float(v.min()) for v in plotted_y if v.size > 0)) if use_logy else None
+            logy_floor = (0.5 * min(float(v.min()) for v in plotted_y if np.any(v != 0))) if use_logy else None
             for ci, k in enumerate(keys):
                 color = cmap(ci % 10)
                 if k in run.train:
@@ -278,7 +286,7 @@ def plot_runs(runs: Sequence[str | Path], out: str | Path | None = None, *,
                 s.mean for run in parsed for s in (run.train.get(k), run.val.get(k)) if s is not None
             ]
             use_logy = logy and k not in NO_LOGY_METRICS and _can_logy(plotted_y)
-            logy_floor = (0.5 * min(float(v.min()) for v in plotted_y if v.size > 0)) if use_logy else None
+            logy_floor = (0.5 * min(float(v.min()) for v in plotted_y if np.any(v != 0))) if use_logy else None
             for ri, run in enumerate(parsed):
                 color = cmap(ri % 10)
                 if k in run.train:
