@@ -26,7 +26,8 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 ### Visual grounding terms (`kwm_patch` vs. `kwm_lp`)
 
 - **Frozen-target patch grounding (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig` with `Decoder`):**
-  - `L_rec_viz` (`loss.l_rec_viz`): MSE between the visual head **D**\_vis(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state.
+  - `L_pred_viz` (`loss.l_pred_viz`): one-step predictive MSE between **D**\_vis(`K_hat_closed`, `patch_idx`) and `visual_target(obs["visual"][:, 1:])` on `loss.n_rec_patches` distinct random patches per state (trains **D**\_vis, **P**, and earlier **C** / **R** steps without incentivizing **C** to copy unpredictable clutter into **K**).
+  - `L_rec_viz` (`loss.l_rec_viz`): optional posterior reconstruction MSE between **D**\_vis(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` (disabled by default in `PatchLossConfig`, skipping the extra decoder pass when zero).
   - `L_roll_rec_viz` (`loss.l_roll_rec_viz`): the same on `K_open` against `obs_open["visual"]` (0 when `rollout_steps == 0`).
 - **Learned-target $L_p$ visual grounding (`kwm_lp`, implemented in `KWMLp.loss` / `LpLossConfig` with visual-only `TargetEncoder` and `ObsHead`; see [lp_grounding.md](lp_grounding.md)):**
   - Drops the visual patch decoder **D**\_vis while sharing **D**\_prop (`L_prop`, `L_roll_prop`) from `kwm_core`.
@@ -38,7 +39,7 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 
 1. **Stage 1 (closed loop):** Encode the window, initialize **K**₀ via `init_belief_steps` applications of **C** on **O**₀, then alternate **P** and **C** for `T - 1` steps to produce `K_closed`, `K_hat_closed`, `z_obs`, and `delta_K`. Compute `L_prop`, `L_dyn`, `L_rep`, and `L_var`.
 2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, detach `K_closed[:, start_index]`, roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match` and `L_roll_prop`.
-3. **Visual grounding:** Subclass computes its visual grounding terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached)—`L_rec_viz` and `L_roll_rec_viz` in `KWMPatch.loss`, or `L_obs`, `L_roll_obs`, and `L_rdmreg` in `KWMLp.loss`.
+3. **Visual grounding:** Subclass computes its visual grounding terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; only open-loop starts are detached)—`L_pred_viz`, optional `L_rec_viz`, and `L_roll_rec_viz` in `KWMPatch.loss`, or `L_obs`, `L_roll_obs`, and `L_rdmreg` in `KWMLp.loss`.
 
 ## Optimization
 

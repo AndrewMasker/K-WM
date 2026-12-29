@@ -25,7 +25,7 @@ aₜ ──┼─► P ──► K̂ₜ₊₁ ──► R(K̂, Oₜ₊₁) ─�
 Oₜ₊₁ ──────────┘                                             │
                                                              ├─► Shared D_prop(Kₜ₊₁) vs oₜ₊₁^prop (L_prop)
                                                              └─► Visual grounding:
-                                                                 kwm_patch: D_vis(Kₜ₊₁) vs Oₜ₊₁^vis (L_rec_viz)
+                                                                 kwm_patch: D_vis(K̂ₜ₊₁) vs Oₜ₊₁^vis (L_pred_viz)
                                                                  kwm_lp:    H(K̂ₜ₊₁) vs E(Oₜ₊₁^vis) + RDMReg
 Distance d(K̂ₜ₊₁, Kₜ₊₁) with opposite stop-gradients: L_dyn trains P, L_rep prices C
 ```
