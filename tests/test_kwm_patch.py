@@ -681,6 +681,9 @@ def test_kwm_patch_from_config_merges_nested_subconfigs_and_validates():
     {"rollout_stride": 0},
     {"tau": -0.1},
     {"gamma_var": -0.1},
+    {"l_pred_viz": -0.1},
+    {"l_rec_viz": -0.1},
+    {"l_roll_rec_viz": -0.1},
 ])
 def test_loss_config_rejects_invalid_settings(bad_loss):
     """Invalid PatchLossConfig counts and floors fail loudly at construction."""
@@ -1205,10 +1208,10 @@ def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_pat
     loss, parts = model.loss(batch)
     w = model.cfg.loss
     expected_total = (
-        w.l_rec_viz * parts["L_rec_viz"] + w.l_prop * parts["L_prop"] +
-        w.l_dyn * parts["L_dyn"] + w.l_rep * parts["L_rep"] + w.l_var * parts["L_var"] +
-        w.l_roll_match * parts["L_roll_match"] + w.l_roll_rec_viz * parts["L_roll_rec_viz"] +
-        w.l_roll_prop * parts["L_roll_prop"]
+        w.l_pred_viz * parts["L_pred_viz"] + w.l_rec_viz * parts["L_rec_viz"] +
+        w.l_prop * parts["L_prop"] + w.l_dyn * parts["L_dyn"] + w.l_rep * parts["L_rep"] +
+        w.l_var * parts["L_var"] + w.l_roll_match * parts["L_roll_match"] +
+        w.l_roll_rec_viz * parts["L_roll_rec_viz"] + w.l_roll_prop * parts["L_roll_prop"]
     )
     assert torch.allclose(loss, expected_total, atol=1e-6)
     loss.backward()
@@ -1226,5 +1229,58 @@ def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_pat
     ckpt_state = load_checkpoint(run_dir / "checkpoints" / "last.pt", reloaded, resumed_opts, map_location="cpu")
     assert (ckpt_state.epoch, ckpt_state.step) == (1, 1)
     assert len(resumed_opts[0].state) == sum(len(g["params"]) for g in resumed_opts[0].param_groups)
+
+
+def test_kwm_patch_predictive_visual_loss_default_and_optional_posterior():
+    """PatchLossConfig defaults to predictive-only L_pred_viz (l_rec_viz=0), optional L_rec_viz toggles cleanly, and old configs load."""
+    defaults = PatchLossConfig()
+    assert defaults.l_pred_viz == 1.0 and defaults.l_rec_viz == 0.0
+
+    # Default (predictive-only): L_rec_viz is skipped (0.0), L_pred_viz > 0, and L_pred_viz trains P, C, and D_vis
+    # while sending zero gradient through C at the final frame t = T - 1.
+    pred_only = _tiny_kwm_patch(
+        window_len=2, rollout_steps=0,
+        l_prop=0.0, l_dyn=0.0, l_rep=0.0, l_var=0.0,
+        l_roll_match=0.0, l_roll_rec_viz=0.0, l_roll_prop=0.0,
+    ).eval()
+    batch = _random_batch(pred_only, batch=2, frames=2)
+    batch["obs"]["proprio"] = batch["obs"]["proprio"].clone().requires_grad_(True)
+    total_pred, parts_pred = pred_only.loss(batch)
+    assert parts_pred["L_rec_viz"].item() == 0.0 and parts_pred["L_pred_viz"].item() > 0.0
+    assert torch.allclose(total_pred, parts_pred["L_pred_viz"], atol=1e-6)
+
+    g_p, g_c, g_d, g_prop = torch.autograd.grad(
+        total_pred,
+        [pred_only.predictor.out_proj.weight, pred_only.corrector.out_proj.weight,
+         pred_only.decoder.visual_head.weight, batch["obs"]["proprio"]],
+    )
+    assert g_p.norm() > 0 and g_c.norm() > 0 and g_d.norm() > 0
+    assert g_prop[:, 0].norm() > 0                                    # O_0 enters K_0 via init_belief (C) -> P -> K_hat_1
+    assert g_prop[:, 1].abs().max().item() == 0.0                     # O_1 only enters C at t=1, which L_pred_viz never decodes
+
+    # Enabling optional posterior reconstruction (l_rec_viz > 0) decodes K_closed (including K_1), so O_1 gets gradient via C.
+    with_post = _tiny_kwm_patch(
+        window_len=2, rollout_steps=0,
+        l_pred_viz=1.0, l_rec_viz=0.5,
+        l_prop=0.0, l_dyn=0.0, l_rep=0.0, l_var=0.0,
+        l_roll_match=0.0, l_roll_rec_viz=0.0, l_roll_prop=0.0,
+    ).eval()
+    batch_post = _random_batch(with_post, batch=2, frames=2)
+    batch_post["obs"]["proprio"] = batch_post["obs"]["proprio"].clone().requires_grad_(True)
+    total_post, parts_post = with_post.loss(batch_post)
+    assert parts_post["L_pred_viz"].item() > 0.0 and parts_post["L_rec_viz"].item() > 0.0
+    assert torch.allclose(total_post, parts_post["L_pred_viz"] + 0.5 * parts_post["L_rec_viz"], atol=1e-6)
+    g_prop_post = torch.autograd.grad(parts_post["L_rec_viz"], batch_post["obs"]["proprio"])[0]
+    assert g_prop_post[:, 1].norm() > 0                               # posterior L_rec_viz reaches C on frame 1
+
+    # Legacy posterior-only mode (l_pred_viz=0, l_rec_viz=1) skips L_pred_viz cleanly.
+    post_only = _tiny_kwm_patch(window_len=2, rollout_steps=0, l_pred_viz=0.0, l_rec_viz=1.0).eval()
+    _, parts_legacy = post_only.loss(_random_batch(post_only, batch=2, frames=2))
+    assert parts_legacy["L_pred_viz"].item() == 0.0 and parts_legacy["L_rec_viz"].item() > 0.0
+
+    # Saved configs from older runs that only recorded l_rec_viz still load cleanly via KWMPatch.from_config.
+    reloaded_old = KWMPatch.from_config({"load_encoder": False, "loss": {"l_rec_viz": 1.0}})
+    assert reloaded_old.cfg.loss.l_rec_viz == 1.0 and reloaded_old.cfg.loss.l_pred_viz == defaults.l_pred_viz
+
 
 

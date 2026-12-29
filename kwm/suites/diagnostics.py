@@ -13,8 +13,8 @@ matching how the model was configured):
 
 1. **Long-horizon closed-loop stability** over full validation episodes (well
    past the training window): ``delta_K_norm(t)``, grounding error
-   (``L_rec_viz(t)`` & ``L_prop(t)`` for ``kwm_patch``; ``L_obs(t)``,
-   ``L_obs_post(t)`` & ``L_prop(t)`` for ``kwm_lp``), ``d_dyn(t)``, token norms
+   (``L_pred_viz(t)``, ``L_rec_viz(t)`` & ``L_prop(t)`` for ``kwm_patch``;
+   ``L_obs(t)``, ``L_obs_post(t)`` & ``L_prop(t)`` for ``kwm_lp``), ``d_dyn(t)``,
    ``||K_t||`` / ``||K_hat_t||``, and perception readout attention entropy.
 2. **Open-loop rollout error vs. horizon** ``h = 1..H``: observation grounding
    error (visual & proprio MSE for ``kwm_patch``; visual target embedding MSE &
@@ -98,7 +98,8 @@ class _EpisodeData:
     actions: torch.Tensor             # (T, model_action_dim) float32 on CPU
     states: np.ndarray                # (T, 7) float32 raw board state [ax, ay, bx, by, angle, vx, vy]
     patch_mse: np.ndarray | None      # (T, P) float32 per-patch visual MSE (patch models, val only)
-    L_rec_viz: np.ndarray | None      # (T,) float32 (patch models only)
+    L_pred_viz: np.ndarray | None     # (T - 1,) float32 D_vis(K_hat_closed) vs. O_vis[1:] (patch models only)
+    L_rec_viz: np.ndarray | None      # (T,) float32 D_vis(K_closed) vs. O_vis (patch models only)
     L_prop: np.ndarray | None         # (T,) float32 (shared proprioception MSE from D_prop(K_closed))
     L_obs: np.ndarray | None          # (T - 1,) float32 target_dist(H(K_hat_closed), E(O_vis[1:])) (Lp models only)
     L_obs_post: np.ndarray | None     # (T,) float32 target_dist(H(K_closed), E(O_vis)) (Lp models only)
@@ -218,7 +219,7 @@ def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frame
             ep_idx=ep_idx, env_frames=env_frames, K_closed=K_closed.float().cpu(),
             tgt_viz=None, tgt_prop=None, tgt_e=None, pred_e_hat=None,
             actions=actions[0].float().cpu(), states=states,
-            patch_mse=None, L_rec_viz=None, L_prop=None, L_obs=None, L_obs_post=None,
+            patch_mse=None, L_pred_viz=None, L_rec_viz=None, L_prop=None, L_obs=None, L_obs_post=None,
             K_norm=None, K_hat_norm=None, delta_K_norm=None, d_dyn=None,
             attn_ent=None, attn_ent_k=None, attn_ent_glob=None, z_obs=None, z_glob=None, n_kv=0,
         )
@@ -231,15 +232,17 @@ def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frame
     delta_K_norm = delta_Ks.norm(dim=-1).mean(dim=-1)             # (T - 1,)
     d_dyn = model.token_dist(K_hat, K_closed[1:].float())         # (T - 1,)
 
-    patch_mse_arr = L_rec_viz_arr = L_prop_arr = None
+    patch_mse_arr = L_pred_viz_arr = L_rec_viz_arr = L_prop_arr = None
     L_obs_arr = L_obs_post_arr = pred_e_hat_arr = None
     if grounding_mode == "patch":
-        # Decode every closed-loop state in one batched forward pass (all patches, patch_idx=None).
+        # Decode both corrected states K_closed (0..T-1) and one-step predictions K_hat_closed (1..T-1).
         dec = model.decode(belief_cls(K=K_closed))
         patch_mse = ((dec["visual"].float() - tgt_viz.float()) ** 2).mean(dim=-1)  # (T, P)
         L_rec_viz_arr = patch_mse.mean(dim=-1).cpu().numpy()      # (T,)
         L_prop_arr = ((dec["proprio"].float() - tgt_prop.float()) ** 2).mean(dim=-1).cpu().numpy()  # (T,)
         patch_mse_arr = patch_mse.cpu().numpy()
+        pred_dec = model.decode(belief_cls(K=K_hat_dev))
+        L_pred_viz_arr = ((pred_dec["visual"].float() - tgt_viz[1:].float()) ** 2).mean(dim=(1, 2)).cpu().numpy()  # (T - 1,)
     else:
         # Evaluate H(K_hat_closed) against stateless visual E(O_vis[1:]) (matching training),
         # H(K_closed) vs. E(O_vis), and shared D_prop(K_closed) vs. measured proprio.
@@ -262,7 +265,7 @@ def _run_closed_loop_episode(model, trajs: PushTTrajectories, ep_idx: int, frame
         tgt_e=(None if tgt_e is None else tgt_e.float().cpu()),
         pred_e_hat=pred_e_hat_arr,
         actions=actions[0].float().cpu(), states=states,
-        patch_mse=patch_mse_arr, L_rec_viz=L_rec_viz_arr, L_prop=L_prop_arr,
+        patch_mse=patch_mse_arr, L_pred_viz=L_pred_viz_arr, L_rec_viz=L_rec_viz_arr, L_prop=L_prop_arr,
         L_obs=L_obs_arr, L_obs_post=L_obs_post_arr,
         K_norm=K_norm.cpu().numpy(), K_hat_norm=K_hat_norm.cpu().numpy(),
         delta_K_norm=delta_K_norm.cpu().numpy(), d_dyn=d_dyn.cpu().numpy(),
@@ -325,14 +328,20 @@ def _aggregate_step_curves(episodes: list[_EpisodeData], train_window_len: int, 
     _, prop_m, prop_s = _agg([ep.L_prop for ep in episodes], offset=0)
     prop_in, prop_ex = _split_window(prop_m, 0)
     if grounding_mode == "patch":
+        _, pred_m, pred_s = _agg([ep.L_pred_viz for ep in episodes], offset=1)
         _, rec_m, rec_s = _agg([ep.L_rec_viz for ep in episodes], offset=0)
+        pred_in, pred_ex = _split_window(pred_m, 1)
         rec_in, rec_ex = _split_window(rec_m, 0)
         out.update({
+            "L_pred_viz_mean": pred_m,
+            "L_pred_viz_std": pred_s,
             "L_rec_viz_mean": rec_m,
             "L_rec_viz_std": rec_s,
             "L_prop_mean": prop_m,
             "L_prop_std": prop_s,
             "summary": {
+                "L_pred_viz_in_window": pred_in,
+                "L_pred_viz_extrap": pred_ex,
                 "L_rec_viz_in_window": rec_in,
                 "L_rec_viz_extrap": rec_ex,
                 "L_prop_in_window": prop_in,
@@ -578,9 +587,13 @@ def _compute_collapse_metrics(
         arrays["z_glob_std"] = z_glob_vec
 
     if grounding_mode == "patch":
+        pred_all = np.concatenate([ep.L_pred_viz for ep in episodes], axis=0)
+        pred_mean = float(pred_all.mean())
         rec_all = np.concatenate([ep.L_rec_viz for ep in episodes], axis=0)
         rec_mean = float(rec_all.mean())
         summary.update({
+            "L_pred_viz_mean": pred_mean,
+            "L_pred_viz_over_baseline": float(pred_mean / max(mean_baseline, 1e-12)),
             "L_rec_viz_mean": rec_mean,
             "mean_patch_baseline_mse": mean_baseline,
             "L_rec_viz_over_baseline": float(rec_mean / max(mean_baseline, 1e-12)),
@@ -968,9 +981,10 @@ def _write_plots(out_dir: Path, closed_loop: dict[str, Any], open_loop: dict[str
 
     ax = axes[0, 1]
     if grounding_mode == "patch":
-        _band(ax, s0, closed_loop["L_rec_viz_mean"], closed_loop["L_rec_viz_std"], "L_rec_viz", "C1")
-        _band(ax, s0, closed_loop["L_prop_mean"], closed_loop["L_prop_std"], "L_prop", "C2")
-        ax.set_title("Closed-Loop Reconstruction Error vs. Step")
+        _band(ax, s1, closed_loop["L_pred_viz_mean"], closed_loop["L_pred_viz_std"], "L_pred_viz (D_vis(K_hat))", "C1")
+        _band(ax, s0, closed_loop["L_rec_viz_mean"], closed_loop["L_rec_viz_std"], "L_rec_viz (D_vis(K))", "C2")
+        _band(ax, s0, closed_loop["L_prop_mean"], closed_loop["L_prop_std"], "L_prop (D_prop(K))", "C0")
+        ax.set_title("Closed-Loop Grounding Error vs. Step")
     else:
         _band(ax, s1, closed_loop["L_obs_mean"], closed_loop["L_obs_std"], "L_obs (H(K_hat) vs E(O_vis))", "C1")
         _band(ax, s0, closed_loop["L_obs_post_mean"], closed_loop["L_obs_post_std"], "L_obs_post (H(K) vs E(O_vis))", "C2")
@@ -1406,7 +1420,9 @@ def run(cfg, model, device: torch.device) -> dict[str, Any]:
     }
 
     if grounding_mode == "patch":
-        log(f"[diagnostics] closed-loop L_rec_viz={collapse['L_rec_viz_mean']:.4f} "
+        log(f"[diagnostics] closed-loop L_pred_viz={collapse['L_pred_viz_mean']:.4f} "
+            f"(ratio={collapse['L_pred_viz_over_baseline']:.3f}), "
+            f"L_rec_viz={collapse['L_rec_viz_mean']:.4f} "
             f"(baseline={collapse['mean_patch_baseline_mse']:.4f}, ratio={collapse['L_rec_viz_over_baseline']:.3f}), "
             f"RankMe={collapse['K_rankme']:.1f}/{collapse['K_dim']}, "
             f"attn_ent_norm={collapse['attn_entropy_normalized']:.3f}")

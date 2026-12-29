@@ -35,7 +35,7 @@ META_KEYS = frozenset({"time", "epoch", "step"})                # non-metric met
 # Panels with no present metrics are omitted; unknown keys fall through to "Other Metrics".
 PANEL_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Total Loss", ("total_loss",)),
-    ("Observation Grounding", ("L_rec_viz", "L_prop", "L_obs", "L_rdmreg", "L_rdmreg_slice", "L_rdmreg_axis", "z_loss", "z_visual_loss", "z_proprio_loss", "decoder_loss")),
+    ("Observation Grounding", ("L_pred_viz", "L_rec_viz", "L_prop", "L_obs", "L_rdmreg", "L_rdmreg_slice", "L_rdmreg_axis", "z_loss", "z_visual_loss", "z_proprio_loss", "decoder_loss")),
     ("Dynamics & Representation", ("L_dyn", "L_rep", "d_dyn", "d_rep")),
     ("Open-Loop Rollout", ("L_roll_match", "L_roll_rec_viz", "L_roll_prop", "L_roll_obs")),
     ("Correction & Variance", ("delta_K_norm", "L_var")),

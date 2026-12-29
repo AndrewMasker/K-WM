@@ -30,7 +30,7 @@ From the real-loop belief on held-out episodes, roll **P** open-loop for H steps
 | Readout attention entropy (`return_attn=True` on `Corrector` / `PerceptionReadout`) near `log(n_patches + n_proprio)` | **R**'s keys went uniform |
 | Per-dimension std of `z_obs`, `z_glob`, or **K** falling toward zero | Constant perception or knowledge tokens |
 | Effective rank of **K** (RankMe) shrinking | **K** collapsed to a few directions |
-| `L_rec_viz` stuck near the mean-patch baseline (`kwm_patch`) | **D**\_vis learned the background and nothing else |
+| `L_pred_viz` / `L_rec_viz` stuck near the mean-patch baseline (`kwm_patch`) | **D**\_vis learned the background and nothing else |
 | T-block pose probe error high or stagnant while pusher probe error is low and `L_rdmreg` looks healthy (`kwm_lp`) | **E** may be encoding the visible pusher and ignoring the T-block, which RDMReg cannot detect (see [lp_grounding.md](lp_grounding.md)) |
 | `e` std, RankMe, or `L_obs` / mean-target baseline near 1, or active-coordinate fraction (`e_l0`, `e_hat_l0`) / dead or always-on fractions miscalibrated (`kwm_lp`) | `RepReLU` / RDMReg weight or target distribution miscalibrated |
 

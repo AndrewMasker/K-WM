@@ -458,7 +458,9 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
     assert res["max_closed_loop_steps"] == 8                         # fake_pusht length 40 // frameskip 5
     cl = res["closed_loop"]
     assert len(cl["steps"]) == 8 and len(cl["delta_K_norm_mean"]) == 7
+    assert len(cl["L_pred_viz_mean"]) == 7 and all(np.isfinite(cl["L_pred_viz_mean"]))
     assert all(np.isfinite(cl["L_rec_viz_mean"])) and all(np.isfinite(cl["delta_K_norm_mean"]))
+    assert cl["summary"]["L_pred_viz_in_window"] is not None
     assert cl["summary"]["L_rec_viz_in_window"] is not None
 
     ol = res["open_loop"]
@@ -472,7 +474,9 @@ def test_diagnostics_suite_end_to_end_on_kwm_patch(fake_pusht, fake_dino, tmp_pa
     assert 0.0 <= col["attn_entropy_normalized"] <= 1.0 + 1e-6
     assert 1.0 <= col["K_rankme"] <= 16.0 + 1e-4                     # TINY_KWM_PATCH d_K=16
     assert col["K_dim"] == 16 and len(col["K_singular_values"]) == 16
-    assert col["mean_patch_baseline_mse"] > 0.0 and np.isfinite(col["L_rec_viz_over_baseline"])
+    assert col["mean_patch_baseline_mse"] > 0.0
+    assert np.isfinite(col["L_pred_viz_mean"]) and np.isfinite(col["L_pred_viz_over_baseline"])
+    assert np.isfinite(col["L_rec_viz_over_baseline"])
     assert res["val_episode_indices"] == [0, 1]
     assert res["counts"]["n_val_episodes"] == 2 and res["counts"]["n_closed_loop_transitions"] > 0
     assert res["counts"]["n_open_loop_steps"] == sum(ol["count"])

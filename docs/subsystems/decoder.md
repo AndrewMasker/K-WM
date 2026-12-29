@@ -3,7 +3,7 @@
 This doc covers the heads that ground and read targets out of the unordered knowledge set **K**:
 
 - **Shared proprioception readout D\_prop** (`ProprioReadout` in [`kwm/models/kwm_core/proprio.py`](../../kwm/models/kwm_core/proprio.py)): predicts the robot's measured state **o**\_prop (`L_prop`, `L_roll_prop`) directly on **K** across both `kwm_patch` and `kwm_lp`, and provides the `alpha`-weighted proprioception planning cost for both models.
-- **Visual patch decoder D\_vis (`kwm_patch`)** (`Decoder` in [`kwm/models/kwm_patch/decoder.py`](../../kwm/models/kwm_patch/decoder.py)): predicts the frozen visual encoder patch tokens **O**\_vis (`L_rec_viz`, `L_roll_rec_viz`), combined with shared **D**\_prop in `KWMPatch.decode`.
+- **Visual patch decoder D\_vis (`kwm_patch`)** (`Decoder` in [`kwm/models/kwm_patch/decoder.py`](../../kwm/models/kwm_patch/decoder.py)): predicts the frozen visual encoder patch tokens **O**\_vis (`L_pred_viz`, optional posterior `L_rec_viz`, and `L_roll_rec_viz`), combined with shared **D**\_prop in `KWMPatch.decode`.
 - **$L_p$ visual grounding E & H (`kwm_lp`)** (implemented in [`kwm/models/kwm_lp/`](../../kwm/models/kwm_lp/README.md), detailed in [lp_grounding.md](lp_grounding.md)): stateless RDMReg-regularized **visual-only** target encoder **E** (`TargetEncoder`) over **O**\_vis and content-query prediction head **H** (`ObsHead`) (`L_obs`, `L_roll_obs`, `L_rdmreg`), dropping **D**\_vis while sharing **D**\_prop from `kwm_core`.
 
 ## Shared proprioception readout D\_prop (`kwm_core`)
@@ -22,7 +22,7 @@ Implemented in `Decoder` ([`kwm/models/kwm_patch/decoder.py`](../../kwm/models/k
 
 | | Shape | Notes |
 | --- | --- | --- |
-| In: K | `n_K × d_K` | Closed-loop state `K_closed` or open-loop imagined state `K_open` |
+| In: K | `n_K × d_K` | One-step prediction `K_hat_closed`, closed-loop state `K_closed`, or open-loop imagined state `K_open` |
 | In: `patch_idx` (optional) | `None`, 1D `(M,)`, or 2D `(B, M)` | Indices into the 196 visual patches (14×14 for DINOv2 at 196×196); `None` decodes all patches |
 | Out | `n_vis × d_viz` | Full frozen feature width (`visual_dim`, 384 for DINOv2 ViT-S/14); PCA width `p` (64–128) is a variant |
 
