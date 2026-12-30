@@ -4,7 +4,7 @@ The agent's whole belief lives in one set of continuous knowledge tokens **K**. 
 
 On top of this shared predict-correct filter and proprioception readout (`kwm/models/kwm_core/`, **P**, **C**, **R**, and **D**\_prop), our primary research comparison is **how K is grounded in visual observations O\_vis** to prevent collapse and score plans—comparing two JEPA visual grounding strategies while sharing identical proprioception grounding (**D**\_prop on **K**):
 
-1. **Frozen-target patch grounding (`kwm_patch`):** Visual patch decoder head **D**\_vis predicts frozen DINOv2 spatial patches from one-step predictions **K̂** (`L_pred_viz`, plus optional posterior `L_rec_viz` off by default in `PatchLossConfig`, and `L_roll_rec_viz`), paired with `kwm_core`'s shared proprioception readout **D**\_prop (`L_prop`, `L_roll_prop`).
+1. **Frozen-target patch grounding (`kwm_patch`):** Visual patch decoder head **D**\_vis predicts frozen DINOv2 spatial patches from closed-loop states **K** (`L_rec_viz`, plus optional one-step predictive `L_pred_viz` and `t = 0`-only `L_init_rec_viz` in `PatchLossConfig`, and `L_roll_rec_viz`), paired with `kwm_core`'s shared proprioception readout **D**\_prop (`L_prop`, `L_roll_prop`).
 2. **Learned-target $L_p$ grounding (`kwm_lp`):** Drops the visual patch decoder **D**\_vis and replaces it with a jointly learned, stateless **visual-only** target encoder **E** over frozen visual patches **O**ₜ₊₁^vis producing sparse, non-negative target embeddings regularized with random-slice + axis-aligned RDMReg (following LpWM), while a lightweight head **H** predicts those embeddings from **K** (`L_obs`, `L_roll_obs`, `L_rdmreg`) and `kwm_core`'s shared **D**\_prop grounds proprioception separately on **K** (`L_prop`, `L_roll_prop`) (see [subsystems/lp_grounding.md](subsystems/lp_grounding.md) for the full intuition and derivation).
 
 Both variants share the exact same filter (**P**, **C**, **R**), proprioception readout (**D**\_prop), core filter + proprio losses (`L_prop`, `L_dyn`, `L_rep`, `L_var`, `L_roll_match`, `L_roll_prop`), observation inputs (frozen DINOv2 patches + proprioception), and optimizer so visual grounding can be compared cleanly, with no raw proprioception reaching either visual target. A future stochastic extension (adding sample slots **Q**, categorical samples **S**, fold model **F**, and KL balancing for branching under uncertainty) is documented separately in [stochastic_extension.md](stochastic_extension.md).
@@ -251,10 +251,10 @@ Without visual grounding, **R** can ignore the visual patches, leaving **K** bli
 | Shared proprioception head | **D**\_prop (`kwm_core/proprio.py`, `L_prop`, `L_roll_prop`) | **D**\_prop (`kwm_core/proprio.py`, `L_prop`, `L_roll_prop`) |
 | Visual grounding heads | Visual patch decoder **D**\_vis (`Decoder`) | Stateless visual-only target encoder **E**(**O**\_vis) + content-query head **H** (no **D**\_vis) |
 | What prevents visual collapse | Fixed frozen DINOv2 spatial patch targets | Random-slice + axis-aligned exact-quantile RDMReg on stateless **e**ₜ₊₁ = **E**(**O**ₜ₊₁^vis) |
-| Closed-loop visual loss | `L_pred_viz`: MSE(**D**\_vis(**K̂**ₜ₊₁), `visual_target`(**O**ₜ₊₁^vis)) on `n_rec_patches` (plus optional posterior `L_rec_viz` on **K**ₜ, off by default) | `L_obs`: MSE(**H**(**K̂**ₜ₊₁), **e**ₜ₊₁) + `L_rdmreg`: RDMReg(**e**ₜ₊₁) |
+| Closed-loop visual loss | `L_rec_viz`: MSE(**D**\_vis(**K**ₜ), `visual_target`(**O**ₜ^vis)) on `n_rec_patches` (default; optional predictive `L_pred_viz` on **K̂**ₜ₊₁ and `t = 0`-only `L_init_rec_viz` on **K**₀) | `L_obs`: MSE(**H**(**K̂**ₜ₊₁), **e**ₜ₊₁) + `L_rdmreg`: RDMReg(**e**ₜ₊₁) |
 | Open-loop visual loss | `L_roll_rec_viz` | `L_roll_obs`: MSE(**H**(**K**_open), **e**_open) |
 | Planning cost | MSE(**D**\_vis(**K̂**_T, patch_idx), `visual_target`(**O**_g^vis)) + `alpha` × MSE(**D**\_prop(**K̂**_T), **o**_g^prop) | MSE(**H**(**K̂**_T), **E**(**O**_g^vis)) + `alpha` × MSE(**D**\_prop(**K̂**_T), **o**_g^prop) |
-| Trade-off | Stationary targets; easy to debug; proven Push-T geometry; predictive-only grounding gives **C** no direct incentive to store unpredictable clutter in **K**, but **K** must still cover every predictable patch, static background included | Learned compact visual targets; drops **D**\_vis; sparse codes can simplify dynamics; adds a co-trained target **E** |
+| Trade-off | Stationary targets; easy to debug; proven Push-T geometry; optional predictive-only mode (`l_rec_viz=0`, `l_pred_viz>0`, optionally anchored at `t = 0` via `l_init_rec_viz` or via un-detached Stage 2) removes the direct posterior shortcut on `t >= 1`, though **K** must still cover every predictable patch | Learned compact visual targets; drops **D**\_vis; sparse codes can simplify dynamics; adds a co-trained target **E** |
 
 ### Variant 1: Frozen-target visual grounding via patch decoder **D**\_vis (`kwm_patch`)
 
@@ -262,7 +262,7 @@ Implemented in [`kwm/models/kwm_patch/decoder.py`](../kwm/models/kwm_patch/decod
 
 1. **Visual patch head D\_vis (`Decoder`).** Patch queries come from **D**\_vis's own `PatchPositionEmbedding` (width `decoder.d_dec`), optionally subsampled via `patch_idx`: `None` for all `n_patches`, 1D `(M,)` for one shared subset across the batch (e.g. planning), or 2D `(B, M)` for a per-example subset (training). A pre-norm cross-attention `Transformer` (`decoder.depth` blocks into `x_kv = K` + final LayerNorm, **no self-attention among queries**) and `visual_head` project to `(B, n_vis, visual_dim)`.
 2. **Visual target shaping.** `KWMPatch.visual_target` applies optional parameter-free per-token LayerNorm (`decoder.viz_target_layernorm`, on by default so an untrained MSE starts near 1 per element). Everything that compares **D**\_vis's output with real visual tokens must pass them through `visual_target`.
-3. **Predictive-only default + optional posterior reconstruction.** `KWMPatch.decode_random_patches` samples `loss.n_rec_patches` (M) distinct random patches per state for `L_pred_viz` (one-step predictive on `K_hat_closed` against `O_vis[1:T]`, so **C** has no direct incentive to store unpredictable frame-to-frame clutter in **K**), optional posterior `L_rec_viz` (on `K_closed` against `O_vis[0:T]`, disabled by default in `PatchLossConfig`), and `L_roll_rec_viz` (on `K_open`), paired with `kwm_core`'s shared `L_prop` and `L_roll_prop`.
+3. **Posterior default + optional predictive / `t = 0` visual losses.** `KWMPatch.decode_random_patches` samples `loss.n_rec_patches` (M) distinct random patches per state for `L_rec_viz` (on `K_closed` against `O_vis[0:T]`, default in `PatchLossConfig`), optional one-step predictive `L_pred_viz` (on `K_hat_closed` against `O_vis[1:T]`), optional `t = 0`-only `L_init_rec_viz` (on `K_0` against `O_vis[0]`, anchoring `init_belief` without a `t >= 1` posterior shortcut), and `L_roll_rec_viz` (on `K_open`), paired with `kwm_core`'s shared `L_prop` and `L_roll_prop`.
 4. **Combined `decode`.** `KWMPatch.decode(belief, patch_idx)` returns `{"visual": self.decoder(belief.K, patch_idx), "proprio": self.proprio_readout(belief.K)}`.
 
 **Variants / potential changes for `kwm_patch`:** change-weighted patch sampling (half of the M patches sampled in proportion to frame-to-frame L2 change), fixed training-split PCA target reduction (64–128 dims), or 2×2 spatial patch pooling (196 → 49).
@@ -283,8 +283,8 @@ Inspired by AMI Labs' **LpWM** (*LpWM: A Case for Sparse Representations in Worl
 `KWMBase._run_filter_losses` (`kwm_core/base.py`) runs on windows of `loss.window_len` frames (`train_window()`), backpropagating through the whole window. Every window starts from a fresh **K**₀; **K** is not carried from one window to the next. One window runs in two stages:
 
 1. **Closed loop.** From **K**₀, **P** predicts **K̂** from **K** and the executed action chunk, and **C** corrects it with the next observation, returning `(K_next, delta_K, z)`. Across all steps: shared **D**\_prop computes `L_prop` on `K_closed`, paired token distances produce `L_dyn` and `L_rep`, and `L_var` floors `K_closed` and `z_obs`.
-2. **Open loop.** From detached closed-loop states every `loss.rollout_stride` frames, **P** rolls `loss.rollout_steps` steps with the executed actions and no corrections (skipped when `loss.rollout_steps = 0`). All chunks are folded into the batch and rolled together, producing `L_roll_match` and `L_roll_prop`.
-3. **Visual grounding (subclass).** `KWMPatch.loss` attaches visual patch decoder terms `L_pred_viz` (on `K_hat_closed`), optional posterior `L_rec_viz` (on `K_closed`, off by default), and `L_roll_rec_viz` (on `K_open`). `KWMLp.loss` attaches `L_obs` (on `K_hat_closed`), `L_roll_obs` (on `K_open`), and `L_rdmreg` (on `E(O_vis[1:])`).
+2. **Open loop.** From closed-loop states every `loss.rollout_stride` frames (detached when `loss.detach_rollout_start` is true in `CoreLossConfig`, or live into **C** / **K**₀ when false), **P** rolls `loss.rollout_steps` steps with the executed actions and no corrections (skipped when `loss.rollout_steps = 0`). All chunks are folded into the batch and rolled together, producing `L_roll_match` and `L_roll_prop`.
+3. **Visual grounding (subclass).** `KWMPatch.loss` attaches visual patch decoder terms `L_rec_viz` (on `K_closed`), optional `L_pred_viz` (on `K_hat_closed`) and `L_init_rec_viz` (on `K_0` only), and `L_roll_rec_viz` (on `K_open`). `KWMLp.loss` attaches `L_obs` (on `K_hat_closed`), `L_roll_obs` (on `K_open`), and `L_rdmreg` (on `E(O_vis[1:])`).
 
 ```python
 # Shared filter + proprio pass (KWMBase._run_filter_losses)
@@ -299,13 +299,15 @@ L_rep  = mean(max(tau, d(sg(K_hat), norm(sg(K_hat) + delta_K))))
 L_var  = var_floor(K) + var_floor(z_obs)
 
 for s in range(0, T - h, stride):                     # open loop: in the code, all chunks at once
-    K_roll = [P^1(sg(K[s])), ..., P^h(sg(K[s]))]      # with a[s], ..., a[s + h - 1]
+    K_s    = sg(K[s]) if detach_rollout_start else K[s]
+    K_roll = [P^1(K_s), ..., P^h(K_s)]                # with a[s], ..., a[s + h - 1]
     L_roll_match += mean(max(tau, d(K_roll, sg(K[s + 1 : s + h + 1]))))
     L_roll_prop  += mse(D_prop(K_roll), O_roll["proprio"])
 
 # Visual grounding — kwm_patch (visual patch head D_vis)
-L_pred_viz     = mse(D_vis(K_hat, patch_idx), visual_target(O[1:T]["visual"] at patch_idx))
-L_rec_viz      = mse(D_vis(K[0:T], patch_idx), visual_target(O[0:T]["visual"] at patch_idx))  # optional, off by default in PatchLossConfig
+L_rec_viz      = mse(D_vis(K[0:T], patch_idx), visual_target(O[0:T]["visual"] at patch_idx))
+L_pred_viz     = mse(D_vis(K_hat, patch_idx), visual_target(O[1:T]["visual"] at patch_idx))   # optional in PatchLossConfig
+L_init_rec_viz = mse(D_vis(K[0:1], patch_idx), visual_target(O[0:1]["visual"] at patch_idx))  # optional t=0-only anchor
 L_roll_rec_viz = mse(D_vis(K_roll, patch_idx), visual_target(O_roll["visual"] at patch_idx))
 
 # Visual grounding — kwm_lp (visual-only E + H, no D_vis)

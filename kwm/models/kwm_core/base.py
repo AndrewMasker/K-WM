@@ -342,14 +342,15 @@ class KWMBase(nn.Module):
         Stage 1 (closed loop): runs ``_init_K`` on frame 0, then ``P`` + ``C``
         across the window, computing ``L_prop``, ``L_dyn``, ``L_rep``, and
         ``L_var``.
-        Stage 2 (open loop): detaches closed-loop starting states and rolls
-        ``P`` alone for ``loss.rollout_steps`` steps, computing ``L_roll_match``
-        and ``L_roll_prop``.
+        Stage 2 (open loop): picks chunk start states from ``K_closed``
+        (detached when ``loss.detach_rollout_start`` is True; live into C and
+        K_0 when False) and rolls ``P`` alone for ``loss.rollout_steps`` steps,
+        computing ``L_roll_match`` and ``L_roll_prop``.
 
         The returned ``FilterRollout`` keeps the autograd graph intact on
-        ``K_closed``, ``K_hat_closed``, and ``K_open`` (only the starting
-        states of ``K_open`` are detached), so subclasses can attach their
-        visual grounding losses directly to them.
+        ``K_closed``, ``K_hat_closed``, and ``K_open`` (with ``K_open``'s start
+        states detached only when ``loss.detach_rollout_start`` is True), so
+        subclasses can attach their visual grounding losses directly to them.
         """
         obs = batch["obs"]
         action = batch["action"]                                     # (B, T, model_action_dim)
@@ -414,7 +415,9 @@ class KWMBase(nn.Module):
             target_index = start_index[: , None] + steps[None , :]                          # (n_chunks, rollout_steps): frame of each imagined state
             n_chunks = start_index.shape[0]
 
-            K_start = Ks[: , start_index].detach()                                          # (B, n_chunks, n_K, d_K): detached, so only P trains
+            K_start = Ks[: , start_index]                                                   # (B, n_chunks, n_K, d_K): closed-loop start states
+            if w.detach_rollout_start:                                                      # detach starts so Stage 2 trains P only (else grads flow to C / K_0)
+                K_start = K_start.detach()
             action_roll = action[: , target_index - 1]                                      # (B, n_chunks, rollout_steps, model_action_dim): a_s .. a_{s+h-1}
             K_roll = self.open_loop_rollout(K=K_start.flatten(0 , 1) ,                      # (B * n_chunks, n_K, d_K)
                                             action=action_roll.flatten(0 , 1))              # (B * n_chunks, rollout_steps, model_action_dim)

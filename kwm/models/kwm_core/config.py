@@ -98,6 +98,7 @@ class CoreLossConfig:
     window_len: int = 11                # frames per training window: 2 * rollout_steps + 1 (55 env steps; fits >= 100-step Push-T episodes)
     rollout_steps: int = 5              # P steps per open-loop chunk (matches Push-T planning horizon = 5; 0 skips Stage 2)
     rollout_stride: int = 1             # frames between chunk starts: 1 starts a chunk at every frame, rollout_steps tiles them
+    detach_rollout_start: bool = True   # True: detach K_start before Stage 2 rollouts (P only); False: flow Stage 2 grads into C and K_0
 
     # Loss weights (each term is multiplied by its l_<term>)
     l_prop: float = 0.1                 # L_prop: proprio readout of the corrected states vs. measured proprio (scaled for 4 dims vs. visual; 0 disables)

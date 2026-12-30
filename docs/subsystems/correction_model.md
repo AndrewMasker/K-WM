@@ -30,10 +30,10 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **C** begins as th
 
 ## Training signals
 
-- **Visual grounding:** `L_pred_viz` in `kwm_patch` and `L_obs` in `kwm_lp`, both on the one-step predictions `K_hat_closed`. They reach **C** through **P** (BPTT): a correction is rewarded for what it helps predict at later frames, so the window's last correction gets no visual gradient. The optional posterior `L_rec_viz` (`kwm_patch`, off by default in `PatchLossConfig`) trains **C** directly on `K_closed`.
+- **Visual grounding:** `L_rec_viz` directly on `K_closed` in `kwm_patch` (default in `PatchLossConfig`; optional `L_pred_viz` on `K_hat_closed` reaches **C** through **P**, and optional `L_init_rec_viz` anchors **K**₀ only); `L_obs` on `K_hat_closed` via BPTT from earlier closed-loop steps in `kwm_lp`.
 - **Proprioception grounding:** `L_prop` (via shared **D**\_prop / `ProprioReadout` in `kwm_core`) directly on `K_closed` across both `kwm_patch` and `kwm_lp`.
 - **L_rep:** `max(tau, d(sg(K̂), norm(sg(K̂) + delta_K)))` — prices **C**'s noiseless mean correction while detaching **K̂** inside the residual skip so `L_rep` never sends an opposing gradient into **P**; the noisy sample `K_next` flows forward into subsequent steps and readouts.
-- **L_dyn** and Stage 2 open-loop rollout losses do not backpropagate into **C** (`K_rep` is detached on those paths).
+- **L_dyn** does not backpropagate into **C** (`K_rep` is detached). Stage 2 open-loop rollout losses also stay detached from **C** when `loss.detach_rollout_start` is true (`CoreLossConfig`), or flow back through the rollout start states `K_closed[:, start_index]` into **C** and **K**₀ when set to false.
 - **L_var:** across-batch standard deviation floor on `K_closed` and `z_obs`.
 
 ## Missing observations

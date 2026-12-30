@@ -635,3 +635,37 @@ def test_kwm_lp_train_plot_plan_diagnostics_and_rollout_rejection(fake_pusht, fa
             f"run={run_dir}", "suite=rollout", "suite.n_episodes=1", "suite.probe_episodes=1",
             "suite.probe_dim=16", "suite.probe_steps=5", f"results_dir={tmp_path / 'roll_res'}", "device=cpu",
         ]))
+
+
+def test_kwm_lp_detach_rollout_start_toggle_and_old_config_compat():
+    """detach_rollout_start=False flows Stage-2 L_roll_obs gradients into C, and older configs without it load cleanly."""
+    from dataclasses import replace
+
+    # Default detach_rollout_start=True keeps C detached from Stage 2.
+    detached = _tiny_kwm_lp(seed=0, wake_dynamics=True, rollout_steps=2).eval()
+    assert detached.cfg.loss.detach_rollout_start is True
+    batch = _random_batch(detached, batch=2, frames=5)
+    _, parts_det = detached.loss(batch)
+    g_det_c = torch.autograd.grad(
+        parts_det["L_roll_obs"], detached.corrector.out_proj.weight, allow_unused=True
+    )[0]
+    assert g_det_c is None
+
+    # Setting detach_rollout_start=False lets Stage 2 flow back through K_start into C (including K_0).
+    live_cfg = replace(detached.cfg, loss=replace(detached.cfg.loss, detach_rollout_start=False))
+    live = KWMLp(live_cfg).eval()
+    with torch.no_grad():
+        nn.init.normal_(live.predictor.out_proj.weight, std=0.1)
+        nn.init.normal_(live.corrector.out_proj.weight, std=0.1)
+    batch_live = _random_batch(live, batch=2, frames=5)
+    batch_live["obs"]["proprio"] = batch_live["obs"]["proprio"].clone().requires_grad_(True)
+    _, parts_live = live.loss(batch_live)
+    g_live_c, g_live_prop = torch.autograd.grad(
+        parts_live["L_roll_obs"], [live.corrector.out_proj.weight, batch_live["obs"]["proprio"]]
+    )
+    assert g_live_c.norm() > 0 and g_live_prop[:, 0].norm() > 0
+
+    # Saved kwm_lp configs from before detach_rollout_start existed still load cleanly with default True.
+    reloaded = KWMLp.from_config({"load_encoder": False, "loss": {"l_obs": 1.0, "l_roll_obs": 0.5}})
+    assert reloaded.cfg.loss.detach_rollout_start is True
+

@@ -27,7 +27,7 @@ is strictly ``1.0`` across every ``(prior, rectify, mu)`` choice:
 Because ``ReLU(c * X) = c * ReLU(X)`` for ``c > 0``, scaling ``(mu, base_scale)``
 by ``1 / std_Y`` preserves the exact sparsity fraction ``P(X <= 0)`` while
 keeping ``L_obs``, ``L_roll_obs``, and ``L_rdmreg`` on the exact same ``Var = 1``
-scale as ``kwm_patch``'s LayerNorm'd ``L_pred_viz``, so loss weights do not need
+scale as ``kwm_patch``'s LayerNorm'd ``L_rec_viz``, so loss weights do not need
 retuning across ``laplace``/``gaussian``, ``rectify``, or ``mu`` ablations.
 """
 
