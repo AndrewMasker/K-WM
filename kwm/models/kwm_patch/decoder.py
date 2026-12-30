@@ -3,8 +3,9 @@
 D_vis predicts frozen visual patch tokens from the unordered set of knowledge
 tokens K. Together with ``kwm_core``'s shared ``ProprioReadout`` (D_prop in
 ``kwm/models/kwm_core/proprio.py``), it provides ``KWMPatch.decode``, the
-fixed-target visual grounding losses (``L_pred_viz``, optional ``L_rec_viz``,
-and ``L_roll_rec_viz``), and predicted visual patch tokens for planning.
+fixed-target visual grounding losses (``L_rec_viz``, optional ``L_pred_viz``
+and ``L_init_rec_viz``, and ``L_roll_rec_viz``), and predicted visual patch
+tokens for planning.
 
 What happens in ``Decoder.forward``::
 

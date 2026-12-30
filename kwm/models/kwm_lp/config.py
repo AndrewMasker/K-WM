@@ -129,7 +129,7 @@ class LpLossConfig(CoreLossConfig):
     """Training-loss settings for ``KWMLp.loss`` (extends ``CoreLossConfig`` with visual Lp grounding terms)."""
 
     # Visual Lp grounding weights (each term is multiplied by its l_<term>)
-    l_obs: float = 1.0                  # L_obs: H(K_hat_closed) vs. stateless visual E(O_vis[1:T]) (matches kwm_patch's l_pred_viz)
+    l_obs: float = 1.0                  # L_obs: H(K_hat_closed) vs. stateless visual E(O_vis[1:T]) (matches kwm_patch's l_rec_viz)
     l_roll_obs: float = 0.5             # L_roll_obs: H(K_open) vs. live E(O_vis_open) (matches l_roll_match / l_roll_rec_viz)
     l_rdmreg: float = 1.0               # L_rdmreg: per-timestep sliced + axis-aligned 1D 2-Wasserstein regularizer on E(O_vis[1:T])
 

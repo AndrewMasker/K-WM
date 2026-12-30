@@ -51,11 +51,12 @@ class PatchLossConfig(CoreLossConfig):
     """Training-loss settings for ``KWMPatch.loss`` (extends ``CoreLossConfig`` with visual patch terms)."""
 
     # Patch subsampling
-    n_rec_patches: int = 64             # visual patches decoded per state for L_pred_viz, L_rec_viz, and L_roll_rec_viz (of n_patches)
+    n_rec_patches: int = 64             # visual patches decoded per state for L_rec_viz, L_pred_viz, L_init_rec_viz, and L_roll_rec_viz (of n_patches)
 
     # Visual patch decoder loss weights (each term is multiplied by its l_<term>)
-    l_pred_viz: float = 1.0             # L_pred_viz: one-step predictive D_vis(K_hat_closed) vs. O_vis[1:T] (0 disables)
-    l_rec_viz: float = 0.0              # L_rec_viz: optional posterior D_vis(K_closed) vs. O_vis[0:T] (0 disables; off so C has no direct incentive to store unpredictable clutter)
+    l_rec_viz: float = 1.0              # L_rec_viz: posterior D_vis(K_closed) vs. O_vis[0:T] (0 disables)
+    l_pred_viz: float = 0.0             # L_pred_viz: optional one-step predictive D_vis(K_hat_closed) vs. O_vis[1:T] (0 disables)
+    l_init_rec_viz: float = 0.0         # L_init_rec_viz: optional t=0-only D_vis(K_0) vs. O_vis[0] to anchor init_belief without a t>=1 shortcut (0 disables)
     l_roll_rec_viz: float = 0.5         # L_roll_rec_viz: decoded visual tokens of the open-loop states vs. the real frames (matches l_roll_match)
 
     def __post_init__(self) -> None:
@@ -63,10 +64,12 @@ class PatchLossConfig(CoreLossConfig):
         super().__post_init__()
         if self.n_rec_patches < 1:                                     # visual patch losses must decode at least one patch
             raise ValueError(f"loss.n_rec_patches must be >= 1; got {self.n_rec_patches}")
-        if self.l_pred_viz < 0:                                        # loss weights are non-negative
-            raise ValueError(f"loss.l_pred_viz must be >= 0; got {self.l_pred_viz}")
         if self.l_rec_viz < 0:                                         # loss weights are non-negative
             raise ValueError(f"loss.l_rec_viz must be >= 0; got {self.l_rec_viz}")
+        if self.l_pred_viz < 0:                                        # loss weights are non-negative
+            raise ValueError(f"loss.l_pred_viz must be >= 0; got {self.l_pred_viz}")
+        if self.l_init_rec_viz < 0:                                    # loss weights are non-negative
+            raise ValueError(f"loss.l_init_rec_viz must be >= 0; got {self.l_init_rec_viz}")
         if self.l_roll_rec_viz < 0:                                    # loss weights are non-negative
             raise ValueError(f"loss.l_roll_rec_viz must be >= 0; got {self.l_roll_rec_viz}")
 

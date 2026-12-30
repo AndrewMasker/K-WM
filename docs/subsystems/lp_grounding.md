@@ -124,7 +124,7 @@ Rectifying a unit-variance distribution cuts its variance sharply (for example, 
 When `rdmreg.scale` is `None` (the default in `RDMRegConfig`), `resolve_rdmreg_params` ([`kwm/models/kwm_lp/rdmreg.py`](../../kwm/models/kwm_lp/rdmreg.py)) interprets `rdmreg.mu` in unit pre-rectification std units ($X_0 \sim \mathcal{GN}_p(\mu, \sigma_0)$ with $\operatorname{Var}(X_0) = 1$), computes the exact closed-form post-rectification variance $\operatorname{Var}(Y_0)$ (`rectified_moments`), and scales both $\mu$ and $\sigma_0$ by $1 / \sqrt{\operatorname{Var}(Y_0)}$:
 
 - Rescaling $X_0$ by a positive constant preserves the zero-crossing ratio $\mu / \sigma$, so sparsity $\mathbb{P}(X \le 0)$ depends only on `(prior, mu)`.
-- The resulting target $Y$ always has marginal variance $\operatorname{Var}(Y) = 1.0$ across every `(prior, rectify, mu)` ablation—matching `kwm_patch`'s LayerNorm'd `L_pred_viz` baseline (`1.0`) so loss weights (`l_obs`, `l_roll_obs`, `l_rdmreg`) stay on one consistent scale.
+- The resulting target $Y$ always has marginal variance $\operatorname{Var}(Y) = 1.0$ across every `(prior, rectify, mu)` ablation—matching `kwm_patch`'s LayerNorm'd `L_rec_viz` baseline (`1.0`) so loss weights (`l_obs`, `l_roll_obs`, `l_rdmreg`) stay on one consistent scale.
 - Setting `rdmreg.scale` to an explicit positive float bypasses auto-rescaling and uses `(mu, scale)` literally.
 
 ### Implementation in `kwm/models/kwm_lp/rdmreg.py` and `RepReLU`
