@@ -167,14 +167,14 @@ def test_dino_wm_objective_last_is_float32_on_bf16_inputs():
     assert cost.dtype == torch.float32 and cost.shape == (4,)
 
 
-def test_kwm_patch_optional_losses_and_live_rollout_start_stay_float32_under_bf16_autocast():
-    """Optional L_pred_viz, L_init_rec_viz, and detach_rollout_start=False keep every logged loss in float32 under bf16."""
+def test_kwm_patch_optional_posterior_and_detached_rollout_stay_float32_under_bf16_autocast():
+    """Optional posterior L_rec_viz and detach_rollout_start=True keep every logged loss in float32 under bf16."""
     from dataclasses import replace
 
     base = _tiny_kwm_patch()
     cfg = replace(
         base.cfg,
-        loss=replace(base.cfg.loss, l_rec_viz=0.0, l_pred_viz=1.0, l_init_rec_viz=0.5, detach_rollout_start=False),
+        loss=replace(base.cfg.loss, l_rec_viz=1.0, l_pred_viz=0.0, l_init_rec_viz=0.0, detach_rollout_start=True),
     )
     model = type(base)(cfg, load_encoder=False).eval()
     batch = _random_window(model)
@@ -182,5 +182,5 @@ def test_kwm_patch_optional_losses_and_live_rollout_start_stay_float32_under_bf1
         total, parts = model.loss(batch)
     assert total.dtype == torch.float32
     assert {k: v.dtype for k, v in parts.items() if v.dtype != torch.float32} == {}
-    assert parts["L_rec_viz"].item() == 0.0 and parts["L_pred_viz"].item() > 0.0 and parts["L_init_rec_viz"].item() > 0.0
+    assert parts["L_rec_viz"].item() > 0.0 and parts["L_pred_viz"].item() == 0.0 and parts["L_init_rec_viz"].item() == 0.0
 

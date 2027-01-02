@@ -666,7 +666,7 @@ def test_plot_logy_ignores_loss_terms_that_are_switched_off(tmp_path, monkeypatc
 
     # 2. Without --logy the zero curve is drawn as before; a curve that only touches 0 still forces a linear axis.
     plot_runs([off], out=tmp_path / "linear.png")
-    assert captured[-1]["Observation Grounding"][2] == ["L_rec_viz", "L_pred_viz"]
+    assert captured[-1]["Observation Grounding"][2] == ["L_pred_viz", "L_rec_viz"]
     plot_runs([dips], out=tmp_path / "dips.png", logy=True)
     assert captured[-1]["Observation Grounding"][0] == "linear"
 

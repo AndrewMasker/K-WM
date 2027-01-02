@@ -12,15 +12,15 @@ The training loss
 ``L_var``, ``L_roll_match``, and ``L_roll_prop``) and adds the visual patch
 decoding terms on top of the returned ``FilterRollout``:
 
-1. ``L_rec_viz``: D_vis decodes a random subset of visual patches from every
-   closed-loop state ``K_closed`` (K_0 .. K_{T-1}) against ``O_vis[0:T]``
-   (skipped when ``loss.l_rec_viz == 0``).
-2. ``L_pred_viz``: optional one-step predictive visual grounding of every
-   closed-loop prediction ``K_hat_closed`` (K_hat_1 .. K_hat_{T-1}) against
+1. ``L_pred_viz``: D_vis decodes a random subset of visual patches from every
+   one-step predicted state ``K_hat_closed`` (K_hat_1 .. K_hat_{T-1}) against
    ``O_vis[1:T]`` (skipped when ``loss.l_pred_viz == 0``).
-3. ``L_init_rec_viz``: optional ``t = 0``-only reconstruction of ``K_0`` against
-   ``O_vis[0]`` to anchor ``init_belief`` without adding a posterior shortcut on
+2. ``L_init_rec_viz``: ``t = 0``-only reconstruction of ``K_0`` against
+   ``O_vis[0]`` anchoring ``init_belief`` without adding a posterior shortcut on
    ``t >= 1`` (skipped when ``loss.l_init_rec_viz == 0``).
+3. ``L_rec_viz``: optional posterior reconstruction of every closed-loop state
+   ``K_closed`` (K_0 .. K_{T-1}) against ``O_vis[0:T]`` (skipped when
+   ``loss.l_rec_viz == 0``).
 4. ``L_roll_rec_viz``: D_vis decodes every open-loop imagined state ``K_open``
    against the real future frames (skipped when ``loss.rollout_steps == 0``).
 """
@@ -254,7 +254,7 @@ class KWMPatch(KWMBase):
         core_loss , core_parts , r = self._run_filter_losses(batch)
         w = self.cfg.loss
 
-        # Stage 1 posterior visual reconstruction: D_vis decodes corrected states K_closed (0..T-1)
+        # Optional Stage 1 posterior visual reconstruction: D_vis decodes corrected states K_closed (0..T-1)
         # against O_vis[0:T]; setting loss.l_rec_viz to 0 skips this decoder pass.
         if w.l_rec_viz > 0.0:
             rec_viz , rec_tgt_viz = self.decode_random_patches(K=r.K_closed , visual=r.obs["visual"])
@@ -262,7 +262,7 @@ class KWMPatch(KWMBase):
         else:                                                        # l_rec_viz == 0: posterior reconstruction disabled
             L_rec_viz = r.K_closed.new_zeros(() , dtype=torch.float32)
 
-        # Optional Stage 1 one-step predictive visual grounding: D_vis decodes K_hat_closed (1..T-1)
+        # Stage 1 one-step predictive visual grounding: D_vis decodes K_hat_closed (1..T-1)
         # against O_vis[1:T]; setting loss.l_pred_viz to 0 skips this decoder pass.
         if w.l_pred_viz > 0.0:
             pred_viz , tgt_viz = self.decode_random_patches(K=r.K_hat_closed , visual=r.obs["visual"][: , 1:])
@@ -270,8 +270,8 @@ class KWMPatch(KWMBase):
         else:                                                        # l_pred_viz == 0: predictive visual term disabled
             L_pred_viz = r.K_closed.new_zeros(() , dtype=torch.float32)
 
-        # Optional t=0-only visual anchor: D_vis decodes K_0 against O_vis[0] to supervise init_belief
-        # without adding a posterior reconstruction shortcut on t >= 1.
+        # Stage 1 t=0-only visual anchor: D_vis decodes K_0 against O_vis[0] to supervise init_belief
+        # without adding a posterior reconstruction shortcut on t >= 1 (0 disables).
         if w.l_init_rec_viz > 0.0:
             init_viz , init_tgt_viz = self.decode_random_patches(K=r.K_closed[: , :1] , visual=r.obs["visual"][: , :1])
             L_init_rec_viz = F.mse_loss(init_viz.float() , init_tgt_viz.float())

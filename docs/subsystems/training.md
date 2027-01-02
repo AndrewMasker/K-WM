@@ -18,17 +18,17 @@ $$
 | `L_dyn` | `loss.l_dyn` | `mean(max(tau, d(K_hat_closed, sg(K_rep))))` | **P** (against **C**'s noiseless corrected mean) |
 | `L_rep` | `loss.l_rep` | `mean(max(tau, d(sg(K_hat_closed), norm(sg(K_hat_closed) + delta_K))))` | **C** (skip detached from **P**) |
 | `L_var` | `loss.l_var` | `var_floor(K_closed) + var_floor(z_obs)` against `gamma_var` (0 if B < 2) | **P**, **C**, **R** |
-| `L_roll_match` | `loss.l_roll_match` | `mean(max(tau, d(K_open, sg(K_rep[target_index - 1]))))` | **P** (and **C** / **K**₀ when `loss.detach_rollout_start=false`) |
-| `L_roll_prop` | `loss.l_roll_prop` | `mse(D_prop(K_open), obs_open["proprio"])` (float32, 0 if `rollout_steps == 0`) | **D**\_prop, **P** (and **C** / **K**₀ when `loss.detach_rollout_start=false`) |
+| `L_roll_match` | `loss.l_roll_match` | `mean(max(tau, d(K_open, sg(K_rep[target_index - 1]))))` | **P**, **C**, **K**₀ (**P** only when `loss.detach_rollout_start=true`) |
+| `L_roll_prop` | `loss.l_roll_prop` | `mse(D_prop(K_open), obs_open["proprio"])` (float32, 0 if `rollout_steps == 0`) | **D**\_prop, **P**, **C**, **K**₀ (**D**\_prop & **P** only when `loss.detach_rollout_start=true`) |
 
 Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance before the `tau` floor), and `delta_K_norm` (mean per-token size of **C**'s pre-norm correction).
 
 ### Visual grounding terms (`kwm_patch` vs. `kwm_lp`)
 
 - **Frozen-target patch grounding (`kwm_patch`, implemented in `KWMPatch.loss` / `PatchLossConfig` with `Decoder`):**
-  - `L_rec_viz` (`loss.l_rec_viz`): posterior reconstruction MSE between **D**\_vis(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` on `loss.n_rec_patches` distinct random patches per state (default in `PatchLossConfig`; skipping the decoder pass when zero).
-  - `L_pred_viz` (`loss.l_pred_viz`): optional one-step predictive MSE between **D**\_vis(`K_hat_closed`, `patch_idx`) and `visual_target(obs["visual"][:, 1:])` (off by default in `PatchLossConfig`; trains **D**\_vis, **P**, and earlier **C** / **R** steps without a direct posterior shortcut on `t >= 1`).
-  - `L_init_rec_viz` (`loss.l_init_rec_viz`): optional `t = 0`-only reconstruction MSE between **D**\_vis(`K_closed[:, :1]`, `patch_idx`) and `visual_target(obs["visual"][:, :1])` to anchor `init_belief` without adding a posterior shortcut on `t >= 1` (off by default in `PatchLossConfig`).
+  - `L_pred_viz` (`loss.l_pred_viz`): one-step predictive MSE between **D**\_vis(`K_hat_closed`, `patch_idx`) and `visual_target(obs["visual"][:, 1:])` on `loss.n_rec_patches` distinct random patches per state (default in `PatchLossConfig`; trains **D**\_vis, **P**, and earlier **C** / **R** steps without a direct posterior shortcut on `t >= 1`).
+  - `L_init_rec_viz` (`loss.l_init_rec_viz`): `t = 0`-only reconstruction MSE between **D**\_vis(`K_closed[:, :1]`, `patch_idx`) and `visual_target(obs["visual"][:, :1])` anchoring `init_belief` without adding a posterior shortcut on `t >= 1` (on by default in `PatchLossConfig`; skipped when zero).
+  - `L_rec_viz` (`loss.l_rec_viz`): optional posterior reconstruction MSE between **D**\_vis(`K_closed`, `patch_idx`) and `visual_target(obs["visual"])` (off by default in `PatchLossConfig`; skips the decoder pass when zero).
   - `L_roll_rec_viz` (`loss.l_roll_rec_viz`): the same on `K_open` against `obs_open["visual"]` (0 when `rollout_steps == 0`).
 - **Learned-target $L_p$ visual grounding (`kwm_lp`, implemented in `KWMLp.loss` / `LpLossConfig` with visual-only `TargetEncoder` and `ObsHead`; see [lp_grounding.md](lp_grounding.md)):**
   - Drops the visual patch decoder **D**\_vis while sharing **D**\_prop (`L_prop`, `L_roll_prop`) from `kwm_core`.
@@ -39,8 +39,8 @@ Diagnostics logged alongside the loss terms: `d_dyn`, `d_rep` (paired distance b
 ## Two-stage loop
 
 1. **Stage 1 (closed loop):** Encode the window, initialize **K**₀ via `init_belief_steps` applications of **C** on **O**₀, then alternate **P** and **C** for `T - 1` steps to produce `K_closed`, `K_hat_closed`, `z_obs`, and `delta_K`. Compute `L_prop`, `L_dyn`, `L_rep`, and `L_var`.
-2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, optionally detach `K_closed[:, start_index]` (`loss.detach_rollout_start` in `CoreLossConfig`), roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match` and `L_roll_prop`.
-3. **Visual grounding:** Subclass computes its visual grounding terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; `K_open`'s start states are detached only when `loss.detach_rollout_start` is true)—`L_rec_viz`, optional `L_pred_viz` and `L_init_rec_viz`, and `L_roll_rec_viz` in `KWMPatch.loss`, or `L_obs`, `L_roll_obs`, and `L_rdmreg` in `KWMLp.loss`.
+2. **Stage 2 (open loop):** When `loss.rollout_steps > 0`, pick chunk starts every `loss.rollout_stride` frames, keep `K_closed[:, start_index]` live by default (or detach it when `loss.detach_rollout_start` is true in `CoreLossConfig`), roll **P** alone for `rollout_steps` with the executed actions (all chunks folded into one batch), and compute `L_roll_match` and `L_roll_prop`.
+3. **Visual grounding:** Subclass computes its visual grounding terms on the returned `FilterRollout` (`K_closed`, `K_hat_closed`, `K_open` all keep their autograd graphs; `K_open`'s start states are detached only when `loss.detach_rollout_start` is true)—`L_pred_viz`, `L_init_rec_viz`, optional `L_rec_viz`, and `L_roll_rec_viz` in `KWMPatch.loss`, or `L_obs`, `L_roll_obs`, and `L_rdmreg` in `KWMLp.loss`.
 
 ## Optimization
 
