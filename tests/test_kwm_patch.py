@@ -838,12 +838,20 @@ def test_kwm_patch_loss_stop_grad_and_tau_floor():
     assert g_dyn.norm() > 0 and g_rep_c.norm() > 0
     assert g_rep_p.norm() < 0.5 * g_dyn.norm()                     # skip anti-gradient is gone
 
-    # Stage 2 open-loop losses detach both K_start and K_roll_target, so C receives zero gradient.
+    # Stage 2 open-loop losses flow into both P and C by default (detach_rollout_start=False),
+    # while detach_rollout_start=True detaches both K_start and K_roll_target so C receives zero gradient.
     stage2 = parts["L_roll_match"] + parts["L_roll_rec_viz"] + parts["L_roll_prop"]
-    g_stage2_c = torch.autograd.grad(stage2, model.corrector.out_proj.weight, retain_graph=True, allow_unused=True)[0]
-    g_stage2_p = torch.autograd.grad(stage2, model.predictor.out_proj.weight, retain_graph=True)[0]
-    assert g_stage2_c is None
-    assert g_stage2_p.norm() > 0
+    g_stage2_c, g_stage2_p = torch.autograd.grad(
+        stage2, [model.corrector.out_proj.weight, model.predictor.out_proj.weight], retain_graph=True
+    )
+    assert g_stage2_c.norm() > 0 and g_stage2_p.norm() > 0
+
+    det_model = _tiny_kwm_patch(tau=0.0, detach_rollout_start=True).eval()
+    _, det_parts = det_model.loss(batch)
+    det_stage2 = det_parts["L_roll_match"] + det_parts["L_roll_rec_viz"] + det_parts["L_roll_prop"]
+    g_det_c = torch.autograd.grad(det_stage2, det_model.corrector.out_proj.weight, retain_graph=True, allow_unused=True)[0]
+    g_det_p = torch.autograd.grad(det_stage2, det_model.predictor.out_proj.weight)[0]
+    assert g_det_c is None and g_det_p.norm() > 0
 
     # When every step distance is below tau, both L_dyn and L_rep clamp to tau with zero gradient.
     high_tau = _tiny_kwm_patch(tau=10.0).eval()
@@ -869,7 +877,7 @@ def test_filter_rollout_preserves_gradients_for_grounding_losses():
 
     # Directly verify FilterRollout graphs that Lp-grounded subclasses (kwm_lp) will consume:
     # - K_hat_closed trains both P (directly) and C (via BPTT from K_0 .. K_{T-2}).
-    # - K_open trains P while keeping C detached at the rollout start states.
+    # - K_open trains P and C by default (detach_rollout_start=False), and leaves C detached when True.
     _, _, rollout = model._run_filter_losses(batch)
     assert rollout.K_closed.requires_grad and rollout.K_hat_closed.requires_grad
     assert rollout.K_open is not None and rollout.K_open.requires_grad
@@ -884,10 +892,17 @@ def test_filter_rollout_preserves_gradients_for_grounding_losses():
     g_open_p, g_open_c = torch.autograd.grad(
         rollout.K_open.pow(2).mean(),
         [model.predictor.out_proj.weight, model.corrector.out_proj.weight],
+    )
+    assert g_open_p.norm() > 0 and g_open_c.norm() > 0
+
+    det_model = _tiny_kwm_patch(detach_rollout_start=True).eval()
+    _, _, det_rollout = det_model._run_filter_losses(batch)
+    g_det_p, g_det_c = torch.autograd.grad(
+        det_rollout.K_open.pow(2).mean(),
+        [det_model.predictor.out_proj.weight, det_model.corrector.out_proj.weight],
         allow_unused=True,
     )
-    assert g_open_p is not None and g_open_p.norm() > 0
-    assert g_open_c is None
+    assert g_det_p is not None and g_det_p.norm() > 0 and g_det_c is None
 
 
 def test_kwm_patch_loss_handles_batch_size_one_and_rollout_steps_zero():
@@ -972,7 +987,7 @@ def test_kwm_patch_train_mode_noise_preserves_mean_distance_and_eval_determinism
         "corrector": {"depth": 1, "n_heads": 2, "noise_scale": 0.2},
         "proprio_readout": {"d_prop": 16, "depth": 1, "n_heads": 2},
         "decoder": {"d_dec": 16, "depth": 1, "n_heads": 2, "d_pos": 8},
-        "loss": {"window_len": 5, "rollout_steps": 2, "n_rec_patches": 4, "tau": 0.0},
+        "loss": {"window_len": 5, "rollout_steps": 2, "n_rec_patches": 4, "tau": 0.0, "detach_rollout_start": True},
     })
     assert model.predictor.sigma == pytest.approx(0.1 / math.sqrt(16))
     assert model.corrector.sigma == pytest.approx(0.2 / math.sqrt(16))
@@ -1234,22 +1249,22 @@ def test_kwm_patch_configure_perf_and_checkpoint_optimizer_compatibility(tmp_pat
 
 
 def test_kwm_patch_visual_loss_options_rollout_detach_and_old_checkpoint_compat(tmp_path):
-    """Default matches posterior L_rec_viz + detached Stage 2; L_pred_viz, L_init_rec_viz, and detach_rollout_start=False toggle cleanly; older runs load."""
+    """Default uses predictive L_pred_viz + t=0 L_init_rec_viz + live Stage 2 + l_rep=0.02; options toggle cleanly; older runs load."""
     from omegaconf import OmegaConf
 
     from kwm.runs import load_checkpoint, load_run, save_checkpoint, save_config
 
     defaults = PatchLossConfig()
-    assert defaults.l_rec_viz == 1.0 and defaults.l_pred_viz == 0.0 and defaults.l_init_rec_viz == 0.0
-    assert defaults.detach_rollout_start is True
+    assert defaults.l_pred_viz == 1.0 and defaults.l_init_rec_viz == 0.1 and defaults.l_rec_viz == 0.0
+    assert defaults.detach_rollout_start is False and defaults.l_rep == 0.02
 
-    # 1. Default mode (posterior L_rec_viz=1.0, L_pred_viz=0.0, L_init_rec_viz=0.0, detach_rollout_start=True).
+    # 1. Default mode: L_pred_viz > 0, L_init_rec_viz > 0, L_rec_viz == 0.0, Stage 2 live into C.
     default_model = _tiny_kwm_patch(window_len=4, rollout_steps=2).eval()
     _, parts_def = default_model.loss(_random_batch(default_model, batch=2, frames=4))
-    assert parts_def["L_rec_viz"].item() > 0.0
-    assert parts_def["L_pred_viz"].item() == 0.0 and parts_def["L_init_rec_viz"].item() == 0.0
+    assert parts_def["L_pred_viz"].item() > 0.0 and parts_def["L_init_rec_viz"].item() > 0.0
+    assert parts_def["L_rec_viz"].item() == 0.0
 
-    # 2. Predictive-only mode (l_rec_viz=0, l_pred_viz=1): trains P, C, D_vis with zero gradient through C on frame T - 1.
+    # 2. Predictive-only mode (l_rec_viz=0, l_pred_viz=1, l_init_rec_viz=0): trains P, C, D_vis with zero gradient through C on frame T - 1.
     pred_only = _tiny_kwm_patch(
         window_len=2, rollout_steps=0,
         l_rec_viz=0.0, l_pred_viz=1.0, l_init_rec_viz=0.0,
@@ -1271,7 +1286,7 @@ def test_kwm_patch_visual_loss_options_rollout_detach_and_old_checkpoint_compat(
     assert g_prop[:, 0].norm() > 0                                    # O_0 enters K_0 via init_belief (C) -> P -> K_hat_1
     assert g_prop[:, 1].abs().max().item() == 0.0                     # O_1 only enters C at t=1, which L_pred_viz never decodes
 
-    # 3. Optional t=0-only anchor (l_init_rec_viz > 0): trains C (on O_0) and D_vis, leaving P and O_1 untouched.
+    # 3. t=0-only anchor (l_init_rec_viz > 0): trains C (on O_0) and D_vis, leaving P and O_1 untouched.
     init_only = _tiny_kwm_patch(
         window_len=2, rollout_steps=0,
         l_rec_viz=0.0, l_pred_viz=0.0, l_init_rec_viz=0.5,
@@ -1295,9 +1310,23 @@ def test_kwm_patch_visual_loss_options_rollout_detach_and_old_checkpoint_compat(
     assert g_ic is not None and g_ic.norm() > 0 and g_id is not None and g_id.norm() > 0
     assert g_iprop[:, 0].norm() > 0 and g_iprop[:, 1].abs().max().item() == 0.0  # t=0 anchored; t>=1 gets zero gradient
 
-    # 4. Stage 2 detach_rollout_start=False flows open-loop rollout gradients back into C and K_0 (while True keeps C detached).
+    # 4. Optional posterior reconstruction (l_rec_viz > 0) decodes K_closed (including K_1), so O_1 gets gradient via C.
+    with_post = _tiny_kwm_patch(
+        window_len=2, rollout_steps=0,
+        l_rec_viz=1.0, l_pred_viz=0.0, l_init_rec_viz=0.0,
+        l_prop=0.0, l_dyn=0.0, l_rep=0.0, l_var=0.0,
+        l_roll_match=0.0, l_roll_rec_viz=0.0, l_roll_prop=0.0,
+    ).eval()
+    batch_post = _random_batch(with_post, batch=2, frames=2)
+    batch_post["obs"]["proprio"] = batch_post["obs"]["proprio"].clone().requires_grad_(True)
+    _, parts_post = with_post.loss(batch_post)
+    assert parts_post["L_rec_viz"].item() > 0.0 and parts_post["L_pred_viz"].item() == 0.0
+    g_prop_post = torch.autograd.grad(parts_post["L_rec_viz"], batch_post["obs"]["proprio"])[0]
+    assert g_prop_post[:, 1].norm() > 0                               # posterior L_rec_viz reaches C on frame 1
+
+    # 5. Stage 2 default detach_rollout_start=False flows open-loop rollout gradients back into C and K_0.
     live_roll = _tiny_kwm_patch(
-        window_len=4, rollout_steps=2, detach_rollout_start=False,
+        window_len=4, rollout_steps=2,
         l_rec_viz=0.0, l_pred_viz=0.0, l_init_rec_viz=0.0,
         l_prop=0.0, l_dyn=0.0, l_rep=0.0, l_var=0.0,
     ).eval()
@@ -1311,8 +1340,7 @@ def test_kwm_patch_visual_loss_options_rollout_detach_and_old_checkpoint_compat(
     )
     assert g_rp.norm() > 0 and g_rc.norm() > 0 and g_rprop[:, 0].norm() > 0  # K_0 and C receive Stage-2 rollout gradients
 
-    # 5. Backward compatibility: saved runs from before PR #85 (no l_pred_viz / l_init_rec_viz / detach_rollout_start)
-    #    and from PR #85 (no l_init_rec_viz / detach_rollout_start) reload weights, optimizer state, and original loss settings.
+    # 6. Backward compatibility: saved runs from before PR #85, from PR #85, and from PR #86 all reload weights & AdamW state cleanly.
     base = _tiny_kwm_patch(window_len=4, rollout_steps=2)
     opts = base.configure_optimizers()
     loss_b, _ = base.loss(_random_batch(base, batch=2, frames=4))
@@ -1320,8 +1348,9 @@ def test_kwm_patch_visual_loss_options_rollout_detach_and_old_checkpoint_compat(
     opts[0].step()
 
     for label, drop_keys, loss_override, expect in (
-        ("pre_pr85", ("l_pred_viz", "l_init_rec_viz", "detach_rollout_start"), {"l_rec_viz": 1.0}, (1.0, 0.0, 0.0, True)),
-        ("pr85", ("l_init_rec_viz", "detach_rollout_start"), {"l_rec_viz": 0.0, "l_pred_viz": 1.0}, (0.0, 1.0, 0.0, True)),
+        ("pre_pr85", ("l_pred_viz", "l_init_rec_viz", "detach_rollout_start"), {"l_rec_viz": 1.0, "l_rep": 0.1}, (1.0, 1.0, 0.1, False, 0.1)),
+        ("pr85", ("l_init_rec_viz", "detach_rollout_start"), {"l_rec_viz": 0.0, "l_pred_viz": 1.0, "l_rep": 0.1}, (0.0, 1.0, 0.1, False, 0.1)),
+        ("pr86", (), {"l_rec_viz": 1.0, "l_pred_viz": 0.0, "l_init_rec_viz": 0.0, "detach_rollout_start": True, "l_rep": 0.1}, (1.0, 0.0, 0.0, True, 0.1)),
     ):
         old_dir = tmp_path / label
         model_dict = OmegaConf.to_container(OmegaConf.structured(base.cfg), resolve=True)
@@ -1335,6 +1364,7 @@ def test_kwm_patch_visual_loss_options_rollout_detach_and_old_checkpoint_compat(
         assert (
             reloaded.cfg.loss.l_rec_viz, reloaded.cfg.loss.l_pred_viz,
             reloaded.cfg.loss.l_init_rec_viz, reloaded.cfg.loss.detach_rollout_start,
+            reloaded.cfg.loss.l_rep,
         ) == expect
         resumed = reloaded.configure_optimizers()
         load_checkpoint(old_dir / "checkpoints" / "last.pt", reloaded, resumed, map_location="cpu")

@@ -98,12 +98,12 @@ class CoreLossConfig:
     window_len: int = 11                # frames per training window: 2 * rollout_steps + 1 (55 env steps; fits >= 100-step Push-T episodes)
     rollout_steps: int = 5              # P steps per open-loop chunk (matches Push-T planning horizon = 5; 0 skips Stage 2)
     rollout_stride: int = 1             # frames between chunk starts: 1 starts a chunk at every frame, rollout_steps tiles them
-    detach_rollout_start: bool = True   # True: detach K_start before Stage 2 rollouts (P only); False: flow Stage 2 grads into C and K_0
+    detach_rollout_start: bool = False  # True: detach K_start before Stage 2 rollouts (P only); False: flow Stage 2 grads into C and K_0
 
     # Loss weights (each term is multiplied by its l_<term>)
     l_prop: float = 0.1                 # L_prop: proprio readout of the corrected states vs. measured proprio (scaled for 4 dims vs. visual; 0 disables)
-    l_dyn: float = 0.5                  # L_dyn: P's prediction K_hat vs. C's corrected K (DreamerV3 5:1 balance against l_rep)
-    l_rep: float = 0.1                  # L_rep: C's corrected K vs. P's prediction K_hat (keeps C's corrections small)
+    l_dyn: float = 0.5                  # L_dyn: P's prediction K_hat vs. C's corrected K
+    l_rep: float = 0.02                 # L_rep: C's corrected K vs. P's prediction K_hat (calibrated for predictive BPTT gradients into C)
     l_var: float = 0.1                  # L_var: gentle collapse backstop on the across-batch std of K and z_obs
     l_roll_match: float = 0.5           # L_roll_match: open-loop K_hats vs. closed-loop Ks at matching steps (matches l_dyn, PlaNet overshooting)
     l_roll_prop: float = 0.05           # L_roll_prop: proprio readout of the open-loop states vs. real proprio

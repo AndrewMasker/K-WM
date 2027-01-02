@@ -3,7 +3,7 @@
 This doc covers the heads that ground and read targets out of the unordered knowledge set **K**:
 
 - **Shared proprioception readout D\_prop** (`ProprioReadout` in [`kwm/models/kwm_core/proprio.py`](../../kwm/models/kwm_core/proprio.py)): predicts the robot's measured state **o**\_prop (`L_prop`, `L_roll_prop`) directly on **K** across both `kwm_patch` and `kwm_lp`, and provides the `alpha`-weighted proprioception planning cost for both models.
-- **Visual patch decoder D\_vis (`kwm_patch`)** (`Decoder` in [`kwm/models/kwm_patch/decoder.py`](../../kwm/models/kwm_patch/decoder.py)): predicts the frozen visual encoder patch tokens **O**\_vis (`L_rec_viz`, optional `L_pred_viz` and `L_init_rec_viz`, and `L_roll_rec_viz`), combined with shared **D**\_prop in `KWMPatch.decode`.
+- **Visual patch decoder D\_vis (`kwm_patch`)** (`Decoder` in [`kwm/models/kwm_patch/decoder.py`](../../kwm/models/kwm_patch/decoder.py)): predicts the frozen visual encoder patch tokens **O**\_vis (`L_pred_viz`, `L_init_rec_viz`, optional `L_rec_viz`, and `L_roll_rec_viz`), combined with shared **D**\_prop in `KWMPatch.decode`.
 - **$L_p$ visual grounding E & H (`kwm_lp`)** (implemented in [`kwm/models/kwm_lp/`](../../kwm/models/kwm_lp/README.md), detailed in [lp_grounding.md](lp_grounding.md)): stateless RDMReg-regularized **visual-only** target encoder **E** (`TargetEncoder`) over **O**\_vis and content-query prediction head **H** (`ObsHead`) (`L_obs`, `L_roll_obs`, `L_rdmreg`), dropping **D**\_vis while sharing **D**\_prop from `kwm_core`.
 
 ## Shared proprioception readout D\_prop (`kwm_core`)

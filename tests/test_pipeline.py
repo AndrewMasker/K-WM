@@ -365,7 +365,7 @@ def test_kwm_patch_trains_from_cache_and_reloads_from_its_run_folder(fake_pusht,
     terms = ["L_rec_viz", "L_pred_viz", "L_init_rec_viz", "L_prop", "L_dyn", "L_rep", "L_var", "L_roll_match", "L_roll_rec_viz", "L_roll_prop"]
     for k in terms + ["d_dyn", "d_rep", "delta_K_norm"]:            # every loss part is logged, for train and val
         assert np.isfinite(out[k]) and np.isfinite(out[f"val_{k}"]), k
-    assert out["L_rec_viz"] > 0 and out["L_pred_viz"] == 0.0 and out["L_init_rec_viz"] == 0.0
+    assert out["L_pred_viz"] > 0 and out["L_init_rec_viz"] > 0 and out["L_rec_viz"] == 0.0
     assert out["delta_K_norm"] > 0                                 # C's zero-initialized head has moved after the first step
 
     saved = torch.load(tmp_path / "checkpoints" / "last.pt", weights_only=True)  # the run checkpoint: trainable weights only
@@ -869,8 +869,8 @@ def test_training_is_reproducible_and_validation_is_rng_isolated(fake_pusht, tmp
     v_seed = derive_seed(42, "val")
     v1 = val_evaluate(model, loader, torch.device("cpu"), {"device_type": "cpu", "enabled": False}, 1, seed=v_seed)
     v2 = val_evaluate(model, loader, torch.device("cpu"), {"device_type": "cpu", "enabled": False}, 1, seed=v_seed)
-    assert v1 == v2 and out1["val_L_rec_viz"] == pytest.approx(v1["val_L_rec_viz"], abs=1e-6)
-    assert out1["val_L_rec_viz"] > 0 and out1["val_L_pred_viz"] == 0.0 and out1["val_L_init_rec_viz"] == 0.0
+    assert v1 == v2 and out1["val_L_pred_viz"] == pytest.approx(v1["val_L_pred_viz"], abs=1e-6)
+    assert out1["val_L_pred_viz"] > 0 and out1["val_L_init_rec_viz"] > 0 and out1["val_L_rec_viz"] == 0.0
     assert np.isfinite(out2["val_L_rec_viz"]) and np.isfinite(out2["val_L_pred_viz"]) and np.isfinite(out2["val_L_init_rec_viz"])
 
 

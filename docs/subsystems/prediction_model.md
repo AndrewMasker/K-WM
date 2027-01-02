@@ -38,7 +38,7 @@ Because `out_proj` starts at zero and `K_norm` is idempotent, **P** starts as th
 
 **P** learns from:
 
-- **Observation grounding:** `L_prop` (via shared `ProprioReadout` in `kwm_core`) through `K_closed` in both variants; `L_rec_viz` (via `Decoder`, `kwm_patch` default) through `K_closed`; and `L_pred_viz` (optional in `PatchLossConfig`) or `L_obs` (`kwm_lp`) directly through `K_hat_closed`.
+- **Observation grounding:** `L_prop` (via shared `ProprioReadout` in `kwm_core`) through `K_closed` in both variants; `L_pred_viz` (via `Decoder`, `kwm_patch` default) or `L_obs` (via `ObsHead`, `kwm_lp`) directly through `K_hat_closed`; and optional posterior `L_rec_viz` (`kwm_patch`, off by default in `PatchLossConfig`) through `K_closed`.
 - **L_dyn:** paired token distance from `K_hat` to **C**'s detached noiseless corrected mean `sg(norm(K_hat + delta_K))`, floored at `tau`.
 - **Open-loop rollouts (Stage 2):** `L_roll_match` (latent overshooting against **C**'s detached noiseless corrected means) and open-loop grounding (`L_roll_prop` in both variants; `L_roll_rec_viz` in `kwm_patch`; `L_roll_obs` in `kwm_lp`).
 - **L_var:** across-batch standard deviation floor on `K_closed`.
